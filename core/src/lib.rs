@@ -62,6 +62,7 @@ pub mod steps;
 pub mod strict;
 pub mod uchar;
 pub mod vfs;
+pub mod vk;
 pub mod vm;
 pub mod watch;
 pub mod links;

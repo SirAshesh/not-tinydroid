@@ -76,6 +76,7 @@ impl Host for H {
     #[cfg(windows)]
     fn hold(&mut self, until: u64) { if let View::Window = self.view { os::window::hold(until.saturating_sub(if until == 0 { 0 } else { self.now() })) } }
     fn gl(&mut self) -> Result<Box<dyn tinydroid_core::gl::host::Driver>, String> { card::begin(tinydroid_core::gl::host::insists())?; let d = os::gl::open(tinydroid_core::gl::host::desktop())?; cold::thaw(); Ok(d) }
+    fn vk(&mut self) -> Result<Box<dyn tinydroid_core::vk::Driver>, String> { card::begin(tinydroid_core::gl::host::insists())?; let d = os::vk::open()?; cold::thaw(); Ok(d) }
     fn listening(&self) -> bool { self.sound.borrow().on }
     fn font(&mut self, script: &str) -> Option<(&'static [u8], usize)> { self.fonts.find(script) }
     fn audio(&mut self, pcm: &[i16]) { self.sound.borrow_mut().pcm.extend_from_slice(pcm) }

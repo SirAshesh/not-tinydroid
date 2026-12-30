@@ -182,17 +182,6 @@ pub fn functions(r: &mut dyn Table) {
         if x!(c, 0) as u8 != 0 { Ok(0) } else { no(1) }
     });
 
-    // ---- Vulkan: the loader is there as on every phone, but no driver behind it, and that has to be said ----
-    for n in ["vkCreateInstance", "vkEnumeratePhysicalDevices", "vkCreateDevice"] { r.f(n, |_, _| Ok(-9i32 as u32 as u64)); }
-    r.f("vkEnumerateInstanceVersion", |_, c| { put(x!(c, 0), 1 << 22 | 1 << 12); Ok(0) });
-    r.f("vkEnumerateInstanceExtensionProperties", |_, c| { put(x!(c, 1), 0); Ok(0) });
-    r.f("vkEnumerateInstanceLayerProperties", |_, c| { put(x!(c, 0), 0); Ok(0) });
-    // before there is an instance only what makes one has an address, and there never is one
-    r.f("vkGetInstanceProcAddr", |vm, c| {
-        let n = unsafe { cstr(x!(c, 1)) };
-        Ok(if x!(c, 0) == 0 && (n == "vkCreateInstance" || n.starts_with("vkEnumerateInstance")) { super::gl::address(vm, &n) } else { 0 })
-    });
-    r.f("vkGetDeviceProcAddr", |_, _| Ok(0));
     // questions about names by way of the system: apps have other ways
     for n in ["android_res_nquery", "android_res_nsend"] { r.f(n, |_, _| no(38)); }
 }

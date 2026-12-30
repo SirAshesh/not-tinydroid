@@ -22,8 +22,8 @@ pub fn call(vm: &mut Vm, c: &mut Ctx) -> NRes {
     Ok(api::call(g, k, &a))
 }
 /// A place in the application's memory that leads to a function
-pub fn address(vm: &mut Vm, n: &str) -> u64 {
-    let k = match id(n).or_else(|| super::hle::id(n)) { Some(k) => k as u32, None => return 0 };
+pub fn stub_for(vm: &mut Vm, k: u16) -> u64 {
+    let k = k as u32;
     if let Some(p) = egl(vm).stubs.get(&k) { return *p; }
     if egl(vm).page.0 == egl(vm).page.1 { let p = mmap(vm, 0, 4096, 3, 0x22, -1, 0).unwrap_or(0); if p == 0 { return 0; } egl(vm).page = (p, p + 4096); }
     let p = egl(vm).page.0;
@@ -32,6 +32,10 @@ pub fn address(vm: &mut Vm, n: &str) -> u64 {
     w32(p + 4, 0xd65f_03c0);
     egl(vm).stubs.insert(k, p);
     p
+}
+pub fn address(vm: &mut Vm, n: &str) -> u64 {
+    let k = match id(n).or_else(|| super::hle::id(n)) { Some(k) => k, None => return 0 };
+    stub_for(vm, k)
 }
 fn list(p: u64) -> Vec<(i32, i32)> { let mut v = vec![]; if p < 4096 { return v; } let mut i = 0; while v.len() < 64 { let k = r32(p + i) as i32; if k == 0x3038 { break; } v.push((k, r32(p + i + 4) as i32)); i += 8; } v }
 fn out(p: u64, v: i32) { if p >= 4096 { w32(p, v as u32); } }
