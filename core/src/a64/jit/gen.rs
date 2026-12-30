@@ -27,6 +27,7 @@ pub const VHOSTS: [u8; 12] = [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 pub const BIAS: i32 = 128;
 const fn off(o: usize) -> i32 { o as i32 - BIAS }
 fn cpu(o: usize) -> Mem { at(RBP, off(o)) }
+pub(super) fn scratch() -> Mem { cpu(offset_of!(Cpu, scratch)) }
 /// Where register r is in `Cpu`; 31 is the stack pointer.
 fn slot(r: usize) -> Mem { cpu(if r == 31 { offset_of!(Cpu, sp) } else { offset_of!(Cpu, x) + r * 8 }) }
 pub fn vslot(r: usize) -> Mem { cpu(offset_of!(Cpu, v) + r * 16) }
@@ -96,7 +97,7 @@ pub struct Gen {
     // routines of this unit
     /// To store registers: which, and who calls it; to load all; to let the interpreter do one instruction, with the registers that it does not know about yet
     r_st: Vec<((u64, u32), Vec<usize>)>, r_ld: Vec<usize>, r_slow: Vec<((u64, u32), Vec<usize>)>,
-    fix: Vec<(usize, usize)>, links: Vec<u32>,
+    fix: Vec<(usize, usize)>, ret_fix: Vec<(usize, u64)>, links: Vec<u32>,
     /// Jumps to where the interpreter does an instruction after all: from, its address, where it goes on, and what `Cpu` does not know about
     odd: Vec<(Vec<usize>, u64, usize, (u64, u32))>, fresh: usize,
 }
@@ -117,7 +118,7 @@ fn point(i: u32) -> bool {
 }
 
 pub fn unit(entry: u64, look: &mut dyn Look, s: &Stubs, at: u64, cpuhas: (bool, bool, bool), careful: bool, all: bool, greedy: bool, many: bool) -> Option<Unit> {
-    let mut g = Gen { a: Asm::new(at, cpuhas.0, cpuhas.1), s: *s, careful, fma: cpuhas.2, many, lone: false, map: [NOH; 32], vmap: [NOH; 32], ins: vec![], bl: vec![], outs: vec![], traps: vec![], slow: vec![], lo: 0, pc: 0, i: 0, hot: 0, st: CLEAN, need: 0, keep: 0, dirty: (0, 0), at: 0, end: 0, skip: 0, done: vec![], out: !0, held: [None; 4], r_st: vec![], r_ld: vec![], r_slow: vec![], fix: vec![], links: vec![], odd: vec![], fresh: 0 };
+    let mut g = Gen { a: Asm::new(at, cpuhas.0, cpuhas.1), s: *s, careful, fma: cpuhas.2, many, lone: false, map: [NOH; 32], vmap: [NOH; 32], ins: vec![], bl: vec![], outs: vec![], traps: vec![], slow: vec![], lo: 0, pc: 0, i: 0, hot: 0, st: CLEAN, need: 0, keep: 0, dirty: (0, 0), at: 0, end: 0, skip: 0, done: vec![], out: !0, held: [None; 4], r_st: vec![], r_ld: vec![], r_slow: vec![], fix: vec![], ret_fix: vec![], links: vec![], odd: vec![], fresh: 0 };
     g.a.temps = true;
     g.find(entry, look, all)?;
     g.flags(look);
@@ -409,6 +410,11 @@ impl Gen {
         }
         self.a.constants();
         for (j, k) in std::mem::take(&mut self.fix) { let d = (self.bl[k].lab as i64 - j as i64 - 4) as i32; self.a.b[j..j + 4].copy_from_slice(&d.to_le_bytes()); }
+        for (j, pc) in std::mem::take(&mut self.ret_fix) {
+            let at = entries.iter().find(|e| e.0 == pc).unwrap().1 as i64;
+            let d = (at - j as i64 - 4) as i32;
+            self.a.b[j..j + 4].copy_from_slice(&d.to_le_bytes());
+        }
         let hi = self.bl.last().map_or(self.lo, |b| b.pc + b.n as u64 * 4);
         let blocks = self.bl.iter().filter(|b| b.canon).map(|b| (b.pc, b.lab as u32)).collect();
         Unit { lo: self.lo, hi, entries, outs: self.links, traps: self.traps, map: self.map, vmap: self.vmap, ins: self.ins.len() as u32, blocks, slow: self.slow, lone: self.lone, code: self.a.b }
@@ -501,16 +507,91 @@ impl Gen {
                 self.a.movi(h, next);
                 self.put(30, h);
                 self.dirty.0 |= self.gmask() & 1 << 30;
-                match t { Some(t) => { let x = Out { from: vec![], pc: t, how: MISS, dirty: self.dirty, fl: self.st.fl, saved: self.st.saved, need: self.need, hot: self.bl[k].w >= 16, bare: false }; self.leave(&x) } None => self.away() }
+                // Skip hardware-RSB push for `bl +4` (get-PC idiom that never executes RET)
+                if t == Some(next) {
+                    let x = Out { from: vec![], pc: next, how: MISS, dirty: self.dirty, fl: self.st.fl, saved: self.st.saved, need: self.need, hot: self.bl[k].w >= 16, bare: false };
+                    self.leave(&x);
+                    return;
+                }
+                // Save flags & dirty guest regs before pushing a hardware RSB frame
+                if self.st.fl != Fl::Mem && !self.st.saved && self.need != 0 {
+                    if t.is_none() { self.a.mov(true, RDX, RAX); }
+                    self.save();
+                    if t.is_none() { self.a.mov(true, RAX, RDX); }
+                }
+                self.store(self.dirty);
+                match t {
+                    Some(t) => {
+                        // Guard host stack depth (max 256 nested calls = 2 KiB) in one fused cmp+jbe
+                        self.a.alu(CMP, true, RSP, cpu(offset_of!(Cpu, floor)));
+                        let too_deep = self.a.jcc_(BE);
+                        let call_rel = self.a.len() + 1;
+                        self.a.call(self.a.at);
+                        // Out-of-line call target: both `call` (hardware RSB) and `jbe` (depth cap) land on `Out MISS` -> patched to `jmp callee`
+                        self.outs.push(Out { from: vec![too_deep, call_rel], pc: t, how: MISS, dirty: (0, 0), fl: Fl::Mem, saved: true, need: 0, hot: true, bare: true });
+                        // ---- ret_stub: callee's hardware x86 RET lands here with actual guest x30 in RAX ----
+                        self.a.movi(RCX, next);
+                        self.a.alu(CMP, true, RAX, RCX);
+                        self.a.jcc(NE, self.s.disp);
+                        if let Some(nb) = self.bl.get(k + 1).filter(|b| b.pc == next && b.entry) {
+                            let (nn, nhead, nlive) = (nb.n as u32, nb.head, nb.live);
+                            if nhead == 0 {
+                                self.a.alu_i(SUB, false, LEFT, nn as i32);
+                                let j = self.a.jcc_(S);
+                                self.outs.push(Out { from: vec![j], pc: next, how: BRK, dirty: (0, 0), fl: Fl::Mem, saved: true, need: 0, hot: false, bare: true });
+                            }
+                            self.load(nlive);
+                            // Fall through directly into block k+1 (zero jumps!)
+                        } else if self.bl.iter().any(|b| b.pc == next && b.entry) {
+                            let j = self.a.jmp_();
+                            self.ret_fix.push((j, next));
+                        } else {
+                            let rx = Out { from: vec![], pc: next, how: MISS, dirty: (0, 0), fl: Fl::Mem, saved: true, need: 0, hot: true, bare: true };
+                            self.leave(&rx);
+                        }
+                    }
+                    None => {
+                        self.a.alu(CMP, true, RSP, cpu(offset_of!(Cpu, floor)));
+                        let too_deep = self.a.jcc8(BE);
+                        let call_rel = self.a.len() + 1;
+                        self.a.call(self.a.at);
+                        // ---- ret_stub ----
+                        self.a.movi(RCX, next);
+                        self.a.alu(CMP, true, RAX, RCX);
+                        self.a.jcc(NE, self.s.disp);
+                        if self.bl.iter().any(|b| b.pc == next && b.entry) {
+                            let j = self.a.jmp_();
+                            self.ret_fix.push((j, next));
+                        } else {
+                            let rx = Out { from: vec![], pc: next, how: MISS, dirty: (0, 0), fl: Fl::Mem, saved: true, need: 0, hot: true, bare: true };
+                            self.leave(&rx);
+                        }
+                        let do_call = self.a.len();
+                        self.call_at(call_rel, do_call);
+                        self.a.to8(too_deep);
+                        if self.hot >= 8 { goal(&mut self.a, self.s.disp); } else { self.a.jmp(self.s.disp); }
+                    }
+                }
             }
             K::Ind => {
-                let r = if i >> 10 & 63 != 0 && i >> 21 & 15 == 2 { 30 } else { rn(i) };
+                let is_ret = i >> 21 & 15 == 2;
+                let r = if i >> 10 & 63 != 0 && is_ret { 30 } else { rn(i) };
                 let h = self.src(r, RAX);
                 self.a.mov(true, RAX, h);
-                self.away();
+                if is_ret { self.away_ret(); } else { self.away(); }
             }
             K::Stop => { let x = Out { from: vec![], pc: self.pc, how: INTP, dirty: self.dirty, fl: self.st.fl, saved: self.st.saved, need: 15, hot: false, bare: false }; self.leave(&x); }
         }
+    }
+    /// Return to guest address in rax using the x86 hardware RSB when a caller frame is active on RSP.
+    fn away_ret(&mut self) {
+        if self.st.fl != Fl::Mem && !self.st.saved && self.need != 0 { self.a.mov(true, RDX, RAX); self.save(); self.a.mov(true, RAX, RDX); }
+        self.store(self.dirty);
+        self.a.alu(CMP, true, RSP, cpu(offset_of!(Cpu, land)));
+        let fall = self.a.jcc8(AE);
+        self.a.ret();
+        self.a.to8(fall);
+        if self.hot >= 8 { goal(&mut self.a, self.s.disp); } else { self.a.jmp(self.s.disp); }
     }
     /// To the address in rax
     fn away(&mut self) {

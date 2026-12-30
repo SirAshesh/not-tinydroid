@@ -117,7 +117,7 @@ impl Eye {
     /// The colours that a few places of the picture have, if it is time to look
     fn due(&mut self, at: [i32; 4], look: &dyn Fn(i32, i32) -> u32) -> Option<Vec<u32>> {
         self.n += 1;
-        if self.done || self.n % 40 != 0 { return None; }
+        if self.done || (self.n != 60 && (self.n < 60 || self.n % 120 != 0)) { return None; }
         let v: Vec<u32> = (0..EYES * EYES).map(|k| look((k % EYES * 2 + 1) * at[2] / (EYES * 2), (k / EYES * 2 + 1) * at[3] / (EYES * 2))).collect();
         // a picture with one colour says nothing
         let mut u = v.clone();
@@ -126,9 +126,9 @@ impl Eye {
         if u.len() < 5 { None } else { Some(v) }
     }
     unsafe fn see(&mut self, f: &Front, want: Vec<u32>) {
-        // until the desktop has it
+        // wait one DWM frame so the presented picture reaches the desktop without a double-VBlank hitch
         let p = far("dwmapi.dll", c"DwmFlush");
-        if p != 0 { let p: unsafe extern "system" fn() -> i32 = std::mem::transmute(p); p(); p(); }
+        if p != 0 { let p: unsafe extern "system" fn() -> i32 = std::mem::transmute(p); p(); }
         let (Ok(get), Ok(under)) = (gdi(c"GetPixel"), match far("user32.dll", c"WindowFromPoint") { 0 => Err(()), p => Ok(p) }) else { self.done = true; return };
         let get: unsafe extern "system" fn(H, i32, i32) -> u32 = std::mem::transmute(get);
         let under: unsafe extern "system" fn(u64) -> H = std::mem::transmute(under);
@@ -158,5 +158,163 @@ impl Eye {
         if seen.len() > 2 { self.bad = 0; if self.n > 2000 { self.done = true; } return; }
         self.bad += 1;
         if self.bad > 2 { self.done = true; tinydroid_core::gl::host::alone(false); hide(); self.say = Some("the window for the graphics card stays empty: its pictures go the long way"); }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use std::ffi::CString;
+    use std::time::Instant;
+    use tinydroid_core::gl::{self, api::{self, A}, Context};
+
+    fn gl_call(c: &mut Context, name: &str, i: &[u64]) -> u64 {
+        let k = api::find(name).unwrap_or_else(|| panic!("unknown GL fn {name}"));
+        let mut a = A::default();
+        for (idx, &v) in i.iter().enumerate() { a.i[idx] = v; }
+        api::call(c, k, &a)
+    }
+
+    #[test]
+    fn gles_program_binary_cache_and_driver_sig() {
+        gl::host::way("gpu");
+        let mut c = Context::new(3, None);
+        let msg = gl::host::join(&mut c, None, || open(false));
+        if c.gpu.is_none() {
+            eprintln!("skipping GLES GPU test: {msg:?}");
+            return;
+        }
+
+        // 1. Verify GL_NUM_PROGRAM_BINARY_FORMATS is advertised
+        let mut n_fmts = 0i32;
+        gl_call(&mut c, "glGetIntegerv", &[0x87fe, &mut n_fmts as *mut i32 as u64]);
+        assert!(n_fmts >= 1, "expected host driver to advertise >= 1 program binary format, got {n_fmts}");
+        let mut fmts = vec![0i32; n_fmts as usize];
+        gl_call(&mut c, "glGetIntegerv", &[0x87ff, fmts.as_mut_ptr() as u64]);
+
+        // 2. Compile & link a GLES 3.0 shader through tinydroid_core::gl::host
+        let vs_src = c"#version 300 es\nvoid main(){gl_Position=vec4(0.0,0.0,0.0,1.0);}";
+        let fs_src = c"#version 300 es\nprecision mediump float;out vec4 o;void main(){o=vec4(0.2,0.8,0.4,1.0);}";
+        let vs = gl_call(&mut c, "glCreateShader", &[0x8b31]);
+        let fs = gl_call(&mut c, "glCreateShader", &[0x8b30]);
+        let vp = vs_src.as_ptr() as u64;
+        let fp = fs_src.as_ptr() as u64;
+        gl_call(&mut c, "glShaderSource", &[vs, 1, &vp as *const u64 as u64, 0]);
+        gl_call(&mut c, "glCompileShader", &[vs]);
+        gl_call(&mut c, "glShaderSource", &[fs, 1, &fp as *const u64 as u64, 0]);
+        gl_call(&mut c, "glCompileShader", &[fs]);
+        let prog = gl_call(&mut c, "glCreateProgram", &[]);
+        gl_call(&mut c, "glProgramParameteri", &[prog, 0x8257, 1]);
+        gl_call(&mut c, "glAttachShader", &[prog, vs]);
+        gl_call(&mut c, "glAttachShader", &[prog, fs]);
+        gl_call(&mut c, "glLinkProgram", &[prog]);
+        let mut linked = 0i32;
+        gl_call(&mut c, "glGetProgramiv", &[prog, 0x8b82, &mut linked as *mut i32 as u64]);
+        assert_eq!(linked, 1, "initial shader link failed");
+
+        // 3. Retrieve signed program binary
+        let mut bin_len = 0i32;
+        gl_call(&mut c, "glGetProgramiv", &[prog, 0x8741, &mut bin_len as *mut i32 as u64]);
+        assert!(bin_len > 16, "expected signed program binary > 16 bytes, got {bin_len}");
+        let mut buf = vec![0u8; bin_len as usize];
+        let mut out_len = 0i32;
+        let mut out_fmt = 0u32;
+        gl_call(&mut c, "glGetProgramBinary", &[
+            prog, bin_len as u64,
+            &mut out_len as *mut i32 as u64,
+            &mut out_fmt as *mut u32 as u64,
+            buf.as_mut_ptr() as u64,
+        ]);
+        assert_eq!(out_len, bin_len);
+        assert!(fmts.contains(&(out_fmt as i32)), "returned format {out_fmt} not in advertised list {fmts:?}");
+
+        // 4. Reload binary into a fresh program -> must link cleanly!
+        let prog2 = gl_call(&mut c, "glCreateProgram", &[]);
+        gl_call(&mut c, "glProgramBinary", &[prog2, out_fmt as u64, buf.as_ptr() as u64, out_len as u64]);
+        let mut linked2 = 0i32;
+        gl_call(&mut c, "glGetProgramiv", &[prog2, 0x8b82, &mut linked2 as *mut i32 as u64]);
+        assert_eq!(linked2, 1, "reloaded program binary must link cleanly");
+        assert_eq!(gl_call(&mut c, "glGetError", &[]), 0);
+
+        // 5. Simulate driver upgrade (corrupt driver signature byte) -> must safely fail with INVALID_VALUE!
+        let mut stale = buf.clone();
+        stale[10] ^= 0xff;
+        let prog3 = gl_call(&mut c, "glCreateProgram", &[]);
+        gl_call(&mut c, "glProgramBinary", &[prog3, out_fmt as u64, stale.as_ptr() as u64, stale.len() as u64]);
+        assert_eq!(gl_call(&mut c, "glGetError", &[]), 0x0501, "stale driver binary must return GL_INVALID_VALUE");
+        let mut linked3 = 1i32;
+        gl_call(&mut c, "glGetProgramiv", &[prog3, 0x8b82, &mut linked3 as *mut i32 as u64]);
+        assert_eq!(linked3, 0, "stale driver binary must not be marked linked");
+
+        // 6. Quick benchmark: 30 shaders GLSL compile+link vs Tinydroid Program Binary reload
+        let n_sh = 30usize;
+        let mut cache: Vec<(u32, Vec<u8>)> = Vec::with_capacity(n_sh);
+        let t0 = Instant::now();
+        for i in 0..n_sh {
+            let fsrc = CString::new(format!(
+                "#version 300 es\nprecision highp float;out vec4 o;void main(){{vec3 v=vec3(0.{:02},0.4,0.7);for(int k=0;k<8;k++){{v=sin(v*3.14159+float(k+{}))*0.5+0.5;}}o=vec4(v,1.0);}}",
+                i + 10, i
+            )).unwrap();
+            let fsh = gl_call(&mut c, "glCreateShader", &[0x8b30]);
+            let fptr = fsrc.as_ptr() as u64;
+            gl_call(&mut c, "glShaderSource", &[fsh, 1, &fptr as *const u64 as u64, 0]);
+            gl_call(&mut c, "glCompileShader", &[fsh]);
+            let pr = gl_call(&mut c, "glCreateProgram", &[]);
+            gl_call(&mut c, "glAttachShader", &[pr, vs]);
+            gl_call(&mut c, "glAttachShader", &[pr, fsh]);
+            gl_call(&mut c, "glLinkProgram", &[pr]);
+            let mut bl = 0i32;
+            gl_call(&mut c, "glGetProgramiv", &[pr, 0x8741, &mut bl as *mut i32 as u64]);
+            let mut b = vec![0u8; bl as usize];
+            let (mut ol, mut of) = (0i32, 0u32);
+            gl_call(&mut c, "glGetProgramBinary", &[pr, bl as u64, &mut ol as *mut i32 as u64, &mut of as *mut u32 as u64, b.as_mut_ptr() as u64]);
+            b.truncate(ol.max(0) as usize);
+            cache.push((of, b));
+            gl_call(&mut c, "glDeleteShader", &[fsh]);
+            gl_call(&mut c, "glDeleteProgram", &[pr]);
+        }
+        let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = Instant::now();
+        for (fmt, b) in &cache {
+            let pr = gl_call(&mut c, "glCreateProgram", &[]);
+            gl_call(&mut c, "glProgramBinary", &[pr, *fmt as u64, b.as_ptr() as u64, b.len() as u64]);
+            gl_call(&mut c, "glDeleteProgram", &[pr]);
+        }
+        let reload_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "Fase 3 GLES Program Binary (x{n_sh}): GLSL={compile_ms:.2} ms vs Binary={reload_ms:.2} ms ({:.1}x faster!)",
+            compile_ms / reload_ms.max(0.001)
+        );
+
+        gl_call(&mut c, "glDeleteShader", &[vs]);
+        gl_call(&mut c, "glDeleteShader", &[fs]);
+        gl_call(&mut c, "glDeleteProgram", &[prog]);
+        gl_call(&mut c, "glDeleteProgram", &[prog2]);
+        gl_call(&mut c, "glDeleteProgram", &[prog3]);
+    }
+
+    #[test]
+    #[ignore]
+    fn astc_pool_bench() {
+        gl::pool::game(true);
+        for (w, h) in [(1024usize, 1024usize), (2048, 2048)] {
+            let bytes = gl::astc::size(0x93b0, w, h);
+            let mut data = vec![0u8; bytes];
+            for (i, chunk) in data.chunks_exact_mut(16).enumerate() {
+                chunk[0] = 0x43; chunk[1] = 0x80; chunk[2] = (i & 0xff) as u8; chunk[3] = ((i >> 8) & 0xff) as u8;
+                chunk[4] = 0x55; chunk[5] = 0xaa; chunk[6] = 0x33; chunk[7] = 0xcc;
+                chunk[8] = 0x12; chunk[9] = 0x34; chunk[10] = 0x56; chunk[11] = 0x78;
+                chunk[12] = 0x9a; chunk[13] = 0xbc; chunk[14] = 0xde; chunk[15] = 0xf0;
+            }
+            let _ = gl::astc::picture(0x93b0, w, h, &data).unwrap();
+            let iters = if w == 1024 { 10 } else { 5 };
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let out = gl::astc::picture(0x93b0, w, h, &data).unwrap();
+                std::hint::black_box(out);
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+            eprintln!("Fase 3 ASTC 4x4 {w}x{h} (persistent pool, game=true): {ms:.2} ms / texture");
+        }
     }
 }

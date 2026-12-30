@@ -1,8 +1,20 @@
 # Apps that have been tried
 
-368 free apps from [F-Droid](https://f-droid.org) were opened on a new device each, under Linux: first with the network and left alone, then without it while a program tapped, scrolled and went back at random. Somebody looked at a picture of the end of both runs, and the logs were searched for crashes. Where these pictures said too little, the app was used a bit further: a note written, a song played, a file opened. **152 work, 17 work with limits, 179 start but show little without an account, a server or another device, and 20 do not work.**
+## TinyDroid Fork
 
-"Works" means that an app showed what it is for and did not end by itself, not that everything in it was tried. For these runs the source was changed so that a program may tap in released apps; what you download [does not let it](usage.md#what-tinydroid-does-not-do-and-why). What no app has here, such as a camera or Google's services, stands in the [limitations](usage.md#limitations). If one of these fails for you, or another one does, please [report it](../CONTRIBUTING.md).
+Apps tested on this experimental fork.
+
+| App | Version | Tried | Result |
+|---|---|---|---|
+| All online gacha games | - | Blocked by anti cheat | not working |
+| Clash Of Clans | - | Blocked by anti cheat | not working |
+| [microG Settings](https://github.com/microg/GmsCore/releases/tag/v0.3.19.252432) | 0.3.19.252432 | settings, Google sign-in | works |
+| [Aurora Store](https://f-droid.org/packages/com.aurora.store/) | 4.8.4 | installing apps | works |
+| Swordigo | - | Playable | works |
+| Geometry Dash Lite | - | Playable | works |
+
+
+## TinyDroid Official
 
 | App | Version | Tried | Result |
 |---|---|---|---|

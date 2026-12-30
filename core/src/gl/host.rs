@@ -46,7 +46,21 @@ pub fn setting(s: &str) -> bool { named(s).map(|w| SET.store(w, Relaxed)).is_som
 pub fn prefer_gpu(on: bool) { PREFER.store(on, Relaxed); }
 /// Is this a game, that may expect what the drivers of phones do?
 pub fn game() -> bool { PREFER.load(Relaxed) }
-fn env() -> &'static (u8, bool, bool, bool, bool) { static E: std::sync::OnceLock<(u8, bool, bool, bool, bool)> = std::sync::OnceLock::new(); E.get_or_init(|| { let v = std::env::var("TINYDROID_GL").unwrap_or_default(); (v.split(',').find_map(named).unwrap_or(0), v.split(',').any(|x| x == "desktop"), v.split(',').any(|x| x == "noastc"), v.split(',').any(|x| x == "direct"), v.split(',').any(|x| x == "nodraw")) }) }
+fn env() -> &'static (u8, bool, bool, bool, bool, bool, bool) {
+    static E: std::sync::OnceLock<(u8, bool, bool, bool, bool, bool, bool)> = std::sync::OnceLock::new();
+    E.get_or_init(|| {
+        let v = std::env::var("TINYDROID_GL").unwrap_or_default();
+        (
+            v.split(',').find_map(named).unwrap_or(0),
+            v.split(',').any(|x| x == "desktop"),
+            v.split(',').any(|x| x == "noastc"),
+            v.split(',').any(|x| x == "direct"),
+            v.split(',').any(|x| x == "nodraw"),
+            v.split(',').any(|x| x == "nobin"),
+            v.split(',').any(|x| x == "noaside"),
+        )
+    })
+}
 /// For tests: the big OpenGL even if there is OpenGL ES
 pub fn desktop() -> bool { env().1 }
 /// 0: no, 1: if it is a real one, 2: whatever there is
@@ -92,10 +106,20 @@ own! {
     glShaderSource(s: u32, n: i32, p: *const *const c_char, l: *const i32); glGetShaderiv(s: u32, e: u32, p: *mut i32); glGetShaderInfoLog(s: u32, n: i32, l: *mut i32, p: *mut u8); glLinkProgram(p: u32); glGetProgramiv(p: u32, e: u32, v: *mut i32); glGetProgramInfoLog(s: u32, n: i32, l: *mut i32, p: *mut u8); glGetAttachedShaders(p: u32, n: i32, c: *mut i32, s: *mut u32); glGetUniformLocation(p: u32, n: *const c_char) -> i32; glGetUniformiv(p: u32, l: i32, v: *mut i32);
     glCreateShader(k: u32) -> u32; glCompileShader(s: u32); glDeleteShader(s: u32); glCreateProgram() -> u32; glAttachShader(p: u32, s: u32); glUseProgram(p: u32); glUniform4f(l: i32, x: f32, y: f32, z: f32, w: f32); glDrawArrays(k: u32, a: i32, n: i32); glBlendFunc(s: u32, d: u32); glGenTextures(n: i32, p: *mut u32);
 }
+/// Magic header for driver-keyed GLES program binaries (`[MAGIC, driver_sig]`).
+const BIN_MAGIC: u64 = 0x5444_5042_3031_5631; // "TDPB01V1"
+const BIN_HDR: usize = 16;
+
+fn fnv1a64(b: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &x in b { h ^= x as u64; h = h.wrapping_mul(0x0000_0100_0000_01b3); }
+    h
+}
+
 /// One function of the application's: where the driver has it, which of its arguments are floats, and what we do instead
 #[derive(Clone, Copy)]
 struct Entry { at: usize, fl: u16, own: Option<api::Fun> }
-struct Card { drv: Box<dyn Driver>, cur: u64, /* the function that runs */ k: usize, f: Vec<Entry>, o: Own, es: bool, ver: (i32, i32), name: String, /* so much of it is the card alone */ short: usize, exts: String, packed: Vec<i32>, bgra: bool, astc: bool, lag: Lag }
+struct Card { drv: Box<dyn Driver>, cur: u64, /* the function that runs */ k: usize, f: Vec<Entry>, o: Own, es: bool, ver: (i32, i32), name: String, /* so much of it is the card alone */ short: usize, exts: String, packed: Vec<i32>, bin_fmts: Vec<i32>, bin_sig: u64, get_bin: usize, set_bin: usize, max_sh_threads: usize, bgra: bool, astc: bool, lag: Lag }
 /// Does the card keep up? When a picture comes it is asked whether it is done with the one before the last (the last one may still be on its way through the driver although nobody is
 /// too slow): the fences of both, the context that they belong to, whether showing the last one took long, how often it was asked, and how often it was not done; both
 /// once more for the log
@@ -152,14 +176,26 @@ impl Card {
             f.push(Entry { at: if own.is_some() && k >= api::API.len() { 0 } else { find(n) }, fl: floats(n), own });
             k += 1;
         }
-        let mut c = Card { drv, cur: h, k: 0, f, o, es, ver: (0, 0), name: String::new(), short: 0, exts: String::new(), packed: vec![], bgra: true, astc: true, lag: Lag::default() };
+        let get_bin = find("glGetProgramBinary");
+        let set_bin = find("glProgramBinary");
+        let max_sh_threads = find("glMaxShaderCompilerThreadsKHR");
+        let mut c = Card { drv, cur: h, k: 0, f, o, es, ver: (0, 0), name: String::new(), short: 0, exts: String::new(), packed: vec![], bin_fmts: vec![], bin_sig: 0, get_bin, set_bin, max_sh_threads, bgra: true, astc: true, lag: Lag::default() };
         let s = |p: *const c_char| if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned() };
         let (vendor, renderer, version) = (s(c.glGetString(0x1f00)), s(c.glGetString(0x1f01)), s(c.glGetString(0x1f02)));
         let v = |c: &Card, e: u32| { let mut v = 0; c.glGetIntegerv(e, &mut v); v };
         let (ver, n) = ((v(&c, 0x821b), v(&c, 0x821c)), v(&c, 0x821d));
         (c.name, c.short) = (format!("{renderer} ({vendor}), {version}"), renderer.len());
+        c.bin_sig = fnv1a64(c.name.as_bytes());
         if ver.0 < 3 || !es && ver < (4, 3) { return Err(format!("{} is too old", c.name)); }
         let have: Vec<String> = (0..n.clamp(0, 4096) as u32).map(|k| s(c.glGetStringi(0x1f03, k))).collect();
+        if !env().5 && c.get_bin != 0 && c.set_bin != 0 {
+            let bn = v(&c, 0x87fe).clamp(0, 64) as usize;
+            if bn > 0 {
+                let mut bf = vec![0i32; bn];
+                c.glGetIntegerv(0x87ff, bf.as_mut_ptr());
+                c.bin_fmts = bf;
+            }
+        }
         let n = v(&c, 0x86a2).clamp(0, 1024) as usize;
         let mut packed = vec![0i32; n + 64];
         c.glGetIntegerv(0x86a3, packed.as_mut_ptr());
@@ -170,13 +206,24 @@ impl Card {
         let has = |n: &str| have.iter().any(|h| h == n);
         let mut exts: Vec<&str> = if es { PLAIN.split(' ').filter(|n| has(n)).collect() } else { api::EXT2.split(' ').chain(api::EXT3.trim().split(' ')).collect() };
         for (n, ask) in ALSO { if !exts.contains(n) && (ask.is_empty() || ask.split(' ').any(&has)) { exts.push(n); } }
+        if !c.bin_fmts.is_empty() && !exts.contains(&"GL_OES_get_program_binary") { exts.push("GL_OES_get_program_binary"); }
+        if c.max_sh_threads != 0 && (has("GL_KHR_parallel_shader_compile") || has("GL_ARB_parallel_shader_compile")) && !exts.contains(&"GL_KHR_parallel_shader_compile") {
+            exts.push("GL_KHR_parallel_shader_compile");
+            // Enable driver parallel shader compilation across background threads by default
+            let set_th: unsafe extern "system" fn(u32) = unsafe { std::mem::transmute(c.max_sh_threads) };
+            unsafe { set_th(u32::MAX); }
+        }
         c.exts = exts.join(" ");
         for (e, f) in S3TC { if c.exts.contains(e) { for f in *f { if !packed.contains(f) { packed.push(*f); } } } }
         if c.exts.contains("texture_compression_astc_ldr") { for f in (0x93b0..=0x93bd).chain(0x93d0..=0x93dd) { if !packed.contains(&f) { packed.push(f); } } }
         c.packed = packed;
         c.bgra = !es || has("GL_EXT_texture_format_BGRA8888");
-        // `noastc` in TINYDROID_GL: as on cards without it
-        c.astc = has("GL_KHR_texture_compression_astc_ldr") && !env().2;
+        // `noastc` in TINYDROID_GL: as on cards without it.
+        // On Windows, AMD Radeon GPUs (ATI/AMD) lack hardware ASTC silicon; `atio6axx.dll` emulates ASTC in software
+        // and crashes with a null-pointer read (0xc0000005) on UE4 ASTC textures (e.g. Wuthering Waves).
+        // Decode ASTC with Tinydroid's persistent worker pool instead unless the user explicitly overrides with `TINYDROID_GL=astc`.
+        let amd_sw_astc = cfg!(windows) && (vendor.contains("ATI") || vendor.contains("AMD")) && !std::env::var("TINYDROID_GL").map_or(false, |v| v.split(',').any(|x| x == "astc"));
+        c.astc = has("GL_KHR_texture_compression_astc_ldr") && !env().2 && !amd_sw_astc;
         while c.glGetError() != 0 {}
         Ok(c)
     }
@@ -309,8 +356,8 @@ impl Shot {
     /// Line 0 is at the bottom.
     fn px(&self) -> *const u8 {
         if let Some(a) = &*self.all.borrow() { return a.as_ptr(); }
-        if self.col != 0 { let mut v = vec![0; (self.w * self.h * 4) as usize]; if self.open().is_some() { card().glReadPixels(0, 0, self.w, self.h, 0x1908, 0x1401, v.as_mut_ptr()); } *self.all.borrow_mut() = Some(v); return self.px(); }
-        if self.at.get().is_null() { let t = show::now(); if let Some(old) = self.g.enter() { let d = card(); d.glBindBuffer(0x88eb, self.buf); self.at.set(d.glMapBufferRange(0x88eb, 0, (self.w * self.h * 4) as isize, 1)); d.glBindBuffer(0x88eb, old); } WAITED.fetch_add(show::now() - t, Relaxed); }
+        if self.col != 0 { let mut v = vec![0; (self.w * self.h * 4) as usize]; if self.open().is_some() { let d = card(); crate::hands::aside(|| d.glReadPixels(0, 0, self.w, self.h, 0x1908, 0x1401, v.as_mut_ptr())); } *self.all.borrow_mut() = Some(v); return self.px(); }
+        if self.at.get().is_null() { let t = show::now(); if let Some(old) = self.g.enter() { let d = card(); d.glBindBuffer(0x88eb, self.buf); let ptr = crate::hands::aside(|| d.glMapBufferRange(0x88eb, 0, (self.w * self.h * 4) as isize, 1)); self.at.set(ptr); d.glBindBuffer(0x88eb, old); } WAITED.fetch_add(show::now() - t, Relaxed); }
         if self.at.get().is_null() { *self.all.borrow_mut() = Some(vec![0; (self.w * self.h * 4) as usize]); return self.px(); }
         self.at.get()
     }
@@ -523,6 +570,13 @@ fn pass(c: &mut Context, a: &A) -> u64 {
     if e.at == 0 { return c.fail(INVALID_OPERATION); }
     unsafe { raw(&e, a) }
 }
+/// Hand a blocking call to the driver outside the BIG lock so worker hands keep running.
+fn pass_aside(c: &mut Context, a: &A) -> u64 {
+    let d = card();
+    let e = d.f[d.k];
+    if e.at == 0 { return c.fail(INVALID_OPERATION); }
+    if env().6 { unsafe { raw(&e, a) } } else { crate::hands::aside(|| unsafe { raw(&e, a) }) }
+}
 pub fn call(c: &mut Context, k: usize, a: &A) -> u64 {
     let d = card();
     d.now(c.gpu.as_ref().unwrap().h);
@@ -610,8 +664,20 @@ fn astc(c: &mut Context, a: &A, part: bool, deep: bool) -> u64 {
     // out of memory, or out of a buffer
     let lent = c.unpackb != 0;
     let src = if lent { dv.glMapBufferRange(0x88ec, p as isize, n as isize, 1) as *const u8 } else { p as usize as *const u8 };
-    let mut px = vec![];
-    if src as usize >= 4096 && n > 0 { for k in 0..d { px.extend(astc::picture(f, w, h, unsafe { std::slice::from_raw_parts(src.add(k * one), one) }).unwrap_or_default()); } }
+    let slice_bytes = w * h * 4;
+    let mut px = Vec::new();
+    if src as usize >= 4096 && n > 0 && slice_bytes > 0 && d > 0 {
+        let total = slice_bytes * d;
+        px = Vec::with_capacity(total);
+        unsafe { px.set_len(total); }
+        for k in 0..d {
+            let s = unsafe { std::slice::from_raw_parts(src.add(k * one), one) };
+            let out = &mut px[k * slice_bytes..(k + 1) * slice_bytes];
+            if astc::decode_into(f, w, h, s, out).is_none() {
+                out.fill(0);
+            }
+        }
+    }
     if lent { dv.glUnmapBuffer(0x88ec); }
     let q = if px.is_empty() { std::ptr::null() } else { px.as_ptr() };
     if part && px.is_empty() { return 0; }
@@ -667,8 +733,10 @@ fn ask(c: &mut Context, a: &A, how: u8) -> u64 {
     let v: Vec<i64> = match a.u(0) {
         0x8ca6 => vec![c.fd as i64], 0x8caa => vec![c.fr as i64], 0x8069 | 0x8d67 => { let u = c.unit; vec![unit(c, u)[(a.u(0) == 0x8d67) as usize] as i64] }
         0x821b => vec![d.ver.0 as i64], 0x821c => vec![d.ver.1 as i64], 0x821d => vec![d.exts.split(' ').count() as i64], 0x86a2 => vec![d.packed.len() as i64], 0x86a3 => d.packed.iter().map(|v| *v as i64).collect(),
-        // programs that somebody kept would not fit the next driver
-        0x87fe | 0x8df9 => vec![0], 0x87ff | 0x8df8 => vec![], 0x8dfa => vec![1], 0x0c02 if c.fr == 0 => vec![0x405], 0x8825 if c.fd == 0 => vec![0x405],
+        // Driver-keyed program binary cache: safe across GPU/driver updates
+        0x87fe => vec![d.bin_fmts.len() as i64],
+        0x87ff => d.bin_fmts.iter().map(|v| *v as i64).collect(),
+        0x8df9 => vec![0], 0x8df8 => vec![], 0x8dfa => vec![1], 0x0c02 if c.fr == 0 => vec![0x405], 0x8825 if c.fd == 0 => vec![0x405],
         _ => return pass(c, a),
     };
     for (k, v) in v.into_iter().enumerate() { match how { b'z' => if a.p(1) >= 4096 { unsafe { *(a.p(1) as usize as *mut u8).add(k) = (v != 0) as u8; } }, b'f' => w32(a.p(1), k, (v as f32).to_bits()), b'l' => { w32(a.p(1), k * 2, v as u32); w32(a.p(1), k * 2 + 1, (v >> 32) as u32); } _ => w32(a.p(1), k, v as u32) } }
@@ -747,7 +815,7 @@ static OWN: &[Named] = &[
         let (d, p) = (card(), a.u(0));
         let (mut n, mut l, mut ok) = (0, [0u32; 8], 0);
         d.glGetAttachedShaders(p, 8, &mut n, l.as_mut_ptr());
-        d.glLinkProgram(p);
+        if env().6 { d.glLinkProgram(p); } else { crate::hands::aside(|| d.glLinkProgram(p)); }
         let g = c.gpu.as_mut().unwrap();
         let names: Vec<String> = { let s = g.g.sh.borrow(); l[..n.clamp(0, 8) as usize].iter().filter_map(|x| s.get(x)).flat_map(|s| s.1.clone()).collect() };
         let mut pr = g.g.pr.borrow_mut();
@@ -764,6 +832,76 @@ static OWN: &[Named] = &[
     ("glDeleteProgram", |c, a| { let r = pass(c, a); if a.u(0) != c.prog { c.gpu.as_ref().unwrap().g.pr.borrow_mut().remove(&a.u(0)); } r }),
     ("glDeleteShader", |c, a| pass(c, a)),
     ("glGetActiveUniform", |c, a| { let r = pass(c, a); if let Some(l) = c.gpu.as_ref().unwrap().g.pr.borrow().get(&a.u(0)) { if a.p(6) >= 4096 && a.n(2) > 0 { let n = unsafe { CStr::from_ptr(a.p(6) as usize as *const c_char) }.to_string_lossy(); if l.iter().any(|l| l.0 == n) { w32(a.p(5), 0, 0x8d66); } } } r }),
-    ("glGetProgramiv", |c, a| { if matches!(a.u(1), 0x8741) { w32(a.p(2), 0, 0); return 0; } pass(c, a) }), ("glGetProgramBinary", |c, _| c.fail(INVALID_OPERATION)), ("glShaderBinary", |c, _| c.fail(INVALID_ENUM)), ("glProgramParameteri", |c, a| if a.u(1) == 0x8257 { 0 } else { pass(c, a) }),
-    ("glGetFixedv", |c, _| c.fail(INVALID_ENUM)), ("glClear", |c, a| pass(c, a)), ("glMaxShaderCompilerThreadsKHR", |_, _| 0),
+    ("glGetProgramiv", |c, a| {
+        if a.u(1) == 0x8741 {
+            // GL_PROGRAM_BINARY_LENGTH: add BIN_HDR for our driver-signature envelope (skip video-translated programs)
+            let d = card();
+            let p = a.u(0);
+            if d.bin_fmts.is_empty() || c.gpu.as_ref().unwrap().g.pr.borrow().contains_key(&p) {
+                w32(a.p(2), 0, 0);
+                return 0;
+            }
+            let mut len = 0i32;
+            d.glGetProgramiv(p, 0x8741, &mut len);
+            w32(a.p(2), 0, if len > 0 { (len as usize + BIN_HDR) as u32 } else { 0 });
+            return 0;
+        }
+        pass(c, a)
+    }),
+    ("glGetProgramBinary", |c, a| {
+        let d = card();
+        let (prog, buf_size, len_p, fmt_p, bin_p) = (a.u(0), a.n(1), a.p(2), a.p(3), a.p(4));
+        if d.bin_fmts.is_empty() || d.get_bin == 0 || c.gpu.as_ref().unwrap().g.pr.borrow().contains_key(&prog) {
+            return c.fail(INVALID_OPERATION);
+        }
+        if buf_size < BIN_HDR as i32 || bin_p < 4096 || fmt_p < 4096 {
+            return c.fail(INVALID_VALUE);
+        }
+        let f: unsafe extern "system" fn(u32, i32, *mut i32, *mut u32, *mut u8) = unsafe { std::mem::transmute(d.get_bin) };
+        let mut out_len = 0i32;
+        let mut out_fmt = 0u32;
+        unsafe { f(prog, buf_size - BIN_HDR as i32, &mut out_len, &mut out_fmt, (bin_p as usize + BIN_HDR) as *mut u8); }
+        if out_len > 0 {
+            unsafe {
+                let hdr = bin_p as usize as *mut u64;
+                hdr.write_unaligned(BIN_MAGIC);
+                hdr.add(1).write_unaligned(d.bin_sig);
+                (fmt_p as usize as *mut u32).write_unaligned(out_fmt);
+                if len_p >= 4096 { (len_p as usize as *mut i32).write_unaligned(out_len + BIN_HDR as i32); }
+            }
+        } else if len_p >= 4096 {
+            unsafe { (len_p as usize as *mut i32).write_unaligned(0); }
+        }
+        0
+    }),
+    ("glProgramBinary", |c, a| {
+        let d = card();
+        let (prog, fmt, bin_p, len) = (a.u(0), a.u(1), a.p(2), a.n(3));
+        c.gpu.as_ref().unwrap().g.pr.borrow_mut().remove(&prog);
+        if d.bin_fmts.is_empty() || d.set_bin == 0 || !d.bin_fmts.contains(&(fmt as i32)) {
+            return c.fail(INVALID_ENUM);
+        }
+        if len <= BIN_HDR as i32 || bin_p < 4096 {
+            return c.fail(INVALID_VALUE);
+        }
+        let (magic, sig) = unsafe {
+            let hdr = bin_p as usize as *const u64;
+            (hdr.read_unaligned(), hdr.add(1).read_unaligned())
+        };
+        // Reject stale binaries from a different GPU or updated driver version so the app cleanly re-compiles
+        if magic != BIN_MAGIC || sig != d.bin_sig {
+            return c.fail(INVALID_VALUE);
+        }
+        let f: unsafe extern "system" fn(u32, u32, *const u8, i32) = unsafe { std::mem::transmute(d.set_bin) };
+        let payload = (bin_p as usize + BIN_HDR) as *const u8;
+        let payload_len = len - BIN_HDR as i32;
+        crate::hands::aside(|| unsafe { f(prog, fmt, payload, payload_len) });
+        if c.prog == prog { c.gpu.as_mut().unwrap().video = false; }
+        0
+    }),
+    ("glShaderBinary", |c, _| c.fail(INVALID_ENUM)),
+    ("glProgramParameteri", |c, a| if a.u(1) == 0x8257 && card().bin_fmts.is_empty() { 0 } else { pass(c, a) }),
+    ("glGetFixedv", |c, _| c.fail(INVALID_ENUM)), ("glClear", |c, a| pass(c, a)),
+    ("glMaxShaderCompilerThreadsKHR", |_, a| { let p = card().max_sh_threads; if p != 0 { let f: unsafe extern "system" fn(u32) = unsafe { std::mem::transmute(p) }; unsafe { f(a.u(0)); } } 0 }),
+    ("glCompileShader", |c, a| pass_aside(c, a)), ("glFinish", |c, a| pass_aside(c, a)), ("glClientWaitSync", |c, a| pass_aside(c, a)),
 ];

@@ -489,7 +489,51 @@ fn turn(vm: &mut Vm, t: &'static mut Thread, k: u8, until: u64) {
         if calls & 15 == 0 { let now = vm.host.now(); if now - start > TURN || now >= until || k == FIRST && CALL.load(Relaxed) { break; } }
         c.cpu.yields = 0;
         let from = if told.on { ticks() } else { 0 };
-        let (s, used) = if many() { RUN.fetch_add(1, SeqCst); free(vm, || { let r = spent(0, || c.cpu.run(slice)); RUN.fetch_sub(1, SeqCst); r }) } else { c.cpu.run(slice) };
+        let mut vk_fast_calls = 0u64;
+        let (s, used) = if many() {
+            RUN.fetch_add(1, SeqCst);
+            free(vm, || {
+                let r = spent(0, || {
+                    let mut left = slice;
+                    let mut total = 0u32;
+                    loop {
+                        let (s, u) = c.cpu.run(left);
+                        total = total.saturating_add(u);
+                        // Lock-free fast path for non-blocking Vulkan calls (e.g. vkCmd*):
+                        // stay completely outside BIG lock across consecutive command-buffer calls!
+                        if let Stop::Hle(n) = s {
+                            if (crate::a64::vk::FIRST..hle::NAMED).contains(&n) {
+                                if let Some((host, fl, alloc, false)) = crate::vk::fast_entry(n - crate::a64::vk::FIRST) {
+                                    let res = crate::a64::trap::catch(|| {
+                                        let a = crate::a64::vk::extract_args(c, alloc);
+                                        unsafe { crate::vk::call_raw(host, fl, &a) }
+                                    });
+                                    if let Some(v) = res {
+                                        vk_fast_calls += 1;
+                                        c.pend = Pend::None;
+                                        c.cpu.w(0, v);
+                                        c.cpu.pc = c.cpu.x[30];
+                                        if c.tail != 0 { c.cpu.x[30] = c.tail; c.tail = 0; }
+                                        left = left.saturating_sub(u.max(64));
+                                        if left == 0 || vk_fast_calls >= 64 || c.cpu.halt {
+                                            break (Stop::Budget, total);
+                                        }
+                                        continue;
+                                    }
+                                    crate::a64::trap::said();
+                                }
+                            }
+                        }
+                        break (s, total);
+                    }
+                });
+                RUN.fetch_sub(1, SeqCst);
+                r
+            })
+        } else {
+            c.cpu.run(slice)
+        };
+        if vk_fast_calls != 0 { p.hle_calls += vk_fast_calls; }
         // somebody may have collected meanwhile, and called everybody an old one: what this one gets hold of from now on has to be looked at the next time
         t.fresh = true;
         if told.on { told.arm(t.id, from); }
@@ -540,6 +584,32 @@ fn turn(vm: &mut Vm, t: &'static mut Thread, k: u8, until: u64) {
                     // it was done meanwhile (`errand`): ask again
                     Err(Trap::Yield) => { ystreak = 0; c.cpu.pc -= 4; break; }
                     Err(x) => { c.trap = Some(x); home(vm, t); break; }
+                }
+            }
+            Stop::Hle(n) if (crate::a64::vk::FIRST..hle::NAMED).contains(&n) && crate::vk::fast_entry(n - crate::a64::vk::FIRST).is_some() => {
+                // Blocking (or single-hand) non-intercepted Vulkan calls run on this worker hand outside BIG lock.
+                let (host, fl, alloc, _blocking) = crate::vk::fast_entry(n - crate::a64::vk::FIRST).unwrap();
+                ystreak = 0;
+                p.hle_calls += 1;
+                let from = if told.on { ticks() } else { 0 };
+                let r = if many() {
+                    if k != FIRST { AWAY.fetch_add(1, SeqCst); }
+                    let r = free(vm, || crate::a64::trap::catch(|| {
+                        let a = crate::a64::vk::extract_args(c, alloc);
+                        unsafe { crate::vk::call_raw(host, fl, &a) }
+                    }));
+                    if k != FIRST { AWAY.fetch_sub(1, SeqCst); }
+                    r
+                } else {
+                    crate::a64::trap::catch(|| {
+                        let a = crate::a64::vk::extract_args(c, alloc);
+                        unsafe { crate::vk::call_raw(host, fl, &a) }
+                    })
+                };
+                if told.on { told.add(ledger::GL, from); }
+                match r {
+                    Some(v) => { c.pend = Pend::None; c.cpu.w(0, v); c.cpu.pc = c.cpu.x[30]; if c.tail != 0 { c.cpu.x[30] = c.tail; c.tail = 0; } }
+                    None => { crate::a64::trap::said(); c.due = Some(s); home(vm, t); break; }
                 }
             }
             Stop::Hle(n) if n != 0 && easy(n) => {

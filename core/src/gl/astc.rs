@@ -198,28 +198,65 @@ fn plain(d: u128, bw: usize, bh: usize, srgb: bool, out: &mut [[u8; 4]]) -> Opti
     } }
     Some(())
 }
-/// A whole picture
-pub fn picture(f: u32, w: usize, h: usize, d: &[u8]) -> Option<Vec<u8>> {
+/// Decode an entire ASTC picture directly into a caller-provided RGBA8 buffer (`out.len() >= w * h * 4`).
+/// Uses the persistent `gl::pool::shared()` worker pool for large textures to avoid spawning OS threads per upload.
+pub fn decode_into(f: u32, w: usize, h: usize, d: &[u8], out: &mut [u8]) -> Option<()> {
     let (bw, bh, srgb) = shape(f)?;
-    if d.len() < size(f, w, h) { return None; }
-    let mut o = vec![0u8; w * h * 4];
+    if d.len() < size(f, w, h) || out.len() < w * h * 4 { return None; }
     let line = w.div_ceil(bw) * 16;
-    // rows of blocks for as many threads as there are processors, if it is worth the while
-    let n = if w * h < 1 << 16 { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()).min(8) };
     let rows = h.div_ceil(bh);
-    let some = rows.div_ceil(n).max(1);
-    let job = |o: &mut [u8], d: &[u8]| {
+    let decode_row = |by: usize, dst_ptr: *mut u8, dst_len: usize| {
+        let row_y = by * bh;
+        let row_h = bh.min(h - row_y);
+        let src_row = &d[by * line..(by + 1) * line];
         let mut px = [[0u8; 4]; 144];
-        for (o, d) in o.chunks_mut(w * 4 * bh).zip(d.chunks(line)) {
-            for (bx, b) in d.chunks_exact(16).enumerate() {
-                block(b.try_into().unwrap(), bw, bh, srgb, &mut px);
-                let n = bw.min(w - bx * bw);
-                for (y, l) in o.chunks_mut(w * 4).enumerate() { for x in 0..n { l[(bx * bw + x) * 4..][..4].copy_from_slice(&px[y * bw + x]); } }
+        let row_off = row_y * w * 4;
+        let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr.add(row_off), (row_h * w * 4).min(dst_len - row_off)) };
+        for (bx, b) in src_row.chunks_exact(16).enumerate() {
+            block(b.try_into().unwrap(), bw, bh, srgb, &mut px);
+            let n = bw.min(w - bx * bw);
+            let x_off = bx * bw * 4;
+            for y in 0..row_h {
+                let l = &mut dst_slice[y * w * 4 + x_off..y * w * 4 + x_off + n * 4];
+                let src_px = &px[y * bw..y * bw + n];
+                let src_bytes = unsafe { std::slice::from_raw_parts(src_px.as_ptr() as *const u8, n * 4) };
+                l.copy_from_slice(src_bytes);
             }
         }
     };
-    // these threads are gone again in a moment, and the host does not know them: a page that has to be brought first comes here (see hands.rs, `hello`)
-    if n > 1 { for p in d.chunks(4096) { std::hint::black_box(p[0]); } std::hint::black_box(d[d.len() - 1]); }
-    if n == 1 { job(&mut o, d); } else { std::thread::scope(|s| for (o, d) in o.chunks_mut(w * 4 * bh * some).zip(d.chunks(line * some)) { s.spawn(move || job(o, d)); }); }
+    if w * h < 1 << 16 || rows <= 1 {
+        let ptr = out.as_mut_ptr();
+        let len = out.len();
+        for by in 0..rows { decode_row(by, ptr, len); }
+        return Some(());
+    }
+    let pool = super::pool::shared();
+    if pool.helpers() == 0 {
+        let ptr = out.as_mut_ptr();
+        let len = out.len();
+        for by in 0..rows { decode_row(by, ptr, len); }
+        return Some(());
+    }
+    // Chunk into ~4 tasks per worker for good load balancing and low atomic overhead
+    let chunks = ((pool.helpers() + 1) * 4).min(rows);
+    let per = rows.div_ceil(chunks);
+    let out_addr = out.as_mut_ptr() as usize;
+    let out_len = out.len();
+    pool.run(chunks, &|c, _| {
+        let start = c * per;
+        let end = (start + per).min(rows);
+        for by in start..end {
+            decode_row(by, out_addr as *mut u8, out_len);
+        }
+    });
+    Some(())
+}
+
+/// A whole picture
+pub fn picture(f: u32, w: usize, h: usize, d: &[u8]) -> Option<Vec<u8>> {
+    let n = w * h * 4;
+    let mut o = Vec::with_capacity(n);
+    unsafe { o.set_len(n); }
+    decode_into(f, w, h, d, &mut o)?;
     Some(o)
 }

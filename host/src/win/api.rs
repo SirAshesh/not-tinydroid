@@ -37,6 +37,7 @@ extern "system" {
     pub fn GetStdHandle(k: u32) -> H;
     pub fn TerminateProcess(h: H, code: u32) -> i32;
     pub fn GetModuleHandleW(n: *const u16) -> H;
+    pub fn GetModuleFileNameA(m: H, b: *mut u8, n: u32) -> u32;
     pub fn GetProcAddress(m: H, n: *const u8) -> usize;
     pub fn CreateFileW(n: *const u16, access: u32, share: u32, sa: usize, how: u32, flags: u32, like: H) -> H;
     pub fn CloseHandle(h: H) -> i32;

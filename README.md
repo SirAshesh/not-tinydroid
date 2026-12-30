@@ -8,6 +8,9 @@
   <img src="https://img.shields.io/badge/Android-11%20(API%2030)-2747FF" alt="Android 11, API 30">
 </p>
 
+> [!NOTE]
+> This repository is **for experimental Tinydroid only**, an experimental fork of [zhinea/tinydroid](https://github.com/zhinea/tinydroid) for testing features such as microG, Aurora Store, WebView2, and GPU/JIT experiments. It is not the official upstream release.
+
 > [!WARNING]
 > Tinydroid is not affiliated with any token, coin or crypto community. If anyone uses the name Tinydroid for one, it is not us. That includes the token on Solana.
 
@@ -54,7 +57,6 @@ Once a day the packages report how well Tinydroid ran, which apps crashed, and w
 Android Studio, Gradle, Flutter and React Native find the device like any other. On Linux, start it with `--adb` for that. `logcat`, `am instrument`, `run-as`, `forward` and `reverse` work, and your app reaches the computer as `10.0.2.2`, as in the official emulator. Only a debugger (JDWP) is missing so far. [More about adb](docs/usage.md#developing-with-adb)
 
 ## How it fits into 50 MB
-
 Emulators run a whole phone: a kernel, its drivers, some hundred processes. Tinydroid leaves the phone away and keeps what apps see of it.
 
 - **One process.** The framework of AOSP 11 runs on an own virtual machine for DEX code with a JIT, next to the app.
@@ -65,15 +67,25 @@ Emulators run a whole phone: a kernel, its drivers, some hundred processes. Tiny
 The details are in [an architecture document](docs/architecture.md).
 
 ## One device per computer
-
 Tinydroid is made for trying and developing apps, so it cannot be used to run a farm of phones. This is part of the source code, not a setting:
 
 - A computer runs one Tinydroid. Starting it again shows the window that is already open.
 - `adb` and scripts can tap, type and read the views only in apps that you are developing (debuggable ones).
-- It has no replacement for Google's services, no root, and says honestly that it is Tinydroid. Apps that insist on a certified phone will not run.
+- It has no root and says honestly that it is Tinydroid. Upstream has no replacement for Google's services; this experimental fork adds optional default **microG** and **Aurora Store** support (see [Default apps (experimental)](#default-apps-experimental)). Apps that insist on strict Play Integrity / a certified phone will still not run.
+
+## Default apps (experimental)
+This experimental fork includes automatic default app seeding (`host/src/defaults.rs`). On the first interactive launch, any APK placed in `<image>/system/etc/defaults/` that is not already installed is linked or copied into `storage/data/app/` so it can still be updated or uninstalled:
+- **microG Settings**
+- **microG Companion / FakeStore**
+- **Aurora Store**
+
+To fetch the default APKs into `<image>/system/etc/defaults/` (skipping files that are already present):
+
+    bash tools/dev /defaults.sh
+
+Uninstalling a seeded default is persisted via `storage/data/system/defaults/` until `storage/` is reset. Signature spoofing for microG can be toggled in **Settings → microG**.
 
 ## What works
-
 Apps made with Android's own views, Jetpack Compose, Flutter, React Native, web pages inside, or C and C++. OpenGL ES 3, video in H.264 and H.265, sound, files, the clipboard, split APKs, and the network.
 
 368 free apps from F-Droid were tried with it: 169 do what they are for, 179 start but mostly want an account, a server or a second device before they show more, and 20 do not work. [The list](docs/apps.md)
@@ -81,32 +93,12 @@ Apps made with Android's own views, Jetpack Compose, Flutter, React Native, web 
 Not there: camera, Bluetooth, Google Play and everything that needs it, 32-bit libraries. Heavy 3D games stutter without a graphics card. Web pages inside apps need Chrome or Chromium on the computer. [All limitations](docs/usage.md#limitations)
 
 ## Contributing
-
 An app that does not work is the most useful report there is: its name, where to get it, and the log. [CONTRIBUTING.md](CONTRIBUTING.md) says how to build, test and send a change. Tinydroid speaks English, Indonesian and Simplified Chinese so far, and [another language is one text file](CONTRIBUTING.md#translating). [Documentation](docs/)
 
 ## Support
-
 If you want to support the development of Tinydroid, you can do that through [GitHub Sponsors](https://github.com/sponsors/zhinea).
 
 A report about an app that fails, or a repair, helps just as much.
 
 ## License
-
-Tinydroid is under the [PolyForm Noncommercial License 1.0.0](LICENSE), with one more permission for developers who work alone.
-
-**Free:**
-
-- Personal and other noncommercial use.
-- Individual developers who work alone may use Tinydroid to develop and test their own apps, also if those apps cost money or earn some. The license itself does not say this, so it is given here and in [NOTICE](NOTICE) in addition.
-- Charities, schools, universities, public research and the other organizations that the [license](LICENSE) names under "Noncommercial Organizations".
-
-**A paid license is needed** if
-
-- a company uses Tinydroid, whether the app that it works on is free or paid, or
-- Tinydroid becomes a part or a feature of another product.
-
-For a paid license, or if you are not sure what holds for you, write to [fadla@biome.id](mailto:fadla@biome.id).
-
-Android's system files and some libraries belong to others and have their own licenses, listed in [NOTICE](NOTICE).
-
-Android is a trademark of Google LLC. Tinydroid is an independent project and has no connection with Google.
+For the upstream project and original license terms, see [https://github.com/zhinea/tinydroid](https://github.com/zhinea/tinydroid).

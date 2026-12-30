@@ -12,14 +12,27 @@ pub fn id(n: &str) -> Option<u16> {
     vk::register(n).map(|k| FIRST + k)
 }
 
-/// Dispatch a dynamically registered `vk*` function call from ARM64 registers/stack.
-pub fn call(vm: &mut Vm, c: &mut Ctx) -> NRes {
-    let k = (unsafe { *((c.cpu.pc - 4) as usize as *const u32) } >> 5 & 0xffff) as u16 - FIRST;
+/// Extract AAPCS64 integer, stack, and scalar float arguments into `vk::Args`.
+/// If `alloc >= 0`, zeros that integer slot to sanitize `pAllocator`.
+#[inline(always)]
+pub fn extract_args(c: &Ctx, alloc: i8) -> Args {
     let mut a = Args::default();
     a.i[..8].copy_from_slice(&c.cpu.x[..8]);
     let sp = c.cpu.sp;
-    for i in 0..8 { a.i[8 + i] = r64(sp + i as u64 * 8); }
+    if sp >= 4096 {
+        for i in 0..8 { a.i[8 + i] = r64(sp + i as u64 * 8); }
+    }
     for i in 0..8 { a.f[i] = f32::from_bits(c.cpu.v[i][0] as u32); }
+    if alloc >= 0 && (alloc as usize) < a.i.len() {
+        a.i[alloc as usize] = 0;
+    }
+    a
+}
+
+/// Dispatch a dynamically registered `vk*` function call from ARM64 registers/stack.
+pub fn call(vm: &mut Vm, c: &mut Ctx) -> NRes {
+    let k = (unsafe { *((c.cpu.pc - 4) as usize as *const u32) } >> 5 & 0xffff) as u16 - FIRST;
+    let a = extract_args(c, -1);
     Ok(vk::call(vm, k, &a))
 }
 

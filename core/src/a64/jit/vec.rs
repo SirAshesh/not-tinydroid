@@ -147,9 +147,9 @@ impl Gen {
 
     /// A register of this machine that nobody in this unit uses
     fn spare(&self) -> Option<u8> { (4..16).find(|h| !self.vmap_has(*h)) }
-    /// If there is none: one that is none of these, whose contents wait on the stack until `give_back`
-    fn lend(&mut self, not: &[usize]) -> u8 { let h = (4..16).find(|h| not.iter().all(|r| self.vhost(*r) != Some(*h))).unwrap(); self.vmovu_store(at(RSP, 0), h); h }
-    fn give_back(&mut self, h: u8) { self.vmovu(h, at(RSP, 0)); }
+    /// If there is none: one that is none of these, whose contents wait in `Cpu::scratch` until `give_back`
+    fn lend(&mut self, not: &[usize]) -> u8 { let h = (4..16).find(|h| not.iter().all(|r| self.vhost(*r) != Some(*h))).unwrap(); self.vmovu_store(super::gen::scratch(), h); h }
+    fn give_back(&mut self, h: u8) { self.vmovu(h, super::gen::scratch()); }
     /// a, or b in the bytes where the highest bit of m is set (newer processors only)
     fn blendv(&mut self, d: u8, a: u8, b: u8, m: u8) { self.a.vex(P66, 3, 0x4c, false, d, a, Rm::R(b), 1); self.a.u8(m << 4); }
 

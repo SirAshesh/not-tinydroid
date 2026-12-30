@@ -51,7 +51,7 @@ pub fn private(p: &str, b: &[u8]) -> std::io::Result<()> { use std::io::Write; u
 pub fn forget(d: &[u8]) { if !fs::is_file(d) { return; } let a = (d.as_ptr() as usize + 4095) & !4095; let e = (d.as_ptr() as usize + d.len()) & !4095; if e > a { unsafe { libc::madvise(a as *mut _, e - a, libc::MADV_DONTNEED); } } }
 /// Memory for translated code, for the whole program: 8 MiB are enough for everything that apps run often, only games get all of it.
 #[cfg(target_arch = "x86_64")]
-pub fn translate() -> Result<(), &'static str> { page::catch(); code::provide(64 << 20, std::env::var("TINYDROID_JIT").map_or(false, |v| v == "less"), page::guest().0) }
+pub fn translate() -> Result<(), &'static str> { page::catch(); code::provide(128 << 20, std::env::var("TINYDROID_JIT").map_or(false, |v| v == "less"), page::guest().0) }
 /// The same for code made from Java. Address space: how much of it may be used is up to the core.
 #[cfg(target_arch = "x86_64")]
 pub fn java_code() -> Result<tinydroid_core::dj::Space, &'static str> { page::catch(); code::java(64 << 20, 16 << 20) }

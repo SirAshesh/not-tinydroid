@@ -6,11 +6,23 @@ use crate::vm::Vm;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Host Vulkan loader (vulkan-1.dll on Windows, libvulkan.so.1 on Linux).
 pub trait Driver: Send {
     fn addr(&mut self, name: &CStr) -> usize;
+    /// Native host WSI surface extension (e.g. `"VK_KHR_win32_surface"` on Windows), if supported.
+    fn surface_ext(&self) -> Option<&'static str> { None }
+    /// Create a native host `VkSurfaceKHR` bound to a direct-present child window.
+    /// Returns `Some((host_vk_surface, width, height))` if a host window is open and direct mode is enabled.
+    fn create_surface(&mut self, _inst: u64, _gipa: usize) -> Option<(u64, u32, u32)> { None }
+    /// Destroy a native host `VkSurfaceKHR` previously created by `create_surface`.
+    fn destroy_surface(&mut self, _inst: u64, _gipa: usize, _surf: u64) {}
+    /// Sync child window geometry/visibility for direct presentation; returns current `(w, h)`.
+    fn present_sync(&mut self) -> Option<(u32, u32)> { None }
+    /// Hide any direct-present Vulkan child window.
+    fn hide(&mut self) {}
 }
 
 /// Arguments extracted from the ARM64 registers and stack.
@@ -40,6 +52,7 @@ const VK_IMAGE_LAYOUT_PRESENT_SRC_KHR: u32 = 1_000_001_002;
 const VK_STYPE_IMAGE_CREATE_INFO: u32 = 14;
 const VK_STYPE_BUFFER_CREATE_INFO: u32 = 12;
 const VK_STYPE_MEMORY_ALLOCATE_INFO: u32 = 5;
+const VK_STYPE_MAPPED_MEMORY_RANGE: u32 = 6;
 const VK_STYPE_FENCE_CREATE_INFO: u32 = 8;
 const VK_STYPE_COMMAND_POOL_CREATE_INFO: u32 = 39;
 const VK_STYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
@@ -52,6 +65,7 @@ const VK_STYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT: u32 = 1_000_128_004;
 fn res(r: i32) -> u64 { r as u32 as u64 }
 fn disabled() -> bool { std::env::var("TINYDROID_VK").is_ok_and(|v| v == "0" || v.split(',').any(|x| x == "off")) }
 fn verbose() -> bool { std::env::var("TINYDROID_VK").is_ok_and(|v| v.split(',').any(|x| x == "log")) }
+fn allow_layers() -> bool { std::env::var("TINYDROID_VK").is_ok_and(|v| v.split(',').any(|x| x == "layers")) }
 
 // ---- raw ABI invocation (ARM64 AAPCS64 args -> host x86-64 C ABI) ----
 
@@ -70,7 +84,8 @@ fn alloc_arg(n: &str) -> i8 {
     match n {
         "vkCreateInstance" | "vkDestroyInstance" | "vkDestroyDevice" => 1,
         "vkCreateGraphicsPipelines" | "vkCreateComputePipelines"
-        | "vkCreateRayTracingPipelinesKHR" | "vkCreateRayTracingPipelinesNV" => 4,
+        | "vkCreateRayTracingPipelinesNV" => 4,
+        "vkCreateRayTracingPipelinesKHR" => 5,
         "vkCreateSharedSwapchainsKHR" => 3,
         "vkAllocateMemory" | "vkFreeMemory" => 2,
         _ if n.starts_with("vkCreate") || n.starts_with("vkDestroy") => 2,
@@ -213,6 +228,12 @@ struct VkMemoryRequirements { size: u64, alignment: u64, type_bits: u32 }
 struct VkMemoryAllocateInfo { s_type: u32, p_next: *const c_void, size: u64, type_index: u32 }
 
 #[repr(C)]
+struct VkMappedMemoryRange { s_type: u32, p_next: *const c_void, mem: u64, offset: u64, size: u64 }
+
+#[repr(C)]
+struct VkPhysicalDeviceSurfaceInfo2KHR { s_type: u32, p_next: *const c_void, surface: u64 }
+
+#[repr(C)]
 struct VkImageCreateInfo {
     s_type: u32, p_next: *const c_void, flags: u32,
     image_type: u32, format: u32, extent: [u32; 3],
@@ -287,6 +308,8 @@ macro_rules! vk_fn { (($($a:ty),*) -> $r:ty) => { unsafe extern "C" fn($($a),*) 
 type PfnGetInstanceProcAddr = vk_fn!((u64, *const c_char) -> usize);
 type PfnGetDeviceProcAddr = vk_fn!((u64, *const c_char) -> usize);
 type PfnEnumInstExts = vk_fn!((*const c_char, *mut u32, *mut VkExtensionProperties) -> i32);
+type PfnEnumPhysDevs = vk_fn!((u64, *mut u32, *mut u64) -> i32);
+type PfnGetPhysProps = vk_fn!((u64, *mut u8) -> ());
 type PfnEnumDevExts = vk_fn!((u64, *const c_char, *mut u32, *mut VkExtensionProperties) -> i32);
 type PfnCreateInstance = vk_fn!((*const VkInstanceCreateInfo, *const c_void, *mut u64) -> i32);
 type PfnDestroyInstance = vk_fn!((u64, *const c_void) -> ());
@@ -296,6 +319,12 @@ type PfnGetPhysMemProps = vk_fn!((u64, *mut VkPhysicalDeviceMemoryProperties) ->
 type PfnGetQueueFamilyProps = vk_fn!((u64, *mut u32, *mut VkQueueFamilyProperties) -> ());
 type PfnGetDeviceQueue = vk_fn!((u64, u32, u32, *mut u64) -> ());
 type PfnGetDeviceQueue2 = vk_fn!((u64, *const c_void, *mut u64) -> ());
+type PfnSurfSupport = vk_fn!((u64, u32, u64, *mut u32) -> i32);
+type PfnSurfCaps = vk_fn!((u64, u64, *mut VkSurfaceCapabilitiesKHR) -> i32);
+type PfnSurfCaps2 = vk_fn!((u64, *const VkPhysicalDeviceSurfaceInfo2KHR, *mut c_void) -> i32);
+type PfnSurfFormats = vk_fn!((u64, u64, *mut u32, *mut VkSurfaceFormatKHR) -> i32);
+type PfnSurfFormats2 = vk_fn!((u64, *const VkPhysicalDeviceSurfaceInfo2KHR, *mut u32, *mut c_void) -> i32);
+type PfnSurfModes = vk_fn!((u64, u64, *mut u32, *mut u32) -> i32);
 
 struct DevFns {
     create_image: vk_fn!((u64, *const VkImageCreateInfo, *const c_void, *mut u64) -> i32),
@@ -310,6 +339,7 @@ struct DevFns {
     free_mem: vk_fn!((u64, u64, *const c_void) -> ()),
     map_mem: vk_fn!((u64, u64, u64, u64, u32, *mut *mut u8) -> i32),
     unmap_mem: vk_fn!((u64, u64) -> ()),
+    invalidate_mem: Option<vk_fn!((u64, u32, *const VkMappedMemoryRange) -> i32)>,
     create_pool: vk_fn!((u64, *const VkCommandPoolCreateInfo, *const c_void, *mut u64) -> i32),
     destroy_pool: vk_fn!((u64, u64, *const c_void) -> ()),
     alloc_cmds: vk_fn!((u64, *const VkCommandBufferAllocateInfo, *mut u64) -> i32),
@@ -324,42 +354,68 @@ struct DevFns {
     reset_fences: vk_fn!((u64, u32, *const u64) -> i32),
     queue_submit: vk_fn!((u64, u32, *const VkSubmitInfo, u64) -> i32),
     device_wait_idle: vk_fn!((u64) -> i32),
+    // Optional direct host WSI swapchain functions
+    create_swapchain: Option<vk_fn!((u64, *const VkSwapchainCreateInfoKHR, *const c_void, *mut u64) -> i32)>,
+    destroy_swapchain: Option<vk_fn!((u64, u64, *const c_void) -> ())>,
+    get_swapchain_images: Option<vk_fn!((u64, u64, *mut u32, *mut u64) -> i32)>,
+    acquire_next_image: Option<vk_fn!((u64, u64, u64, u64, u64, *mut u32) -> i32)>,
+    acquire_next_image2: Option<vk_fn!((u64, *const VkAcquireNextImageInfoKHR, *mut u32) -> i32)>,
+    queue_present: Option<vk_fn!((u64, *const VkPresentInfoKHR) -> i32)>,
 }
 
 // ---- Tracked WSI and loader state ----
 
+/// Number of pipelined staging slots in the fallback readback swapchain.
+const RING: usize = 3;
+
 struct Surf {
     instance: u64,
     nat: ndk::Held,
+    /// Real host `VkSurfaceKHR` (e.g. from `VK_KHR_win32_surface`) when direct-to-window is active.
+    host_surf: Option<u64>,
 }
 
-struct Readback {
-    _family: u32,
-    pool: u64,
+struct StagingSlot {
+    buf: u64,
+    mem: u64,
+    ptr: *mut u8,
     cmd: u64,
     fence: u64,
+    in_flight: bool,
+}
+unsafe impl Send for StagingSlot {}
+
+struct ReadbackSwapchain {
+    nat: ndk::Held,
+    w: u32,
+    h: u32,
+    format: u32,
+    coherent: bool,
+    images: Vec<u64>,
+    mems: Vec<u64>,
+    pool: u64,
+    slots: Vec<StagingSlot>,
+    next: usize,
+    ring_idx: usize,
+    presented: u64,
+}
+unsafe impl Send for ReadbackSwapchain {}
+
+enum SwapchainKind {
+    Direct { host_sc: u64 },
+    Readback(ReadbackSwapchain),
 }
 
 struct Swapchain {
     device: u64,
     _surface: u64,
-    nat: ndk::Held,
-    w: u32,
-    h: u32,
-    format: u32,
-    images: Vec<u64>,
-    mems: Vec<u64>,
-    staging_buf: u64,
-    staging_mem: u64,
-    staging_ptr: *mut u8,
-    next: usize,
-    readback: Option<Readback>,
+    kind: SwapchainKind,
 }
 unsafe impl Send for Swapchain {}
 
 struct Dev {
-    _instance: u64,
-    _phys: u64,
+    instance: u64,
+    phys: u64,
     host_swapchain: bool,
     mem_props: VkPhysicalDeviceMemoryProperties,
     queues: HashMap<u64, u32>,
@@ -381,6 +437,70 @@ struct Table {
     by_name: HashMap<String, u16>,
 }
 
+const MAX_SLOTS: usize = 5000;
+const META_OWN: u32 = 1 << 24;
+const META_BLOCKING: u32 = 1 << 25;
+const META_VALID: u32 = 1 << 26;
+
+/// Lock-free hot-path dispatch tables mirrored from `Table` so `vk::call()` and worker hands
+/// can invoke non-intercepted Vulkan functions without taking `TABLE` mutex or cloning `String`.
+static FAST_HOST: [AtomicUsize; MAX_SLOTS] = [const { AtomicUsize::new(0) }; MAX_SLOTS];
+static FAST_META: [AtomicU32; MAX_SLOTS] = [const { AtomicU32::new(0) }; MAX_SLOTS];
+
+#[inline(always)]
+fn pack_meta(fl: u16, alloc: i8, own: bool, blocking: bool) -> u32 {
+    (fl as u32)
+        | (((alloc as u8) as u32) << 16)
+        | if own { META_OWN } else { 0 }
+        | if blocking { META_BLOCKING } else { 0 }
+        | META_VALID
+}
+
+/// Vulkan calls that may block waiting on the GPU or spend milliseconds compiling shaders/pipelines.
+/// Running these under `hands::aside()` (or outside `BIG` on worker hands) prevents stalling other VM threads.
+fn is_blocking(n: &str) -> bool {
+    matches!(
+        n,
+        "vkWaitForFences"
+            | "vkQueueWaitIdle"
+            | "vkDeviceWaitIdle"
+            | "vkWaitSemaphores"
+            | "vkWaitSemaphoresKHR"
+            | "vkCreateGraphicsPipelines"
+            | "vkCreateComputePipelines"
+            | "vkCreateRayTracingPipelinesKHR"
+            | "vkCreateRayTracingPipelinesNV"
+            | "vkCreateShaderModule"
+            | "vkCreatePipelineCache"
+            | "vkQueueSubmit"
+            | "vkQueueSubmit2"
+            | "vkQueueSubmit2KHR"
+            | "vkAllocateMemory"
+            | "vkMapMemory"
+            | "vkFlushMappedMemoryRanges"
+            | "vkInvalidateMappedMemoryRanges"
+    )
+}
+
+/// Lock-free lookup for non-intercepted, already-resolved Vulkan functions.
+/// Returns `Some((host_fn, float_mask, alloc_arg_idx, is_blocking))`.
+#[inline(always)]
+pub fn fast_entry(slot: u16) -> Option<(usize, u16, i8, bool)> {
+    let idx = slot as usize;
+    if idx >= MAX_SLOTS { return None; }
+    let host = FAST_HOST[idx].load(Ordering::Acquire);
+    if host == 0 { return None; }
+    let meta = FAST_META[idx].load(Ordering::Relaxed);
+    if (meta & (META_VALID | META_OWN)) != META_VALID { return None; }
+    Some((host, meta as u16, ((meta >> 16) as u8) as i8, (meta & META_BLOCKING) != 0))
+}
+
+/// Invoke a resolved host Vulkan function pointer directly using ARM64->x86-64 ABI thunking.
+#[inline(always)]
+pub unsafe fn call_raw(host: usize, fl: u16, a: &Args) -> u64 {
+    raw(host, fl, a)
+}
+
 /// Runtime Vulkan loader & WSI state (loaded lazily on first Vulkan call).
 struct State {
     drv: Option<Box<dyn Driver>>,
@@ -389,6 +509,7 @@ struct State {
     gdpa: Option<PfnGetDeviceProcAddr>,
     instances: Vec<u64>,
     host_surface: bool,
+    host_wsi_ext: Option<&'static str>,
     devs: HashMap<u64, Dev>,
     queue_dev: HashMap<u64, u64>,
     surfs: HashMap<u64, Surf>,
@@ -401,7 +522,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             drv: None, failed: false, gipa: None, gdpa: None,
-            instances: vec![], host_surface: false,
+            instances: vec![], host_surface: false, host_wsi_ext: None,
             devs: HashMap::new(), queue_dev: HashMap::new(),
             surfs: HashMap::new(), swaps: HashMap::new(),
             next_handle: 1,
@@ -427,6 +548,7 @@ pub fn is_intercepted(n: &str) -> bool {
             | "vkEnumerateInstanceExtensionProperties"
             | "vkCreateInstance"
             | "vkDestroyInstance"
+            | "vkEnumeratePhysicalDevices"
             | "vkEnumerateDeviceExtensionProperties"
             | "vkCreateDevice"
             | "vkDestroyDevice"
@@ -446,6 +568,8 @@ pub fn is_intercepted(n: &str) -> bool {
             | "vkAcquireNextImageKHR"
             | "vkAcquireNextImage2KHR"
             | "vkQueuePresentKHR"
+            | "vkGetRefreshCycleDurationGOOGLE"
+            | "vkGetPastPresentationTimingGOOGLE"
             | "vkCreateDebugUtilsMessengerEXT"
             | "vkDestroyDebugUtilsMessengerEXT"
             | "vkCreateDebugReportCallbackEXT"
@@ -460,13 +584,19 @@ pub fn register(name: &str) -> Option<u16> {
     if let Some(&k) = t.by_name.get(name) { return Some(k); }
     if t.entries.len() >= 4990 { return None; }
     let k = t.entries.len() as u16;
+    let fl = float_mask(name);
+    let alloc = alloc_arg(name);
+    let own = is_intercepted(name);
+    let blocking = is_blocking(name);
     t.entries.push(Entry {
         name: name.to_string(),
         host: 0,
-        fl: float_mask(name),
-        alloc: alloc_arg(name),
-        own: is_intercepted(name),
+        fl,
+        alloc,
+        own,
     });
+    FAST_META[k as usize].store(pack_meta(fl, alloc, own, blocking), Ordering::Release);
+    FAST_HOST[k as usize].store(0, Ordering::Release);
     t.by_name.insert(name.to_string(), k);
     Some(k)
 }
@@ -547,13 +677,23 @@ fn resolve_host(instance: u64, device: u64, name: &str) -> usize {
 fn set_host_addr(slot: u16, addr: usize) {
     let mut t = table().lock().unwrap();
     if let Some(e) = t.entries.get_mut(slot as usize) {
-        if addr != 0 { e.host = addr; }
+        if addr != 0 {
+            e.host = addr;
+            if (slot as usize) < MAX_SLOTS {
+                FAST_HOST[slot as usize].store(addr, Ordering::Release);
+            }
+        }
     }
 }
 
 fn clear_cached_host_addrs() {
     let mut t = table().lock().unwrap();
-    for e in &mut t.entries { e.host = 0; }
+    for (i, e) in t.entries.iter_mut().enumerate() {
+        e.host = 0;
+        if i < MAX_SLOTS {
+            FAST_HOST[i].store(0, Ordering::Release);
+        }
+    }
 }
 
 /// Resolve a function for `vkGetInstanceProcAddr` or `vkGetDeviceProcAddr`.
@@ -582,6 +722,25 @@ pub fn proc_addr(vm: &mut Vm, instance: u64, device: u64, name: &str) -> Option<
 
 /// Dispatch a Vulkan call from ARM64 (or tests).
 pub fn call(vm: &mut Vm, slot: u16, a: &Args) -> u64 {
+    // Lock-free hot path: zero mutexes, zero String clones, zero Args copy when no pAllocator needs zeroing.
+    if let Some((host, fl, alloc, blocking)) = fast_entry(slot) {
+        if alloc < 0 {
+            return if blocking {
+                crate::hands::aside(|| unsafe { raw(host, fl, a) })
+            } else {
+                unsafe { raw(host, fl, a) }
+            };
+        }
+        let mut args = *a;
+        if (alloc as usize) < args.i.len() {
+            args.i[alloc as usize] = 0;
+        }
+        return if blocking {
+            crate::hands::aside(|| unsafe { raw(host, fl, &args) })
+        } else {
+            unsafe { raw(host, fl, &args) }
+        };
+    }
     let (name, mut host, fl, alloc, own) = {
         let t = table().lock().unwrap();
         let Some(e) = t.entries.get(slot as usize) else { return res(VK_ERROR_INCOMPATIBLE_DRIVER) };
@@ -604,11 +763,16 @@ pub fn call(vm: &mut Vm, slot: u16, a: &Args) -> u64 {
         }
         set_host_addr(slot, host);
     }
+    let blocking = is_blocking(&name);
     let mut args = *a;
     if alloc >= 0 && (alloc as usize) < args.i.len() {
         args.i[alloc as usize] = 0;
     }
-    unsafe { raw(host, fl, &args) }
+    if blocking {
+        crate::hands::aside(|| unsafe { raw(host, fl, &args) })
+    } else {
+        unsafe { raw(host, fl, &args) }
+    }
 }
 
 // ---- Intercepted Vulkan functions ----
@@ -619,6 +783,7 @@ fn intercept(vm: &mut Vm, name: &str, a: &Args) -> u64 {
         "vkEnumerateInstanceExtensionProperties" => on_enum_inst_exts(vm, a),
         "vkCreateInstance" => on_create_instance(vm, a),
         "vkDestroyInstance" => on_destroy_instance(a),
+        "vkEnumeratePhysicalDevices" => on_enum_phys_devs(a),
         "vkEnumerateDeviceExtensionProperties" => on_enum_dev_exts(vm, a),
         "vkCreateDevice" => on_create_device(vm, a),
         "vkDestroyDevice" => on_destroy_device(a),
@@ -638,6 +803,20 @@ fn intercept(vm: &mut Vm, name: &str, a: &Args) -> u64 {
         "vkAcquireNextImageKHR" => on_acquire_next_image(a),
         "vkAcquireNextImage2KHR" => on_acquire_next_image2(a),
         "vkQueuePresentKHR" => on_queue_present(vm, a),
+        // Android Frame Pacing / Swappy (`VK_GOOGLE_display_timing`)
+        "vkGetRefreshCycleDurationGOOGLE" => {
+            if a.i[2] >= 4096 {
+                // VkRefreshCycleDurationGOOGLE { uint64_t refreshDuration } (60 Hz = 16.666 ms)
+                unsafe { (a.i[2] as usize as *mut u64).write_unaligned(16_666_667); }
+            }
+            res(VK_SUCCESS)
+        }
+        "vkGetPastPresentationTimingGOOGLE" => {
+            if a.i[2] >= 4096 {
+                unsafe { (a.i[2] as usize as *mut u32).write_unaligned(0); }
+            }
+            res(VK_SUCCESS)
+        }
         // Debug callbacks contain ARM64 function pointers; return a harmless dummy handle
         "vkCreateDebugUtilsMessengerEXT" | "vkCreateDebugReportCallbackEXT" => {
             if a.i[3] >= 4096 {
@@ -733,19 +912,41 @@ fn on_create_instance(vm: &mut Vm, a: &Args) -> u64 {
     let f: PfnCreateInstance = unsafe { std::mem::transmute(p) };
     let host_exts = query_host_inst_exts(ptr::null()).unwrap_or_default();
     let host_has_surface = host_exts.iter().any(|e| e.as_str() == "VK_KHR_surface");
+    let drv_wsi_ext = state().lock().unwrap().drv.as_ref().and_then(|d| d.surface_ext());
+    let host_wsi_ext = drv_wsi_ext.filter(|&wsi| host_has_surface && host_exts.iter().any(|e| e.as_str() == wsi));
+    let wsi_cstr = host_wsi_ext.and_then(|s| CString::new(s).ok());
 
     let info = unsafe { (a.i[0] as usize as *const VkInstanceCreateInfo).read_unaligned() };
-    let mut keep: Vec<*const c_char> = Vec::with_capacity(info.ext_count as usize);
+    let mut keep: Vec<*const c_char> = Vec::with_capacity(info.ext_count as usize + 1);
+    let mut wants_android_surface = false;
+    let mut has_wsi_already = false;
+    let mut dropped_exts: Vec<String> = vec![];
     for i in 0..info.ext_count as usize {
         let s_ptr = unsafe { *info.pp_exts.add(i) };
         if s_ptr.is_null() { continue; }
         let s = unsafe { CStr::from_ptr(s_ptr) }.to_string_lossy();
-        if s == "VK_KHR_android_surface" { continue; }
+        if s == "VK_KHR_android_surface" { wants_android_surface = true; continue; }
         if s == "VK_KHR_surface" && !host_has_surface { continue; }
+        if !host_exts.iter().any(|e| e.as_str() == s) {
+            dropped_exts.push(s.into_owned());
+            continue;
+        }
+        if host_wsi_ext.is_some_and(|w| w == s) { has_wsi_already = true; }
         keep.push(s_ptr);
     }
+    if wants_android_surface && !has_wsi_already {
+        if let Some(ref c) = wsi_cstr {
+            keep.push(c.as_ptr());
+        }
+    }
+    if !dropped_exts.is_empty() && verbose() {
+        vm.log(4, "vk", &format!("vkCreateInstance stripped unsupported extensions: {}", dropped_exts.join(", ")));
+    }
+    let keep_layers = allow_layers();
     let patched = VkInstanceCreateInfo {
         p_next: unsafe { safe_pnext(info.p_next) },
+        layer_count: if keep_layers { info.layer_count } else { 0 },
+        pp_layers: if keep_layers { info.pp_layers } else { ptr::null() },
         ext_count: keep.len() as u32,
         pp_exts: if keep.is_empty() { ptr::null() } else { keep.as_ptr() },
         ..info
@@ -756,8 +957,9 @@ fn on_create_instance(vm: &mut Vm, a: &Args) -> u64 {
         if a.i[2] >= 4096 { unsafe { (a.i[2] as usize as *mut u64).write_unaligned(inst); } }
         let mut st = state().lock().unwrap();
         st.host_surface = host_has_surface;
+        st.host_wsi_ext = if wants_android_surface { host_wsi_ext } else { None };
         if !st.instances.contains(&inst) { st.instances.push(inst); }
-        if verbose() { drop(st); vm.log(4, "vk", &format!("vkCreateInstance -> {inst:#x} (host_surface={host_has_surface})")); }
+        if verbose() { drop(st); vm.log(4, "vk", &format!("vkCreateInstance -> {inst:#x} (host_surface={host_has_surface}, wsi={host_wsi_ext:?})")); }
     } else {
         vm.log(5, "vk", &format!("vkCreateInstance failed: {r}"));
     }
@@ -770,6 +972,11 @@ fn on_destroy_instance(a: &Args) -> u64 {
     let p = resolve_host(inst, 0, "vkDestroyInstance");
     {
         let mut st = state().lock().unwrap();
+        let gipa = st.gipa.map_or(0, |f| f as usize);
+        let dead_surfs: Vec<u64> = st.surfs.values().filter(|s| s.instance == inst).filter_map(|s| s.host_surf).collect();
+        if let Some(drv) = st.drv.as_mut() {
+            for hs in dead_surfs { drv.destroy_surface(inst, gipa, hs); }
+        }
         st.surfs.retain(|_, s| s.instance != inst);
         st.instances.retain(|&i| i != inst);
     }
@@ -797,19 +1004,73 @@ fn query_host_dev_exts(phys: u64, layer: *const c_char) -> Result<Vec<VkExtensio
     Ok(v)
 }
 
+/// Sort host physical devices so mobile games picking `pdevs[0]` always get the best discrete GPU
+/// (highest Vulkan API version first) instead of an integrated GPU or software renderer.
+fn on_enum_phys_devs(a: &Args) -> u64 {
+    let (inst, count_p, out_p) = (a.i[0], a.i[1], a.i[2]);
+    if count_p < 4096 { return res(VK_ERROR_INITIALIZATION_FAILED); }
+    let p = resolve_host(inst, 0, "vkEnumeratePhysicalDevices");
+    if p == 0 { return res(VK_ERROR_INCOMPATIBLE_DRIVER); }
+    let f: PfnEnumPhysDevs = unsafe { std::mem::transmute(p) };
+    let mut n = 0u32;
+    let r = unsafe { f(inst, &mut n, ptr::null_mut()) };
+    if r < 0 { return res(r); }
+    let cp = count_p as usize as *mut u32;
+    if out_p < 4096 {
+        unsafe { cp.write_unaligned(n); }
+        return res(VK_SUCCESS);
+    }
+    let mut pdevs = vec![0u64; n as usize];
+    if n > 0 {
+        let r = unsafe { f(inst, &mut n, pdevs.as_mut_ptr()) };
+        if r < 0 { return res(r); }
+        pdevs.truncate(n as usize);
+        if pdevs.len() > 1 {
+            let gp = resolve_host(inst, 0, "vkGetPhysicalDeviceProperties");
+            if gp != 0 {
+                let gf: PfnGetPhysProps = unsafe { std::mem::transmute(gp) };
+                let score = |pd: u64| -> (u8, std::cmp::Reverse<u32>) {
+                    let mut props = [0u8; 1024];
+                    unsafe { gf(pd, props.as_mut_ptr()); }
+                    let api = u32::from_le_bytes(props[0..4].try_into().unwrap());
+                    let dtype = u32::from_le_bytes(props[16..20].try_into().unwrap());
+                    // 2=DISCRETE_GPU, 1=INTEGRATED_GPU, 3=VIRTUAL_GPU, 0=OTHER, 4=CPU
+                    let rank = match dtype { 2 => 0, 1 => 1, 3 => 2, 0 => 3, _ => 4 };
+                    (rank, std::cmp::Reverse(api))
+                };
+                pdevs.sort_by_key(|&pd| score(pd));
+            }
+        }
+    }
+    let cap = unsafe { cp.read_unaligned() } as usize;
+    let take = cap.min(pdevs.len());
+    let dst = out_p as usize as *mut u64;
+    for (i, &pd) in pdevs.iter().take(take).enumerate() {
+        unsafe { dst.add(i).write_unaligned(pd); }
+    }
+    unsafe { cp.write_unaligned(take as u32); }
+    res(if take < pdevs.len() { VK_INCOMPLETE } else { VK_SUCCESS })
+}
+
 fn on_enum_dev_exts(vm: &mut Vm, a: &Args) -> u64 {
     if !ensure_loader(vm) { return res(VK_ERROR_INCOMPATIBLE_DRIVER); }
     let phys = a.i[0];
     let layer = a.i[1] as usize as *const c_char;
     let mut exts = match query_host_dev_exts(phys, layer) { Ok(v) => v, Err(e) => return res(e) };
-    if layer.is_null() && !exts.iter().any(|e| e.as_str() == "VK_KHR_swapchain") {
-        exts.push(VkExtensionProperties::from_name("VK_KHR_swapchain", 70));
+    if layer.is_null() {
+        if !exts.iter().any(|e| e.as_str() == "VK_KHR_swapchain") {
+            exts.push(VkExtensionProperties::from_name("VK_KHR_swapchain", 70));
+        }
+        if !exts.iter().any(|e| e.as_str() == "VK_GOOGLE_display_timing") {
+            exts.push(VkExtensionProperties::from_name("VK_GOOGLE_display_timing", 1));
+        }
     }
     write_ext_list(&exts, a.i[2], a.i[3])
 }
 
 fn load_dev_fns(dev: u64) -> Option<DevFns> {
     macro_rules! ld { ($n:literal) => { { let p = resolve_host(0, dev, $n); if p == 0 { return None; } unsafe { std::mem::transmute(p) } } } }
+    macro_rules! opt { ($n:literal) => { { let p = resolve_host(0, dev, $n); if p == 0 { None } else { Some(unsafe { std::mem::transmute(p) }) } } } }
     Some(DevFns {
         create_image: ld!("vkCreateImage"),
         destroy_image: ld!("vkDestroyImage"),
@@ -823,6 +1084,7 @@ fn load_dev_fns(dev: u64) -> Option<DevFns> {
         free_mem: ld!("vkFreeMemory"),
         map_mem: ld!("vkMapMemory"),
         unmap_mem: ld!("vkUnmapMemory"),
+        invalidate_mem: opt!("vkInvalidateMappedMemoryRanges"),
         create_pool: ld!("vkCreateCommandPool"),
         destroy_pool: ld!("vkDestroyCommandPool"),
         alloc_cmds: ld!("vkAllocateCommandBuffers"),
@@ -837,6 +1099,12 @@ fn load_dev_fns(dev: u64) -> Option<DevFns> {
         reset_fences: ld!("vkResetFences"),
         queue_submit: ld!("vkQueueSubmit"),
         device_wait_idle: ld!("vkDeviceWaitIdle"),
+        create_swapchain: opt!("vkCreateSwapchainKHR"),
+        destroy_swapchain: opt!("vkDestroySwapchainKHR"),
+        get_swapchain_images: opt!("vkGetSwapchainImagesKHR"),
+        acquire_next_image: opt!("vkAcquireNextImageKHR"),
+        acquire_next_image2: opt!("vkAcquireNextImage2KHR"),
+        queue_present: opt!("vkQueuePresentKHR"),
     })
 }
 
@@ -853,14 +1121,25 @@ fn on_create_device(vm: &mut Vm, a: &Args) -> u64 {
 
     let info = unsafe { (a.i[1] as usize as *const VkDeviceCreateInfo).read_unaligned() };
     let mut keep: Vec<*const c_char> = Vec::with_capacity(info.ext_count as usize);
+    let mut dropped_exts: Vec<String> = vec![];
     for i in 0..info.ext_count as usize {
         let s_ptr = unsafe { *info.pp_exts.add(i) };
         if s_ptr.is_null() { continue; }
         let s = unsafe { CStr::from_ptr(s_ptr) }.to_string_lossy();
         if s == "VK_KHR_swapchain" && !host_swapchain { continue; }
+        // Filter out Android-only / vendor-specific extensions unsupported by the desktop host driver
+        if !host_exts.iter().any(|e| e.as_str() == s) {
+            dropped_exts.push(s.into_owned());
+            continue;
+        }
         keep.push(s_ptr);
     }
+    if !dropped_exts.is_empty() && verbose() {
+        vm.log(4, "vk", &format!("vkCreateDevice stripped unsupported extensions: {}", dropped_exts.join(", ")));
+    }
     let patched = VkDeviceCreateInfo {
+        layer_count: 0,
+        pp_layers: ptr::null(),
         ext_count: keep.len() as u32,
         pp_exts: if keep.is_empty() { ptr::null() } else { keep.as_ptr() },
         ..info
@@ -891,7 +1170,7 @@ fn on_create_device(vm: &mut Vm, a: &Args) -> u64 {
             let mut st = state().lock().unwrap();
             let inst = st.instances.last().copied().unwrap_or(0);
             if any_queue != 0 { st.queue_dev.insert(any_queue, dev); }
-            st.devs.insert(dev, Dev { _instance: inst, _phys: phys, host_swapchain, mem_props, queues, any_queue, f: fns });
+            st.devs.insert(dev, Dev { instance: inst, phys, host_swapchain, mem_props, queues, any_queue, f: fns });
         }
         if verbose() { vm.log(4, "vk", &format!("vkCreateDevice -> {dev:#x} (host_swapchain={host_swapchain})")); }
     } else {
@@ -903,18 +1182,32 @@ fn on_create_device(vm: &mut Vm, a: &Args) -> u64 {
 fn free_swapchain_resources(dev: &Dev, sc: &mut Swapchain) {
     unsafe {
         (dev.f.device_wait_idle)(sc.device);
-        if let Some(rb) = sc.readback.take() {
-            (dev.f.destroy_fence)(sc.device, rb.fence, ptr::null());
-            (dev.f.destroy_pool)(sc.device, rb.pool, ptr::null());
+        match &mut sc.kind {
+            SwapchainKind::Direct { host_sc } => {
+                if *host_sc != 0 {
+                    if let Some(destroy) = dev.f.destroy_swapchain {
+                        destroy(sc.device, *host_sc, ptr::null());
+                    }
+                    *host_sc = 0;
+                }
+            }
+            SwapchainKind::Readback(rb) => {
+                for slot in rb.slots.drain(..) {
+                    if slot.fence != 0 { (dev.f.destroy_fence)(sc.device, slot.fence, ptr::null()); }
+                    if slot.mem != 0 {
+                        if !slot.ptr.is_null() { (dev.f.unmap_mem)(sc.device, slot.mem); }
+                        (dev.f.free_mem)(sc.device, slot.mem, ptr::null());
+                    }
+                    if slot.buf != 0 { (dev.f.destroy_buffer)(sc.device, slot.buf, ptr::null()); }
+                }
+                if rb.pool != 0 {
+                    (dev.f.destroy_pool)(sc.device, rb.pool, ptr::null());
+                    rb.pool = 0;
+                }
+                for img in rb.images.drain(..) { (dev.f.destroy_image)(sc.device, img, ptr::null()); }
+                for mem in rb.mems.drain(..) { (dev.f.free_mem)(sc.device, mem, ptr::null()); }
+            }
         }
-        if sc.staging_mem != 0 {
-            if !sc.staging_ptr.is_null() { (dev.f.unmap_mem)(sc.device, sc.staging_mem); sc.staging_ptr = ptr::null_mut(); }
-            (dev.f.free_mem)(sc.device, sc.staging_mem, ptr::null());
-            sc.staging_mem = 0;
-        }
-        if sc.staging_buf != 0 { (dev.f.destroy_buffer)(sc.device, sc.staging_buf, ptr::null()); sc.staging_buf = 0; }
-        for img in sc.images.drain(..) { (dev.f.destroy_image)(sc.device, img, ptr::null()); }
-        for mem in sc.mems.drain(..) { (dev.f.free_mem)(sc.device, mem, ptr::null()); }
     }
 }
 
@@ -986,23 +1279,57 @@ fn on_create_android_surface(vm: &mut Vm, a: &Args) -> u64 {
     if info_p < 4096 || out < 4096 { return res(VK_ERROR_INITIALIZATION_FAILED); }
     let info = unsafe { (info_p as usize as *const VkAndroidSurfaceCreateInfoKHR).read_unaligned() };
     let mut st = state().lock().unwrap();
+    let gipa = st.gipa.map_or(0, |f| f as usize);
+    let host_surf = if st.host_wsi_ext.is_some() && gipa != 0 {
+        st.drv.as_mut().and_then(|d| d.create_surface(inst, gipa)).map(|(s, _, _)| s)
+    } else {
+        None
+    };
     let h = 0x7a00_0000 + st.next_handle;
     st.next_handle += 1;
-    st.surfs.insert(h, Surf { instance: inst, nat: ndk::Held::new(info.window) });
+    st.surfs.insert(h, Surf { instance: inst, nat: ndk::Held::new(info.window), host_surf });
     unsafe { (out as usize as *mut u64).write_unaligned(h); }
-    if verbose() { drop(st); vm.log(4, "vk", &format!("vkCreateAndroidSurfaceKHR(win={:#x}) -> {h:#x}", info.window)); }
+    if verbose() {
+        let direct = host_surf.is_some();
+        drop(st);
+        vm.log(4, "vk", &format!("vkCreateAndroidSurfaceKHR(win={:#x}) -> {h:#x} (direct={direct})", info.window));
+    }
     res(VK_SUCCESS)
 }
 
 fn on_destroy_surface(a: &Args) -> u64 {
-    let h = a.i[1];
-    state().lock().unwrap().surfs.remove(&h);
+    let (inst, h) = (a.i[0], a.i[1]);
+    let mut st = state().lock().unwrap();
+    let gipa = st.gipa.map_or(0, |f| f as usize);
+    if let Some(s) = st.surfs.remove(&h) {
+        if let Some(hs) = s.host_surf {
+            if let Some(drv) = st.drv.as_mut() {
+                drv.destroy_surface(if inst != 0 { inst } else { s.instance }, gipa, hs);
+            }
+        }
+    }
     0
 }
 
+fn host_surface_of(surf_h: u64) -> Option<(u64, u64)> {
+    let st = state().lock().unwrap();
+    let s = st.surfs.get(&surf_h)?;
+    s.host_surf.map(|hs| (s.instance, hs))
+}
+
 fn on_surface_support(a: &Args) -> u64 {
-    let (phys, fam, _surf, out) = (a.i[0], a.i[1] as u32, a.i[2], a.i[3]);
+    let (phys, fam, surf_h, out) = (a.i[0], a.i[1] as u32, a.i[2], a.i[3]);
     if out < 4096 { return res(VK_ERROR_INITIALIZATION_FAILED); }
+    if let Some((inst, hs)) = host_surface_of(surf_h) {
+        let p = resolve_host(inst, 0, "vkGetPhysicalDeviceSurfaceSupportKHR");
+        if p != 0 {
+            let f: PfnSurfSupport = unsafe { std::mem::transmute(p) };
+            let mut sup = 0u32;
+            let r = unsafe { f(phys, fam, hs, &mut sup) };
+            unsafe { (out as usize as *mut u32).write_unaligned(sup); }
+            return res(r);
+        }
+    }
     let mut supported = 1u32;
     let p = resolve_host(0, 0, "vkGetPhysicalDeviceQueueFamilyProperties");
     if p != 0 {
@@ -1021,15 +1348,38 @@ fn on_surface_support(a: &Args) -> u64 {
     res(VK_SUCCESS)
 }
 
-fn surface_caps(surf_h: u64) -> Option<VkSurfaceCapabilitiesKHR> {
-    let st = state().lock().unwrap();
-    let s = st.surfs.get(&surf_h)?;
-    let (w, h) = if s.nat.get() != 0 { ndk::window_size(s.nat.get()) } else { (1280, 720) };
-    let (w, h) = (w.max(1) as u32, h.max(1) as u32);
+fn surface_caps(phys: u64, surf_h: u64) -> Option<VkSurfaceCapabilitiesKHR> {
+    let (inst, hs, nat_w, nat_h) = {
+        let st = state().lock().unwrap();
+        let s = st.surfs.get(&surf_h)?;
+        let (w, h) = if s.nat.get() != 0 { ndk::window_size(s.nat.get()) } else { (1280, 720) };
+        (s.instance, s.host_surf, w.max(1) as u32, h.max(1) as u32)
+    };
+    if let Some(hs) = hs {
+        let p = resolve_host(inst, 0, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+        if p != 0 {
+            let f: PfnSurfCaps = unsafe { std::mem::transmute(p) };
+            let mut caps = VkSurfaceCapabilitiesKHR {
+                min_image_count: 2, max_image_count: 8,
+                current_extent: [nat_w, nat_h], min_extent: [1, 1], max_extent: [4096, 4096],
+                max_layers: 1, supported_transforms: 1, current_transform: 1,
+                supported_alpha: 1, supported_usage: 0x1f,
+            };
+            if unsafe { f(phys, hs, &mut caps) } == VK_SUCCESS {
+                if caps.current_extent[0] == u32::MAX || caps.current_extent[0] == 0 {
+                    caps.current_extent = [
+                        nat_w.clamp(caps.min_extent[0], caps.max_extent[0]),
+                        nat_h.clamp(caps.min_extent[1], caps.max_extent[1]),
+                    ];
+                }
+                return Some(caps);
+            }
+        }
+    }
     Some(VkSurfaceCapabilitiesKHR {
         min_image_count: 2,
         max_image_count: 8,
-        current_extent: [w, h],
+        current_extent: [nat_w, nat_h],
         min_extent: [1, 1],
         max_extent: [4096, 4096],
         max_layers: 1,
@@ -1041,15 +1391,23 @@ fn surface_caps(surf_h: u64) -> Option<VkSurfaceCapabilitiesKHR> {
 }
 
 fn on_surface_caps(a: &Args) -> u64 {
-    let Some(caps) = surface_caps(a.i[1]) else { return res(VK_ERROR_INITIALIZATION_FAILED) };
+    let Some(caps) = surface_caps(a.i[0], a.i[1]) else { return res(VK_ERROR_INITIALIZATION_FAILED) };
     if a.i[2] >= 4096 { unsafe { (a.i[2] as usize as *mut VkSurfaceCapabilitiesKHR).write_unaligned(caps); } }
     res(VK_SUCCESS)
 }
 
 fn on_surface_caps2(a: &Args) -> u64 {
     if a.i[1] < 4096 || a.i[2] < 4096 { return res(VK_ERROR_INITIALIZATION_FAILED); }
-    let surf_h = unsafe { ((a.i[1] + 16) as usize as *const u64).read_unaligned() };
-    let Some(caps) = surface_caps(surf_h) else { return res(VK_ERROR_INITIALIZATION_FAILED) };
+    let info = unsafe { (a.i[1] as usize as *const VkPhysicalDeviceSurfaceInfo2KHR).read_unaligned() };
+    if let Some((inst, hs)) = host_surface_of(info.surface) {
+        let p = resolve_host(inst, 0, "vkGetPhysicalDeviceSurfaceCapabilities2KHR");
+        if p != 0 {
+            let f: PfnSurfCaps2 = unsafe { std::mem::transmute(p) };
+            let patched = VkPhysicalDeviceSurfaceInfo2KHR { surface: hs, ..info };
+            return res(unsafe { f(a.i[0], &patched, a.i[2] as usize as *mut c_void) });
+        }
+    }
+    let Some(caps) = surface_caps(a.i[0], info.surface) else { return res(VK_ERROR_INITIALIZATION_FAILED) };
     unsafe { ((a.i[2] + 16) as usize as *mut VkSurfaceCapabilitiesKHR).write_unaligned(caps); }
     res(VK_SUCCESS)
 }
@@ -1063,6 +1421,14 @@ const SURFACE_FORMATS: [VkSurfaceFormatKHR; 4] = [
 
 fn on_surface_formats(a: &Args) -> u64 {
     if a.i[2] < 4096 { return res(VK_ERROR_INITIALIZATION_FAILED); }
+    if let Some((inst, hs)) = host_surface_of(a.i[1]) {
+        let p = resolve_host(inst, 0, "vkGetPhysicalDeviceSurfaceFormatsKHR");
+        if p != 0 {
+            let f: PfnSurfFormats = unsafe { std::mem::transmute(p) };
+            let dst = if a.i[3] < 4096 { ptr::null_mut() } else { a.i[3] as usize as *mut VkSurfaceFormatKHR };
+            return res(unsafe { f(a.i[0], hs, a.i[2] as usize as *mut u32, dst) });
+        }
+    }
     let cp = a.i[2] as usize as *mut u32;
     if a.i[3] < 4096 { unsafe { cp.write_unaligned(SURFACE_FORMATS.len() as u32); } return res(VK_SUCCESS); }
     let cap = unsafe { cp.read_unaligned() } as usize;
@@ -1074,7 +1440,17 @@ fn on_surface_formats(a: &Args) -> u64 {
 }
 
 fn on_surface_formats2(a: &Args) -> u64 {
-    if a.i[2] < 4096 { return res(VK_ERROR_INITIALIZATION_FAILED); }
+    if a.i[1] < 4096 || a.i[2] < 4096 { return res(VK_ERROR_INITIALIZATION_FAILED); }
+    let info = unsafe { (a.i[1] as usize as *const VkPhysicalDeviceSurfaceInfo2KHR).read_unaligned() };
+    if let Some((inst, hs)) = host_surface_of(info.surface) {
+        let p = resolve_host(inst, 0, "vkGetPhysicalDeviceSurfaceFormats2KHR");
+        if p != 0 {
+            let f: PfnSurfFormats2 = unsafe { std::mem::transmute(p) };
+            let patched = VkPhysicalDeviceSurfaceInfo2KHR { surface: hs, ..info };
+            let dst = if a.i[3] < 4096 { ptr::null_mut() } else { a.i[3] as usize as *mut c_void };
+            return res(unsafe { f(a.i[0], &patched, a.i[2] as usize as *mut u32, dst) });
+        }
+    }
     let cp = a.i[2] as usize as *mut u32;
     if a.i[3] < 4096 { unsafe { cp.write_unaligned(SURFACE_FORMATS.len() as u32); } return res(VK_SUCCESS); }
     let cap = unsafe { cp.read_unaligned() } as usize;
@@ -1091,6 +1467,14 @@ const PRESENT_MODES: [u32; 3] = [2, 1, 0]; // FIFO, MAILBOX, IMMEDIATE
 
 fn on_surface_present_modes(a: &Args) -> u64 {
     if a.i[2] < 4096 { return res(VK_ERROR_INITIALIZATION_FAILED); }
+    if let Some((inst, hs)) = host_surface_of(a.i[1]) {
+        let p = resolve_host(inst, 0, "vkGetPhysicalDeviceSurfacePresentModesKHR");
+        if p != 0 {
+            let f: PfnSurfModes = unsafe { std::mem::transmute(p) };
+            let dst = if a.i[3] < 4096 { ptr::null_mut() } else { a.i[3] as usize as *mut u32 };
+            return res(unsafe { f(a.i[0], hs, a.i[2] as usize as *mut u32, dst) });
+        }
+    }
     let cp = a.i[2] as usize as *mut u32;
     if a.i[3] < 4096 { unsafe { cp.write_unaligned(PRESENT_MODES.len() as u32); } return res(VK_SUCCESS); }
     let cap = unsafe { cp.read_unaligned() } as usize;
@@ -1101,19 +1485,37 @@ fn on_surface_present_modes(a: &Args) -> u64 {
     res(if n < PRESENT_MODES.len() { VK_INCOMPLETE } else { VK_SUCCESS })
 }
 
-// ---- Virtual Swapchain (`VK_KHR_swapchain`) ----
+// ---- Swapchain (`VK_KHR_swapchain`: Direct Host WSI or Pipelined HOST_CACHED Readback) ----
 
-fn find_mem_type(props: &VkPhysicalDeviceMemoryProperties, bits: u32, req: u32) -> Option<u32> {
+fn find_mem_type_exact(props: &VkPhysicalDeviceMemoryProperties, bits: u32, req: u32) -> Option<u32> {
     for i in 0..props.type_count.min(32) {
         if (bits >> i) & 1 != 0 && (props.types[i as usize].flags & req) == req {
             return Some(i);
         }
     }
-    // Fallback to any supported memory type if DEVICE_LOCAL wasn't found
+    None
+}
+
+fn find_mem_type(props: &VkPhysicalDeviceMemoryProperties, bits: u32, req: u32) -> Option<u32> {
+    if let Some(i) = find_mem_type_exact(props, bits, req) { return Some(i); }
+    // Fallback to any supported memory type if requested flags weren't found
     for i in 0..props.type_count.min(32) {
         if (bits >> i) & 1 != 0 { return Some(i); }
     }
     None
+}
+
+/// Prefer `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` (14) for staging readback so CPU reads hit
+/// cached system RAM instead of uncached PCIe BAR (~100x faster for BGRA swizzle & 1080p copy).
+fn find_readback_mem_type(props: &VkPhysicalDeviceMemoryProperties, bits: u32) -> Option<(u32, bool)> {
+    // 1. HOST_VISIBLE (2) | HOST_COHERENT (4) | HOST_CACHED (8) = 14
+    if let Some(i) = find_mem_type_exact(props, bits, 14) { return Some((i, true)); }
+    // 2. HOST_VISIBLE (2) | HOST_CACHED (8) = 10 (needs vkInvalidateMappedMemoryRanges before CPU read)
+    if let Some(i) = find_mem_type_exact(props, bits, 10) { return Some((i, false)); }
+    // 3. HOST_VISIBLE (2) | HOST_COHERENT (4) = 6 (uncached WC fallback)
+    if let Some(i) = find_mem_type_exact(props, bits, 6) { return Some((i, true)); }
+    // 4. Any HOST_VISIBLE (2)
+    find_mem_type_exact(props, bits, 2).map(|i| (i, false))
 }
 
 fn on_create_swapchain(vm: &mut Vm, a: &Args) -> u64 {
@@ -1121,8 +1523,97 @@ fn on_create_swapchain(vm: &mut Vm, a: &Args) -> u64 {
     if info_p < 4096 || out < 4096 { return res(VK_ERROR_INITIALIZATION_FAILED); }
     let info = unsafe { (info_p as usize as *const VkSwapchainCreateInfoKHR).read_unaligned() };
     let (w, h) = (info.extent[0].max(1), info.extent[1].max(1));
-    let count = info.min_image_count.clamp(2, 8) as usize;
 
+    // Check if this surface is backed by a real direct host VkSurfaceKHR
+    let direct_ctx = {
+        let st = state().lock().unwrap();
+        let surf = st.surfs.get(&info.surface);
+        let dev = st.devs.get(&dev_h);
+        match (surf, dev) {
+            (Some(s), Some(d)) if s.host_surf.is_some() && d.host_swapchain && d.f.create_swapchain.is_some() => {
+                let old_host_sc = if info.old_swapchain != 0 {
+                    st.swaps.get(&info.old_swapchain).and_then(|sc| match sc.kind {
+                        SwapchainKind::Direct { host_sc } => Some(host_sc),
+                        _ => None,
+                    }).unwrap_or(0)
+                } else { 0 };
+                Some((d.instance, d.phys, s.host_surf.unwrap(), old_host_sc, d.f.create_swapchain.unwrap()))
+            }
+            _ => None,
+        }
+    };
+
+    if let Some((inst, phys, host_surf, old_host_sc, create_sc)) = direct_ctx {
+        let mut patched = info;
+        patched.surface = host_surf;
+        patched.old_swapchain = old_host_sc;
+        // Clamp Android swapchain fields (composite_alpha, pre_transform, extent, present_mode) to desktop WSI caps
+        if let Some(caps) = surface_caps(phys, info.surface) {
+            if caps.min_image_count > 0 {
+                patched.min_image_count = patched.min_image_count.max(caps.min_image_count);
+            }
+            if caps.max_image_count > 0 {
+                patched.min_image_count = patched.min_image_count.min(caps.max_image_count);
+            }
+            if caps.current_extent[0] != u32::MAX && caps.current_extent[0] > 0 && caps.current_extent[1] > 0 {
+                patched.extent = caps.current_extent;
+            } else {
+                patched.extent = [
+                    w.clamp(caps.min_extent[0], caps.max_extent[0]),
+                    h.clamp(caps.min_extent[1], caps.max_extent[1]),
+                ];
+            }
+            if caps.supported_transforms != 0 && (patched.pre_transform & caps.supported_transforms) == 0 {
+                patched.pre_transform = caps.current_transform;
+            }
+            if caps.supported_alpha != 0 && (patched.composite_alpha & caps.supported_alpha) == 0 {
+                patched.composite_alpha = if caps.supported_alpha & 1 != 0 { 1 } else { 1 << caps.supported_alpha.trailing_zeros() };
+            }
+            if caps.supported_usage != 0 {
+                let u = patched.usage & caps.supported_usage;
+                if u != 0 { patched.usage = u; }
+            }
+        }
+        // Validate requested present_mode against host surface supported modes
+        let pm_fn = resolve_host(inst, 0, "vkGetPhysicalDeviceSurfacePresentModesKHR");
+        if pm_fn != 0 {
+            let f: PfnSurfModes = unsafe { std::mem::transmute(pm_fn) };
+            let mut n = 0u32;
+            if unsafe { f(phys, host_surf, &mut n, ptr::null_mut()) } == VK_SUCCESS && n > 0 {
+                let mut modes = vec![0u32; n as usize];
+                if unsafe { f(phys, host_surf, &mut n, modes.as_mut_ptr()) } == VK_SUCCESS {
+                    if !modes.contains(&patched.present_mode) {
+                        patched.present_mode = if modes.contains(&2) { 2 } else { modes[0] };
+                    }
+                }
+            }
+        }
+        let mut host_sc = 0u64;
+        let r = unsafe { create_sc(dev_h, &patched, ptr::null(), &mut host_sc) };
+        if r == VK_SUCCESS {
+            let mut st = state().lock().unwrap();
+            let h_sc = 0x7b00_0000 + st.next_handle;
+            st.next_handle += 1;
+            st.swaps.insert(h_sc, Swapchain {
+                device: dev_h,
+                _surface: info.surface,
+                kind: SwapchainKind::Direct { host_sc },
+            });
+            unsafe { (out as usize as *mut u64).write_unaligned(h_sc); }
+            if verbose() {
+                drop(st);
+                vm.log(4, "vk", &format!(
+                    "vkCreateSwapchainKHR DIRECT ({}x{}, fmt={}, mode={}) -> {h_sc:#x} (host={host_sc:#x})",
+                    patched.extent[0], patched.extent[1], patched.format, patched.present_mode
+                ));
+            }
+            return res(VK_SUCCESS);
+        }
+        vm.log(5, "vk", &format!("direct vkCreateSwapchainKHR failed ({r}), falling back to readback"));
+    }
+
+    // ---- Fallback: Pipelined HOST_CACHED Ring Staging Swapchain ----
+    let count = info.min_image_count.clamp(2, 8) as usize;
     let mut st = state().lock().unwrap();
     let nat = match st.surfs.get(&info.surface) {
         Some(s) => ndk::Held::new(s.nat.get()),
@@ -1169,38 +1660,53 @@ fn on_create_swapchain(vm: &mut Vm, a: &Args) -> u64 {
         mems.push(mem);
     }
 
-    // Create persistently mapped host-visible staging buffer for present readback
+    // Create RING persistently mapped HOST_CACHED staging buffers for pipelined readback
     let byte_size = w as u64 * h as u64 * 4;
     let buf_ci = VkBufferCreateInfo {
         s_type: VK_STYPE_BUFFER_CREATE_INFO, p_next: ptr::null(), flags: 0,
         size: byte_size, usage: 2, // TRANSFER_DST_BIT
         sharing_mode: 0, queue_family_count: 0, p_queue_families: ptr::null(),
     };
-    let mut staging_buf = 0u64;
-    let r = unsafe { (dev.f.create_buffer)(dev_h, &buf_ci, ptr::null(), &mut staging_buf) };
-    if r != VK_SUCCESS { return res(r); }
-    let mut breq = VkMemoryRequirements::default();
-    unsafe { (dev.f.get_buffer_mem_req)(dev_h, staging_buf, &mut breq); }
-    // HOST_VISIBLE (2) | HOST_COHERENT (4) = 6
-    let Some(bty) = find_mem_type(&dev.mem_props, breq.type_bits, 6) else { return res(VK_ERROR_OUT_OF_HOST_MEMORY) };
-    let bai = VkMemoryAllocateInfo { s_type: VK_STYPE_MEMORY_ALLOCATE_INFO, p_next: ptr::null(), size: breq.size, type_index: bty };
-    let mut staging_mem = 0u64;
-    let r = unsafe { (dev.f.alloc_mem)(dev_h, &bai, ptr::null(), &mut staging_mem) };
-    if r != VK_SUCCESS { return res(r); }
-    let r = unsafe { (dev.f.bind_buffer_mem)(dev_h, staging_buf, staging_mem, 0) };
-    if r != VK_SUCCESS { return res(r); }
-    let mut staging_ptr = ptr::null_mut();
-    let r = unsafe { (dev.f.map_mem)(dev_h, staging_mem, 0, byte_size, 0, &mut staging_ptr) };
-    if r != VK_SUCCESS { return res(r); }
+    let mut slots = Vec::with_capacity(RING);
+    let mut coherent = true;
+    for _ in 0..RING {
+        let mut buf = 0u64;
+        let r = unsafe { (dev.f.create_buffer)(dev_h, &buf_ci, ptr::null(), &mut buf) };
+        if r != VK_SUCCESS { return res(r); }
+        let mut breq = VkMemoryRequirements::default();
+        unsafe { (dev.f.get_buffer_mem_req)(dev_h, buf, &mut breq); }
+        let Some((bty, is_coh)) = find_readback_mem_type(&dev.mem_props, breq.type_bits) else {
+            unsafe { (dev.f.destroy_buffer)(dev_h, buf, ptr::null()); }
+            return res(VK_ERROR_OUT_OF_HOST_MEMORY);
+        };
+        coherent &= is_coh;
+        let bai = VkMemoryAllocateInfo { s_type: VK_STYPE_MEMORY_ALLOCATE_INFO, p_next: ptr::null(), size: breq.size, type_index: bty };
+        let mut mem = 0u64;
+        let r = unsafe { (dev.f.alloc_mem)(dev_h, &bai, ptr::null(), &mut mem) };
+        if r != VK_SUCCESS { return res(r); }
+        let r = unsafe { (dev.f.bind_buffer_mem)(dev_h, buf, mem, 0) };
+        if r != VK_SUCCESS { return res(r); }
+        let mut ptr_mapped = ptr::null_mut();
+        let r = unsafe { (dev.f.map_mem)(dev_h, mem, 0, byte_size, 0, &mut ptr_mapped) };
+        if r != VK_SUCCESS { return res(r); }
+        slots.push(StagingSlot { buf, mem, ptr: ptr_mapped, cmd: 0, fence: 0, in_flight: false });
+    }
 
     let h_sc = 0x7b00_0000 + st.next_handle;
     st.next_handle += 1;
     st.swaps.insert(h_sc, Swapchain {
-        device: dev_h, _surface: info.surface, nat, w, h, format: info.format,
-        images, mems, staging_buf, staging_mem, staging_ptr, next: 0, readback: None,
+        device: dev_h,
+        _surface: info.surface,
+        kind: SwapchainKind::Readback(ReadbackSwapchain {
+            nat, w, h, format: info.format, coherent,
+            images, mems, pool: 0, slots, next: 0, ring_idx: 0, presented: 0,
+        }),
     });
     unsafe { (out as usize as *mut u64).write_unaligned(h_sc); }
-    if verbose() { drop(st); vm.log(4, "vk", &format!("vkCreateSwapchainKHR({w}x{h}, fmt={}, imgs={count}) -> {h_sc:#x}", info.format)); }
+    if verbose() {
+        drop(st);
+        vm.log(4, "vk", &format!("vkCreateSwapchainKHR READBACK({w}x{h}, fmt={}, imgs={count}, ring={RING}, coherent={coherent}) -> {h_sc:#x}", info.format));
+    }
     res(VK_SUCCESS)
 }
 
@@ -1217,27 +1723,61 @@ fn on_destroy_swapchain(a: &Args) -> u64 {
 }
 
 fn on_get_swapchain_images(a: &Args) -> u64 {
-    let (_dev_h, sc_h, count_p, out_p) = (a.i[0], a.i[1], a.i[2], a.i[3]);
+    let (dev_h, sc_h, count_p, out_p) = (a.i[0], a.i[1], a.i[2], a.i[3]);
     if count_p < 4096 { return res(VK_ERROR_INITIALIZATION_FAILED); }
+    let direct = {
+        let st = state().lock().unwrap();
+        match (st.swaps.get(&sc_h), st.devs.get(&dev_h)) {
+            (Some(Swapchain { kind: SwapchainKind::Direct { host_sc }, .. }), Some(dev)) => {
+                dev.f.get_swapchain_images.map(|f| (*host_sc, f))
+            }
+            _ => None,
+        }
+    };
+    if let Some((host_sc, f)) = direct {
+        let dst = if out_p < 4096 { ptr::null_mut() } else { out_p as usize as *mut u64 };
+        return res(unsafe { f(dev_h, host_sc, count_p as usize as *mut u32, dst) });
+    }
     let st = state().lock().unwrap();
-    let Some(sc) = st.swaps.get(&sc_h) else { return res(VK_ERROR_INITIALIZATION_FAILED) };
+    let Some(Swapchain { kind: SwapchainKind::Readback(rb), .. }) = st.swaps.get(&sc_h) else {
+        return res(VK_ERROR_INITIALIZATION_FAILED);
+    };
     let cp = count_p as usize as *mut u32;
-    if out_p < 4096 { unsafe { cp.write_unaligned(sc.images.len() as u32); } return res(VK_SUCCESS); }
+    if out_p < 4096 { unsafe { cp.write_unaligned(rb.images.len() as u32); } return res(VK_SUCCESS); }
     let cap = unsafe { cp.read_unaligned() } as usize;
-    let n = cap.min(sc.images.len());
+    let n = cap.min(rb.images.len());
     let dst = out_p as usize as *mut u64;
-    for (i, &img) in sc.images.iter().take(n).enumerate() { unsafe { dst.add(i).write_unaligned(img); } }
+    for (i, &img) in rb.images.iter().take(n).enumerate() { unsafe { dst.add(i).write_unaligned(img); } }
     unsafe { cp.write_unaligned(n as u32); }
-    res(if n < sc.images.len() { VK_INCOMPLETE } else { VK_SUCCESS })
+    res(if n < rb.images.len() { VK_INCOMPLETE } else { VK_SUCCESS })
 }
 
-fn acquire_impl(dev_h: u64, sc_h: u64, sem: u64, fence: u64, idx_out: u64) -> u64 {
+fn acquire_impl(dev_h: u64, sc_h: u64, timeout: u64, sem: u64, fence: u64, idx_out: u64) -> u64 {
     if idx_out < 4096 { return res(VK_ERROR_INITIALIZATION_FAILED); }
+    let direct = {
+        let st = state().lock().unwrap();
+        match (st.swaps.get(&sc_h), st.devs.get(&dev_h)) {
+            (Some(Swapchain { kind: SwapchainKind::Direct { host_sc }, .. }), Some(dev)) => {
+                dev.f.acquire_next_image.map(|f| (*host_sc, f))
+            }
+            _ => None,
+        }
+    };
+    if let Some((host_sc, f)) = direct {
+        let mut idx = 0u32;
+        let r = crate::hands::aside(|| unsafe { f(dev_h, host_sc, timeout, sem, fence, &mut idx) });
+        if r >= 0 {
+            unsafe { (idx_out as usize as *mut u32).write_unaligned(idx); }
+        }
+        return res(r);
+    }
     let mut st = state().lock().unwrap();
     let idx = {
-        let Some(sc) = st.swaps.get_mut(&sc_h) else { return res(VK_ERROR_INITIALIZATION_FAILED) };
-        let i = sc.next % sc.images.len();
-        sc.next = (sc.next + 1) % sc.images.len();
+        let Some(Swapchain { kind: SwapchainKind::Readback(rb), .. }) = st.swaps.get_mut(&sc_h) else {
+            return res(VK_ERROR_INITIALIZATION_FAILED);
+        };
+        let i = rb.next % rb.images.len();
+        rb.next = (rb.next + 1) % rb.images.len();
         i as u32
     };
     unsafe { (idx_out as usize as *mut u32).write_unaligned(idx); }
@@ -1261,129 +1801,276 @@ fn acquire_impl(dev_h: u64, sc_h: u64, sem: u64, fence: u64, idx_out: u64) -> u6
     res(VK_SUCCESS)
 }
 
-fn on_acquire_next_image(a: &Args) -> u64 { acquire_impl(a.i[0], a.i[1], a.i[3], a.i[4], a.i[5]) }
+fn on_acquire_next_image(a: &Args) -> u64 { acquire_impl(a.i[0], a.i[1], a.i[2], a.i[3], a.i[4], a.i[5]) }
 
 fn on_acquire_next_image2(a: &Args) -> u64 {
-    if a.i[1] < 4096 { return res(VK_ERROR_INITIALIZATION_FAILED); }
+    if a.i[1] < 4096 || a.i[2] < 4096 { return res(VK_ERROR_INITIALIZATION_FAILED); }
     let info = unsafe { (a.i[1] as usize as *const VkAcquireNextImageInfoKHR).read_unaligned() };
-    acquire_impl(a.i[0], info.swapchain, info.semaphore, info.fence, a.i[2])
+    let direct = {
+        let st = state().lock().unwrap();
+        match (st.swaps.get(&info.swapchain), st.devs.get(&a.i[0])) {
+            (Some(Swapchain { kind: SwapchainKind::Direct { host_sc }, .. }), Some(dev)) => {
+                dev.f.acquire_next_image2.map(|f| (*host_sc, f))
+            }
+            _ => None,
+        }
+    };
+    if let Some((host_sc, f)) = direct {
+        let patched = VkAcquireNextImageInfoKHR { swapchain: host_sc, ..info };
+        let mut idx = 0u32;
+        let r = crate::hands::aside(|| unsafe { f(a.i[0], &patched, &mut idx) });
+        if r >= 0 {
+            unsafe { (a.i[2] as usize as *mut u32).write_unaligned(idx); }
+        }
+        return res(r);
+    }
+    acquire_impl(a.i[0], info.swapchain, info.timeout, info.semaphore, info.fence, a.i[2])
+}
+
+/// Convert staging pixels into a `Bmp` without zero-filling first, using fast 32-bit BGRA->RGBA swizzle.
+unsafe fn build_bmp(w: u32, h: u32, format: u32, src_ptr: *const u8) -> Bmp {
+    let pixels = w as usize * h as usize;
+    let n = pixels * 4;
+    let mut dst = Vec::<u8>::with_capacity(n);
+    dst.set_len(n);
+    if matches!(format, VK_FORMAT_B8G8R8A8_UNORM | VK_FORMAT_B8G8R8A8_SRGB) {
+        let src32 = std::slice::from_raw_parts(src_ptr as *const u32, pixels);
+        let dst32 = std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u32, pixels);
+        for (d, &p) in dst32.iter_mut().zip(src32) {
+            *d = (p & 0xff00_ff00) | ((p & 0x00ff_0000) >> 16) | ((p & 0x0000_00ff) << 16);
+        }
+    } else {
+        ptr::copy_nonoverlapping(src_ptr, dst.as_mut_ptr(), n);
+    }
+    Bmp::with(w as i32, h as i32, Fmt::Rgba, dst)
 }
 
 fn on_queue_present(vm: &mut Vm, a: &Args) -> u64 {
     let (queue, info_p) = (a.i[0], a.i[1]);
     if info_p < 4096 { return res(VK_ERROR_INITIALIZATION_FAILED); }
     let info = unsafe { (info_p as usize as *const VkPresentInfoKHR).read_unaligned() };
+    let count = info.swapchain_count as usize;
+    if count == 0 || info.p_swapchains.is_null() || info.p_image_indices.is_null() {
+        return res(VK_SUCCESS);
+    }
+
+    // ---- Fast path: Direct Host WSI Swapchain (zero readback, zero wait_fences!) ----
+    let direct_req = {
+        let mut st = state().lock().unwrap();
+        let dev_h = st.queue_dev.get(&queue).copied().unwrap_or(0);
+        let qp_fn = st.devs.get(&dev_h).and_then(|d| d.f.queue_present);
+        let mut host_scs = Vec::with_capacity(count);
+        let mut all_direct = qp_fn.is_some();
+        if all_direct {
+            for i in 0..count {
+                let sc_h = unsafe { *info.p_swapchains.add(i) };
+                match st.swaps.get(&sc_h) {
+                    Some(Swapchain { kind: SwapchainKind::Direct { host_sc }, .. }) => host_scs.push(*host_sc),
+                    _ => { all_direct = false; break; }
+                }
+            }
+        }
+        if all_direct {
+            if let Some(drv) = st.drv.as_mut() {
+                let _ = drv.present_sync();
+            }
+            Some((qp_fn.unwrap(), host_scs))
+        } else {
+            None
+        }
+    };
+    if let Some((queue_present, host_scs)) = direct_req {
+        let patched = VkPresentInfoKHR {
+            p_swapchains: host_scs.as_ptr(),
+            ..info
+        };
+        let r = crate::hands::aside(|| unsafe { queue_present(queue, &patched) });
+        return res(r);
+    }
+
+    // ---- Fallback path: Pipelined HOST_CACHED Ring Staging Readback ----
     let wait_sems: Vec<u64> = if info.wait_sem_count > 0 && !info.p_wait_sems.is_null() {
         unsafe { std::slice::from_raw_parts(info.p_wait_sems, info.wait_sem_count as usize) }.to_vec()
     } else { vec![] };
 
-    let mut posts: Vec<(u64, Bmp)> = vec![];
+    struct PendingRead {
+        dev_h: u64,
+        sc_h: u64,
+        slot_idx: usize,
+        fence: u64,
+        mem: u64,
+        ptr: *const u8,
+        nat: u64,
+        w: u32,
+        h: u32,
+        format: u32,
+        coherent: bool,
+        wait_fences: vk_fn!((u64, u32, *const u64, u32, u64) -> i32),
+        invalidate_mem: Option<vk_fn!((u64, u32, *const VkMappedMemoryRange) -> i32)>,
+    }
+
+    let mut to_read: Vec<PendingRead> = vec![];
     let mut final_res = VK_SUCCESS;
-    {
+
+    for i in 0..count {
+        let sc_h = unsafe { *info.p_swapchains.add(i) };
+        let img_idx = unsafe { *info.p_image_indices.add(i) } as usize;
+
+        // If the target ring slot is still in flight from RING frames ago, wait on it outside state() lock
+        let pre_wait = {
+            let st = state().lock().unwrap();
+            let Some(&dev_h) = st.queue_dev.get(&queue) else { return res(VK_ERROR_INITIALIZATION_FAILED) };
+            let Some(dev) = st.devs.get(&dev_h) else { return res(VK_ERROR_INITIALIZATION_FAILED) };
+            match st.swaps.get(&sc_h) {
+                Some(Swapchain { kind: SwapchainKind::Readback(rb), .. }) => {
+                    let cur = rb.ring_idx % rb.slots.len();
+                    if rb.slots[cur].in_flight && rb.slots[cur].fence != 0 {
+                        Some((dev_h, rb.slots[cur].fence, dev.f.wait_fences))
+                    } else { None }
+                }
+                _ => None,
+            }
+        };
+        if let Some((dev_h, fence, wait_fences)) = pre_wait {
+            let _ = crate::hands::aside(|| unsafe { wait_fences(dev_h, 1, &fence, 1, 5_000_000_000) });
+        }
+
         let mut st = state().lock().unwrap();
         let Some(&dev_h) = st.queue_dev.get(&queue) else { return res(VK_ERROR_INITIALIZATION_FAILED) };
         let Some(dev) = st.devs.get(&dev_h) else { return res(VK_ERROR_INITIALIZATION_FAILED) };
         let fam = *dev.queues.get(&queue).unwrap_or(&0);
         let present_layout = if dev.host_swapchain { VK_IMAGE_LAYOUT_PRESENT_SRC_KHR } else { VK_IMAGE_LAYOUT_GENERAL };
-        // Extract raw fn pointers before mutating st.swaps
-        let (create_pool, alloc_cmds, create_fence, reset_fences, reset_cmd, begin_cmd, cmd_barrier, cmd_copy, end_cmd, queue_submit, wait_fences) = (
+        let (create_pool, alloc_cmds, create_fence, reset_fences, reset_cmd, begin_cmd, cmd_barrier, cmd_copy, end_cmd, queue_submit, wait_fences, invalidate_mem) = (
             dev.f.create_pool, dev.f.alloc_cmds, dev.f.create_fence, dev.f.reset_fences, dev.f.reset_cmd,
-            dev.f.begin_cmd, dev.f.cmd_barrier, dev.f.cmd_copy_img_to_buf, dev.f.end_cmd, dev.f.queue_submit, dev.f.wait_fences,
+            dev.f.begin_cmd, dev.f.cmd_barrier, dev.f.cmd_copy_img_to_buf, dev.f.end_cmd, dev.f.queue_submit, dev.f.wait_fences, dev.f.invalidate_mem,
         );
 
-        for i in 0..info.swapchain_count as usize {
-            let sc_h = unsafe { *info.p_swapchains.add(i) };
-            let img_idx = unsafe { *info.p_image_indices.add(i) } as usize;
-            let Some(sc) = st.swaps.get_mut(&sc_h) else {
-                final_res = VK_ERROR_INITIALIZATION_FAILED;
-                if !info.p_results.is_null() { unsafe { info.p_results.add(i).write_unaligned(final_res); } }
-                continue;
-            };
-            if img_idx >= sc.images.len() {
-                final_res = VK_ERROR_INITIALIZATION_FAILED;
-                if !info.p_results.is_null() { unsafe { info.p_results.add(i).write_unaligned(final_res); } }
-                continue;
-            }
-            // Lazily create a command pool, command buffer and fence for readback on this queue family
-            if sc.readback.is_none() {
-                let pci = VkCommandPoolCreateInfo { s_type: VK_STYPE_COMMAND_POOL_CREATE_INFO, p_next: ptr::null(), flags: 2, queue_family: fam };
-                let mut pool = 0u64;
-                let r = unsafe { create_pool(dev_h, &pci, ptr::null(), &mut pool) };
-                if r != VK_SUCCESS { final_res = r; continue; }
-                let cai = VkCommandBufferAllocateInfo { s_type: VK_STYPE_COMMAND_BUFFER_ALLOCATE_INFO, p_next: ptr::null(), pool, level: 0, count: 1 };
-                let mut cmd = 0u64;
-                let r = unsafe { alloc_cmds(dev_h, &cai, &mut cmd) };
-                if r != VK_SUCCESS { final_res = r; continue; }
-                let fci = VkFenceCreateInfo { s_type: VK_STYPE_FENCE_CREATE_INFO, p_next: ptr::null(), flags: 0 };
+        let Some(Swapchain { kind: SwapchainKind::Readback(rb), .. }) = st.swaps.get_mut(&sc_h) else {
+            final_res = VK_ERROR_INITIALIZATION_FAILED;
+            if !info.p_results.is_null() { unsafe { info.p_results.add(i).write_unaligned(final_res); } }
+            continue;
+        };
+        if img_idx >= rb.images.len() {
+            final_res = VK_ERROR_INITIALIZATION_FAILED;
+            if !info.p_results.is_null() { unsafe { info.p_results.add(i).write_unaligned(final_res); } }
+            continue;
+        }
+
+        // Lazily create command pool, RING command buffers, and RING fences on the presenting queue family
+        if rb.pool == 0 {
+            let pci = VkCommandPoolCreateInfo { s_type: VK_STYPE_COMMAND_POOL_CREATE_INFO, p_next: ptr::null(), flags: 2, queue_family: fam };
+            let mut pool = 0u64;
+            let r = unsafe { create_pool(dev_h, &pci, ptr::null(), &mut pool) };
+            if r != VK_SUCCESS { final_res = r; continue; }
+            let n_slots = rb.slots.len();
+            let mut cmds = vec![0u64; n_slots];
+            let cai = VkCommandBufferAllocateInfo { s_type: VK_STYPE_COMMAND_BUFFER_ALLOCATE_INFO, p_next: ptr::null(), pool, level: 0, count: n_slots as u32 };
+            let r = unsafe { alloc_cmds(dev_h, &cai, cmds.as_mut_ptr()) };
+            if r != VK_SUCCESS { final_res = r; continue; }
+            let fci = VkFenceCreateInfo { s_type: VK_STYPE_FENCE_CREATE_INFO, p_next: ptr::null(), flags: 0 };
+            for (slot, cmd) in rb.slots.iter_mut().zip(cmds) {
                 let mut fence = 0u64;
                 let r = unsafe { create_fence(dev_h, &fci, ptr::null(), &mut fence) };
-                if r != VK_SUCCESS { final_res = r; continue; }
-                sc.readback = Some(Readback { _family: fam, pool, cmd, fence });
+                if r != VK_SUCCESS { final_res = r; break; }
+                slot.cmd = cmd;
+                slot.fence = fence;
             }
-            let rb = sc.readback.as_ref().unwrap();
-            let img = sc.images[img_idx];
-            let sub = VkImageSubresourceRange { aspect: 1, base_mip: 0, mip_count: 1, base_layer: 0, layer_count: 1 };
-            let to_src = VkImageMemoryBarrier {
-                s_type: VK_STYPE_IMAGE_MEMORY_BARRIER, p_next: ptr::null(),
-                src_access: 0x0100 | 0x10000, dst_access: 0x0800,
-                old_layout: present_layout, new_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                src_family: u32::MAX, dst_family: u32::MAX, image: img, subresource: sub,
-            };
-            let to_back = VkImageMemoryBarrier {
-                s_type: VK_STYPE_IMAGE_MEMORY_BARRIER, p_next: ptr::null(),
-                src_access: 0x0800, dst_access: 0x0100,
-                old_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, new_layout: present_layout,
-                src_family: u32::MAX, dst_family: u32::MAX, image: img,
-                subresource: VkImageSubresourceRange { aspect: 1, base_mip: 0, mip_count: 1, base_layer: 0, layer_count: 1 },
-            };
-            let region = VkBufferImageCopy {
-                buf_offset: 0, row_len: 0, img_height: 0,
-                subresource: VkImageSubresourceLayers { aspect: 1, mip_level: 0, base_layer: 0, layer_count: 1 },
-                img_offset: [0, 0, 0], img_extent: [sc.w, sc.h, 1],
-            };
-            let bi = VkCommandBufferBeginInfo { s_type: VK_STYPE_COMMAND_BUFFER_BEGIN_INFO, p_next: ptr::null(), flags: 1, p_inheritance: ptr::null() };
-            let r = unsafe {
-                let _ = reset_fences(dev_h, 1, &rb.fence);
-                let _ = reset_cmd(rb.cmd, 0);
-                let r = begin_cmd(rb.cmd, &bi);
-                if r == VK_SUCCESS {
-                    cmd_barrier(rb.cmd, 0x10000, 0x1000, 0, 0, ptr::null(), 0, ptr::null(), 1, &to_src);
-                    cmd_copy(rb.cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sc.staging_buf, 1, &region);
-                    cmd_barrier(rb.cmd, 0x1000, 0x10000, 0, 0, ptr::null(), 0, ptr::null(), 1, &to_back);
-                    end_cmd(rb.cmd)
-                } else { r }
-            };
-            if r != VK_SUCCESS { final_res = r; continue; }
-            let stages = vec![0x1000u32; wait_sems.len()]; // TRANSFER_BIT
-            let si = VkSubmitInfo {
-                s_type: VK_STYPE_SUBMIT_INFO, p_next: ptr::null(),
-                wait_sem_count: if i == 0 { wait_sems.len() as u32 } else { 0 },
-                p_wait_sems: if i == 0 && !wait_sems.is_empty() { wait_sems.as_ptr() } else { ptr::null() },
-                p_wait_stages: if i == 0 && !stages.is_empty() { stages.as_ptr() } else { ptr::null() },
-                cmd_count: 1, p_cmds: &rb.cmd,
-                signal_sem_count: 0, p_signal_sems: ptr::null(),
-            };
-            let r = unsafe { queue_submit(queue, 1, &si, rb.fence) };
-            if r != VK_SUCCESS { final_res = r; continue; }
-            let r = unsafe { wait_fences(dev_h, 1, &rb.fence, 1, 5_000_000_000) };
-            if r != VK_SUCCESS { final_res = r; continue; }
+            if final_res != VK_SUCCESS { continue; }
+            rb.pool = pool;
+        }
 
-            if sc.nat.get() != 0 && !sc.staging_ptr.is_null() {
-                let b = Bmp::new(sc.w as i32, sc.h as i32, Fmt::Rgba);
-                let n = sc.w as usize * sc.h as usize * 4;
-                let src = unsafe { std::slice::from_raw_parts(sc.staging_ptr, n) };
-                let mut dst = b.px.borrow_mut();
-                if matches!(sc.format, VK_FORMAT_B8G8R8A8_UNORM | VK_FORMAT_B8G8R8A8_SRGB) {
-                    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-                        d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = s[3];
-                    }
-                } else {
-                    dst.copy_from_slice(src);
+        let n_slots = rb.slots.len();
+        let cur = rb.ring_idx % n_slots;
+        rb.ring_idx = (rb.ring_idx + 1) % n_slots;
+        let is_first = rb.presented == 0;
+        rb.presented += 1;
+
+        let img = rb.images[img_idx];
+        let (w, h, format, coherent, nat) = (rb.w, rb.h, rb.format, rb.coherent, rb.nat.get());
+        let (cur_cmd, cur_fence, cur_buf) = (rb.slots[cur].cmd, rb.slots[cur].fence, rb.slots[cur].buf);
+
+        let sub = VkImageSubresourceRange { aspect: 1, base_mip: 0, mip_count: 1, base_layer: 0, layer_count: 1 };
+        let to_src = VkImageMemoryBarrier {
+            s_type: VK_STYPE_IMAGE_MEMORY_BARRIER, p_next: ptr::null(),
+            src_access: 0x0100 | 0x10000, dst_access: 0x0800,
+            old_layout: present_layout, new_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            src_family: u32::MAX, dst_family: u32::MAX, image: img, subresource: sub,
+        };
+        let to_back = VkImageMemoryBarrier {
+            s_type: VK_STYPE_IMAGE_MEMORY_BARRIER, p_next: ptr::null(),
+            src_access: 0x0800, dst_access: 0x0100,
+            old_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, new_layout: present_layout,
+            src_family: u32::MAX, dst_family: u32::MAX, image: img,
+            subresource: VkImageSubresourceRange { aspect: 1, base_mip: 0, mip_count: 1, base_layer: 0, layer_count: 1 },
+        };
+        let region = VkBufferImageCopy {
+            buf_offset: 0, row_len: 0, img_height: 0,
+            subresource: VkImageSubresourceLayers { aspect: 1, mip_level: 0, base_layer: 0, layer_count: 1 },
+            img_offset: [0, 0, 0], img_extent: [w, h, 1],
+        };
+        let bi = VkCommandBufferBeginInfo { s_type: VK_STYPE_COMMAND_BUFFER_BEGIN_INFO, p_next: ptr::null(), flags: 1, p_inheritance: ptr::null() };
+        let r = unsafe {
+            let _ = reset_fences(dev_h, 1, &cur_fence);
+            let _ = reset_cmd(cur_cmd, 0);
+            let r = begin_cmd(cur_cmd, &bi);
+            if r == VK_SUCCESS {
+                cmd_barrier(cur_cmd, 0x10000, 0x1000, 0, 0, ptr::null(), 0, ptr::null(), 1, &to_src);
+                cmd_copy(cur_cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, cur_buf, 1, &region);
+                cmd_barrier(cur_cmd, 0x1000, 0x10000, 0, 0, ptr::null(), 0, ptr::null(), 1, &to_back);
+                end_cmd(cur_cmd)
+            } else { r }
+        };
+        if r != VK_SUCCESS { final_res = r; continue; }
+        let stages = vec![0x1000u32; wait_sems.len()]; // TRANSFER_BIT
+        let si = VkSubmitInfo {
+            s_type: VK_STYPE_SUBMIT_INFO, p_next: ptr::null(),
+            wait_sem_count: if i == 0 { wait_sems.len() as u32 } else { 0 },
+            p_wait_sems: if i == 0 && !wait_sems.is_empty() { wait_sems.as_ptr() } else { ptr::null() },
+            p_wait_stages: if i == 0 && !stages.is_empty() { stages.as_ptr() } else { ptr::null() },
+            cmd_count: 1, p_cmds: &cur_cmd,
+            signal_sem_count: 0, p_signal_sems: ptr::null(),
+        };
+        let r = unsafe { queue_submit(queue, 1, &si, cur_fence) };
+        if r != VK_SUCCESS { final_res = r; continue; }
+        rb.slots[cur].in_flight = true;
+
+        // Frame 0: wait synchronously so single-frame tests & splash frames show immediately.
+        // Frame >= 1: pipeline — read the PREVIOUS frame's slot (already finished on GPU!) while GPU copies `cur`.
+        let read_idx = if is_first { cur } else { (cur + n_slots - 1) % n_slots };
+        if rb.slots[read_idx].in_flight {
+            let slot = &rb.slots[read_idx];
+            to_read.push(PendingRead {
+                dev_h, sc_h, slot_idx: read_idx, fence: slot.fence, mem: slot.mem,
+                ptr: slot.ptr, nat, w, h, format, coherent, wait_fences, invalidate_mem,
+            });
+        }
+        if !info.p_results.is_null() { unsafe { info.p_results.add(i).write_unaligned(VK_SUCCESS); } }
+    }
+
+    // Wait on finished ring slots & copy cached pixels OUTSIDE state() lock + BIG lock
+    let mut posts: Vec<(u64, Bmp)> = Vec::with_capacity(to_read.len());
+    for pr in to_read {
+        let r = crate::hands::aside(|| unsafe { (pr.wait_fences)(pr.dev_h, 1, &pr.fence, 1, 5_000_000_000) });
+        if r == VK_SUCCESS {
+            if !pr.coherent {
+                if let Some(inv) = pr.invalidate_mem {
+                    let range = VkMappedMemoryRange {
+                        s_type: VK_STYPE_MAPPED_MEMORY_RANGE, p_next: ptr::null(),
+                        mem: pr.mem, offset: 0, size: u64::MAX, // VK_WHOLE_SIZE
+                    };
+                    unsafe { let _ = inv(pr.dev_h, 1, &range); }
                 }
-                drop(dst);
-                posts.push((sc.nat.get(), b));
             }
-            if !info.p_results.is_null() { unsafe { info.p_results.add(i).write_unaligned(VK_SUCCESS); } }
+            if pr.nat != 0 && !pr.ptr.is_null() {
+                let bmp = unsafe { build_bmp(pr.w, pr.h, pr.format, pr.ptr) };
+                posts.push((pr.nat, bmp));
+            }
+            let mut st = state().lock().unwrap();
+            if let Some(Swapchain { kind: SwapchainKind::Readback(rb), .. }) = st.swaps.get_mut(&pr.sc_h) {
+                if let Some(s) = rb.slots.get_mut(pr.slot_idx) { s.in_flight = false; }
+            }
+        } else {
+            final_res = r;
         }
     }
     for (nat, bmp) in posts {
@@ -1396,4 +2083,5 @@ fn on_queue_present(vm: &mut Vm, a: &Args) -> u64 {
 pub fn reset_for_test() {
     *state().lock().unwrap() = State::default();
     clear_cached_host_addrs();
+    for m in &FAST_META { m.store(0, Ordering::Release); }
 }

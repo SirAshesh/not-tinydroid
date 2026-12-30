@@ -51,13 +51,16 @@ pub struct Cpu {
     pub blocks: u32,
     /// what it knows about the tables may not be true any more
     pub halt: bool,
-    /// its stack when it was entered, and where it left from
+    /// its stack when it was entered, lowest allowed RSP for hardware-RSB calls, and where it left from
     pub land: u64,
+    pub floor: u64,
     pub site: u64,
     /// thread id for fast lockless gettid (0 = ask kernel, e.g. main thread)
     pub tid: u32,
     /// consecutive lockless sched_yield bursts on worker hands
     pub yields: u8,
+    /// 16-byte vector spill slot for JIT `Gen::lend` (kept off x86 RSP so hardware CALL/RET stack is never clobbered)
+    pub scratch: [u64; 2],
 }
 pub type H = fn(&mut Cpu, u32);
 /// A function of ours that needs nothing but the registers and memory: the result for x0, or None if it has to be done the long way (`Stop::Hle`).
@@ -69,7 +72,7 @@ pub fn leaf(n: u16) -> Option<Leaf> { unsafe { let l = LEAVES; l.get(n as usize)
 pub static mut CLOCK: Option<&'static dyn Fn() -> u64> = None;
 /// The same since 1970
 pub static mut WALL: Option<&'static dyn Fn() -> u64> = None;
-impl Default for Cpu { fn default() -> Cpu { Cpu { x: [0; 32], sp: 0, pc: 0, v: [[0; 2]; 32], n: false, z: false, c: false, vf: false, tpidr: 0, fpcr: 0, fpsr: 0, excl: 0, seen: [0; 2], fence: 0, stop: None, now: 0, fetch: false, jf: 0, left: 0, tab: 0, mask: 0, base: 0, near: 0, mx: 0, mx0: 0, busy: 0, counts: 0, cmask: 0, careful: false, blocks: 0, halt: false, land: 0, site: 0, tid: 0, yields: 0 } } }
+impl Default for Cpu { fn default() -> Cpu { Cpu { x: [0; 32], sp: 0, pc: 0, v: [[0; 2]; 32], n: false, z: false, c: false, vf: false, tpidr: 0, fpcr: 0, fpsr: 0, excl: 0, seen: [0; 2], fence: 0, stop: None, now: 0, fetch: false, jf: 0, left: 0, tab: 0, mask: 0, base: 0, near: 0, mx: 0, mx0: 0, busy: 0, counts: 0, cmask: 0, careful: false, blocks: 0, halt: false, land: 0, floor: 0, site: 0, tid: 0, yields: 0, scratch: [0; 2] } } }
 
 #[inline(always)] pub fn bits(i: u32, hi: u32, lo: u32) -> u32 { i >> lo & ((1u32 << (hi - lo + 1)) - 1) }
 #[inline(always)] pub fn rd(i: u32) -> usize { (i & 31) as usize }

@@ -1,0 +1,161 @@
+# Extracts and packages all required AOSP 11 ARM64 shared libraries (.so) for Tinydroid's image/system/lib64
+# (including libicuuc.so, libicui18n.so, NDK public libs, bionic, and optional extra AOSP libs).
+# Run manually from Actions -> libs -> Run workflow (optionally pass extra_libs such as "libsqlite.so libexpat.so").
+name: libs
+on:
+  workflow_dispatch:
+    inputs:
+      extra_libs:
+        description: 'Optional space-separated extra AOSP .so names to extract from /system/lib64 or APEX (e.g. "libsqlite.so libexpat.so")'
+        type: string
+        default: ''
+      full_image:
+        description: 'Also build and upload the complete Tinydroid image/ directory (includes framework DEX, fonts, ICU data, certs, and all .so)?'
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - 'tools/mkimage.py'
+      - 'tools/dev/sysroot.py'
+      - '.github/workflows/libs.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-libs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq e2fsprogs zip file
+
+      - name: Cache AOSP 11 system image package
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/aosp-cache
+          key: aosp-atd-arm64-30-r02
+
+      - name: Download AOSP 11 system image (if not cached)
+        run: |
+          mkdir -p ~/aosp-cache
+          if [ ! -f ~/aosp-cache/arm64-v8a-30_r02.zip ]; then
+            curl -fL --retry 3 -o ~/aosp-cache/arm64-v8a-30_r02.zip \
+              https://dl.google.com/android/repository/sys-img/aosp_atd/arm64-v8a-30_r02.zip
+          fi
+
+      - name: Extract AOSP 11 sysroot
+        run: python3 tools/dev/sysroot.py ~/aosp-cache/arm64-v8a-30_r02.zip "$RUNNER_TEMP/sysroot"
+
+      - name: Collect required .so libraries
+        env:
+          EXTRA_LIBS: ${{ inputs.extra_libs }}
+        run: |
+          python3 - << 'EOF'
+          import os, shutil, sys
+
+          S = os.path.join(os.environ['RUNNER_TEMP'], 'sysroot')
+          out_all = os.path.join(os.environ['RUNNER_TEMP'], 'libs-all')
+          out_icu = os.path.join(os.environ['RUNNER_TEMP'], 'libs-icu')
+
+          # Core system/lib64 libraries matching tools/mkimage.py
+          core_libs = [
+              'libc.so', 'libm.so', 'libdl.so', 'libdl_android.so', 'libstdc++.so',
+              'libz.so', 'liblog.so', 'libandroid.so', 'libEGL.so', 'libGLESv1_CM.so',
+              'libGLESv2.so', 'libGLESv3.so', 'libOpenSLES.so', 'libOpenMAXAL.so',
+              'libaaudio.so', 'libmediandk.so', 'libjnigraphics.so', 'libvulkan.so',
+              'libnativewindow.so', 'libcamera2ndk.so', 'libsync.so', 'libbinder_ndk.so',
+              'libc++.so',
+          ]
+          icu_libs = ['libicuuc.so', 'libicui18n.so']
+          extra_libs = [x.strip() for x in os.environ.get('EXTRA_LIBS', '').split() if x.strip()]
+
+          os.makedirs(os.path.join(out_all, 'system/lib64'), exist_ok=True)
+          os.makedirs(os.path.join(out_icu, 'system/lib64'), exist_ok=True)
+
+          for f in core_libs:
+              s = os.path.join(S, 'system/lib64', f)
+              if os.path.lexists(s):
+                  shutil.copy(s, os.path.join(out_all, 'system/lib64', f), follow_symlinks=False)
+
+          for f in icu_libs:
+              found = False
+              for d in ('apex/com.android.art/lib64', 'apex/com.android.i18n/lib64', 'system/lib64'):
+                  s = os.path.join(S, d, f)
+                  if os.path.exists(s):
+                      shutil.copy(s, os.path.join(out_all, 'system/lib64', f), follow_symlinks=False)
+                      shutil.copy(s, os.path.join(out_icu, 'system/lib64', f), follow_symlinks=False)
+                      print(f'Collected {f} from {d} ({os.path.getsize(s)} bytes)')
+                      found = True
+                      break
+              if not found:
+                  sys.exit(f'ERROR: required ICU library {f} not found in sysroot')
+
+          for f in extra_libs:
+              found = False
+              for d in ('system/lib64', 'apex/com.android.art/lib64', 'apex/com.android.i18n/lib64', 'apex/com.android.runtime/lib64/bionic'):
+                  s = os.path.join(S, d, f)
+                  if os.path.exists(s):
+                      shutil.copy(s, os.path.join(out_all, 'system/lib64', f), follow_symlinks=False)
+                      print(f'Collected extra {f} from {d} ({os.path.getsize(s)} bytes)')
+                      found = True
+                      break
+              if not found:
+                  sys.exit(f'ERROR: requested extra library {f} not found in AOSP 11 sysroot')
+
+          # Include bionic runtime and renamed conscrypt TLS libraries (matching tools/mkimage.py)
+          for d in ('apex/com.android.runtime/bin', 'apex/com.android.runtime/lib64/bionic'):
+              s = os.path.join(S, d)
+              if os.path.isdir(s):
+                  shutil.copytree(s, os.path.join(out_all, d), symlinks=True, dirs_exist_ok=True)
+
+          sonames = [(b'libssl.so', b'libss1.so'), (b'libcrypto.so', b'libcrypt0.so')]
+          c_rel = 'apex/com.android.conscrypt/lib64'
+          os.makedirs(os.path.join(out_all, c_rel), exist_ok=True)
+          for f in ('libjavacrypto.so', 'libssl.so', 'libcrypto.so'):
+              s = os.path.join(S, c_rel, f)
+              if os.path.exists(s):
+                  b = open(s, 'rb').read()
+                  for x, y in sonames:
+                      b = b.replace(b'\0' + x + b'\0', b'\0' + y + b'\0')
+                  dst_name = dict(sonames).get(f.encode(), f.encode()).decode()
+                  open(os.path.join(out_all, c_rel, dst_name), 'wb').write(b)
+          EOF
+
+      - name: Verify ELF architecture and package ZIPs
+        run: |
+          mkdir -p out-libs
+          echo "=== Verified system/lib64 .so files ==="
+          file "$RUNNER_TEMP/libs-all/system/lib64/"*.so
+          (cd "$RUNNER_TEMP/libs-all" && sha256sum $(find . -type f | sort) > SHA256SUMS.txt && zip -qr "$GITHUB_WORKSPACE/out-libs/tinydroid-system-libs-arm64.zip" .)
+          (cd "$RUNNER_TEMP/libs-icu" && sha256sum $(find . -type f | sort) > SHA256SUMS.txt && zip -qr "$GITHUB_WORKSPACE/out-libs/tinydroid-icu-libs-arm64.zip" .)
+          ls -lh out-libs/
+
+      - name: Upload system & ICU .so libraries artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tinydroid-system-libs-arm64
+          path: out-libs/*.zip
+          retention-days: 30
+
+      - name: Build complete Tinydroid image (optional)
+        if: ${{ inputs.full_image }}
+        run: |
+          sudo apt-get install -yq openjdk-17-jdk-headless
+          bash tools/dev/setup.sh -y
+          mkdir -p out-image
+          (cd image && zip -qr "$GITHUB_WORKSPACE/out-image/tinydroid-image.zip" .)
+          ls -lh out-image/
+
+      - name: Upload full image artifact (optional)
+        if: ${{ inputs.full_image }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: tinydroid-image
+          path: out-image/tinydroid-image.zip
+          retention-days: 14

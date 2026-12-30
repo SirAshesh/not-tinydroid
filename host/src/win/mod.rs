@@ -60,7 +60,14 @@ unsafe extern "system" fn fault(p: *mut Ptrs) -> i32 {
     if ours() { last_words(p); }
     // a library may help itself. If it does not, Windows asks the frame of the guard, and then `last_words`
     static ONCE: AtomicBool = AtomicBool::new(false);
-    if !back && !ONCE.swap(true, Ordering::Relaxed) { let mut m = Mbi::default(); VirtualQuery(ip, &mut m, std::mem::size_of::<Mbi>()); last_line(format_args!("a library at {:x} stumbled at +{:x}, address {a:x}: it may help itself\n", m.alloc, ip.wrapping_sub(m.alloc))); }
+    if !back && !ONCE.swap(true, Ordering::Relaxed) {
+        let mut m = Mbi::default();
+        VirtualQuery(ip, &mut m, std::mem::size_of::<Mbi>());
+        let mut buf = [0u8; 260];
+        let len = GetModuleFileNameA(m.alloc as H, buf.as_mut_ptr(), buf.len() as u32) as usize;
+        let name = if len > 0 { std::str::from_utf8(&buf[..len]).unwrap_or("?") } else { "?" };
+        last_line(format_args!("a library ({name}) at {:x} stumbled at +{:x}, address {a:x}: it may help itself\n", m.alloc, ip.wrapping_sub(m.alloc)));
+    }
     0
 }
 /// May somebody who fell at `ip` be sent back at once to where the app's code was called? Out of the program, translated code and the C library that memcpy comes
@@ -75,8 +82,8 @@ static CRT: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GUARDED: AtomicBool = AtomicBool::new(false);
 /// Where the program is
 fn image() -> std::ops::Range<usize> { unsafe { let b = GetModuleHandleW(std::ptr::null()) as usize; b..b + *((b + *((b + 0x3c) as *const u32) as usize + 0x50) as *const u32) as usize } }
-/// Memory for translated code, for the whole program: 8 MiB are enough for everything that apps run often, only games get all of it.
-pub fn translate() -> Result<(), &'static str> { code::provide(64 << 20, std::env::var("TINYDROID_JIT").map_or(false, |v| v == "less"), mem::arena().0) }
+/// Memory for translated code, for the whole program: ordinary apps stay within 3 MiB (`USUAL`), while Game Mode unlocks up to 128 MiB for large engines (UE4/IL2CPP).
+pub fn translate() -> Result<(), &'static str> { code::provide(128 << 20, std::env::var("TINYDROID_JIT").map_or(false, |v| v == "less"), mem::arena().0) }
 /// The same for code made from Java. Address space: how much of it may be used is up to the core.
 pub fn java_code() -> Result<tinydroid_core::dj::Space, &'static str> { code::java(32 << 20, 16 << 20) }
 pub fn init() {

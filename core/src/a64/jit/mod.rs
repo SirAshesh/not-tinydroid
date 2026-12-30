@@ -413,6 +413,8 @@ impl Jit {
         a.alu_i(SUB, true, RSP, 24);
         a.lea(true, RBP, at(RDI, BIAS));
         a.store(true, field(offset_of!(Cpu, land)), RSP);
+        a.lea(true, RCX, at(RSP, -2048));
+        a.store(true, field(offset_of!(Cpu, floor)), RCX);
         mx(&mut a, true, field(offset_of!(Cpu, mx)).into());
         a.mov(false, LEFT, field(offset_of!(Cpu, left)));
         a.jmp_r(RSI);
@@ -488,14 +490,18 @@ impl Jit {
             a.store16(field(offset_of!(Cpu, jf)), RCX);
             a.ret();
         }
-        // the interpreter does the instruction at rsi
+        // the interpreter does the instruction at rsi; align RSP dynamically so hardware-RSB BL frames stay 8 bytes
         self.st.slow = a.here();
-        // the stack is right for a call here: two return addresses are on it
         a.lea(true, RDI, at(RBP, -BIAS));
         mx(&mut a, true, field(offset_of!(Cpu, mx0)).into());
         a.store(false, field(offset_of!(Cpu, left)), LEFT);
+        a.mov(true, RCX, RSP);
+        a.alu_i(AND, true, RSP, -16);
+        a.alu_i(SUB, true, RSP, 8);
+        a.push(RCX);
         a.movi(RAX, slow as extern "sysv64" fn(*mut Cpu, u64) -> u64 as usize as u64);
         a.call_r(RAX);
+        a.pop(RSP);
         mx(&mut a, true, field(offset_of!(Cpu, mx)).into());
         a.mov(false, LEFT, field(offset_of!(Cpu, left)));
         a.test(false, RAX, RAX);
