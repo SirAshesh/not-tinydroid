@@ -2,6 +2,7 @@ package tinydroid;
 
 import android.graphics.Bitmap;
 import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 import android.util.SparseArray;
 import java.io.File;
@@ -25,6 +26,8 @@ final class WebEngine {
     private static final SparseArray<Done> waits = new SparseArray<>();
     static final SparseArray<WebPage> pages = new SparseArray<>();
     static final Handler main = new Handler(Boot.looper);
+    /** Handler for the calling thread's Looper (supports WebViews created inside a foreign Realm). */
+    static Handler caller() { Looper l = Looper.myLooper(); return l != null && l != Boot.looper ? new Handler(l) : main; }
     private static File folder;
     static File folder() {
         if (folder != null) return folder;
@@ -53,18 +56,18 @@ final class WebEngine {
         up = true;
         own = tell("own");
         fresh = true;
-        if (own) Wm.web = () -> { for (int i = 0; i < pages.size(); i++) pages.valueAt(i).place(); };
+        if (own) Wm.web = () -> { WebPage[] l; synchronized (pages) { l = new WebPage[pages.size()]; for (int i = 0; i < l.length; i++) l[i] = pages.valueAt(i); } for (WebPage p : l) p.run(p::place); };
         return true;
     }
     /** The first page gives it the cookies. */
     static boolean fresh;
-    static int add(WebPage p) { pages.put(++count, p); tell("page " + count); return count; }
-    static void shut(WebPage p) { if (p.n == 0) return; into(p.n, null); pages.remove(p.n); if (up) tell("shut " + p.n); p.n = 0; look(); }
+    static int add(WebPage p) { int k; synchronized (pages) { pages.put(k = ++count, p); } tell("page " + k); return k; }
+    static void shut(WebPage p) { if (p.n == 0) return; into(p.n, null); synchronized (pages) { pages.remove(p.n); } if (up) tell("shut " + p.n); p.n = 0; look(); }
     /** Does anybody still look? */
     static void look() {
         if (!up) return;
         main.removeCallbacks(end);
-        for (int i = 0; i < pages.size(); i++) if (pages.valueAt(i).seen) return;
+        synchronized (pages) { for (int i = 0; i < pages.size(); i++) if (pages.valueAt(i).seen) return; }
         main.postDelayed(end, 10000);
     }
     static void quit() { if (!up) return; WebCookies.get().keep(); tell("quit"); gone(false); }
@@ -74,11 +77,14 @@ final class WebEngine {
     private static void gone(boolean again) {
         up = false;
         Wm.web = null;
-        waits.clear();
-        WebPage[] l = new WebPage[pages.size()];
-        for (int i = 0; i < l.length; i++) l[i] = pages.valueAt(i);
-        pages.clear();
-        for (WebPage p : l) p.lost(again);
+        synchronized (waits) { waits.clear(); }
+        WebPage[] l;
+        synchronized (pages) {
+            l = new WebPage[pages.size()];
+            for (int i = 0; i < l.length; i++) l[i] = pages.valueAt(i);
+            pages.clear();
+        }
+        for (WebPage p : l) p.run(() -> p.lost(again));
     }
     /** Which one it is: known since it ran the last time */
     private static String version;
@@ -102,6 +108,18 @@ final class WebEngine {
     }
     static JSONArray l(Object... a) { JSONArray r = new JSONArray(); for (Object x : a) r.put(x); return r; }
     static void say(int page, String method, JSONObject params, Done d) {
+        Done wrap = d;
+        if (d != null) {
+            Handler h = caller();
+            if (h != main) wrap = r -> {
+                if (Looper.myLooper() == h.getLooper()) d.done(r);
+                else h.post(() -> { try { d.done(r); } catch (JSONException e) { Log.w("tinydroid", "web", e); } });
+            };
+        }
+        sayRaw(page, method, params, wrap);
+    }
+    /** Send a DevTools command whose callback runs directly on `Boot.looper` inside `said()` (safe to await from non-main threads). */
+    static void sayRaw(int page, String method, JSONObject params, Done d) {
         int id;
         if (LOUD) Log.i("web", "> " + method + " " + cut(String.valueOf(params)));
         synchronized (waits) { id = ++ids; if (d != null) waits.put(id, d); }
@@ -126,12 +144,13 @@ final class WebEngine {
             gone(again);
             return;
         }
-        WebPage p = pages.get(Integer.parseInt(s.substring(0, i)));
+        WebPage p;
+        synchronized (pages) { p = pages.get(Integer.parseInt(s.substring(0, i))); }
         JSONObject a = m.getJSONObject("params");
         if (k.equals("Tinydroid.ready")) {
             String v = a.optString("version");
             if (!v.isEmpty() && !v.equals(version)) { version = v; Apps.write(new File("/data/system/web"), v.getBytes()); }
         }
-        if (p != null) p.heard(k, a);
+        if (p != null) p.dispatch(k, a);
     }
 }

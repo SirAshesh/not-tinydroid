@@ -232,7 +232,7 @@ fn apart(vm: &mut Vm, fd: i32, at: u64, off: u64, len: u64) {
     }
 }
 /// What an app finds among its variables
-const ENV: [&str; 9] = ["PATH=/system/bin:/system/xbin", "BOOTCLASSPATH=/system/framework/framework.jar", "ANDROID_ROOT=/system", "ANDROID_DATA=/data", "ANDROID_STORAGE=/storage", "EXTERNAL_STORAGE=/sdcard", "ANDROID_ART_ROOT=/apex/com.android.art", "ANDROID_I18N_ROOT=/apex/com.android.i18n", "ANDROID_TZDATA_ROOT=/apex/com.android.tzdata"];
+const ENV: [&str; 10] = ["PATH=/system/bin:/system/xbin", "BOOTCLASSPATH=/system/framework/framework.jar", "ANDROID_ROOT=/system", "ANDROID_DATA=/data", "ANDROID_STORAGE=/storage", "EXTERNAL_STORAGE=/sdcard", "ANDROID_ART_ROOT=/apex/com.android.art", "ANDROID_I18N_ROOT=/apex/com.android.i18n", "ANDROID_TZDATA_ROOT=/apex/com.android.tzdata", "ICU_DATA=/apex/com.android.i18n/etc/icu"];
 /// The variables of the process, as "name=value". Native code has them in its own memory and may change them there, so once there is some they are read from there
 pub fn environ(vm: &mut Vm) -> Vec<String> {
     match variables(vm) { Some(at) => super::child::texts(r64(at)), None => vm.proc().vars.clone().unwrap_or_else(|| ENV.map(String::from).to_vec()) }
@@ -389,8 +389,9 @@ fn stuck(vm: &mut Vm, c: &Ctx, lock: u64) {
 }
 /// Where the libraries of the app are
 pub fn places(vm: &Vm) -> String {
-    let own = format!("/data/app/{}-1/", vm.ext.fw.pkg);
-    let mut l = format!("{own}lib/arm64:/data/app-lib/{}", vm.ext.fw.pkg);
+    let pkg = vm.realms.all.get(vm.realm() as usize).map(|r| r.pkg.as_str()).filter(|p| !p.is_empty()).unwrap_or(&vm.ext.fw.pkg);
+    let own = format!("/data/app/{pkg}-1/");
+    let mut l = format!("{own}lib/arm64:/data/app-lib/{pkg}");
     for d in vm.ext.fw.inside.iter().filter(|d| d.starts_with(&own)) { l += ":"; l += d; }
     l
 }
@@ -1267,7 +1268,7 @@ fn deadline(vm: &Vm, c: &Ctx, ms: i64) -> u64 { if let Pend::Until(t) = c.pend {
 pub fn span(p: u64) -> u64 { r64(p).saturating_mul(1_000_000_000).saturating_add(r64(p + 8)) }
 
 fn syscall(vm: &mut Vm, c: &mut Ctx, nr: u64, mut a: [u64; 6]) -> NRes {
-    let uid = vm.ext.uid();
+    let uid = vm.uid();
     if vm.trace & T_SVC != 0 && nr == 222 && a[1] >= 1 << 19 && a[2] != 0 { let r = report(vm, c, &Stop::Svc); let j = vm.stack(); vm.log(3, "mmap", &format!("{} KiB {r}{j}", a[1] >> 10)); }
     macro_rules! ok { ($v:expr) => { return Ok($v as i64 as u64) } }
     macro_rules! rr { ($v:expr) => { return Ok(e($v.map(|x| x as u64)) as u64) } }

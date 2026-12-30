@@ -6,6 +6,7 @@ import android.app.ApplicationLoaders;
 import android.app.IApplicationThread;
 import android.app.IServiceConnection;
 import android.app.LoadedApk;
+import android.content.IContentProvider;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.ProviderInfoList;
@@ -36,10 +37,12 @@ final class Realm {
     /** By number. The first one is the app itself; as long as nobody needs another one there is none. */
     private static final ArrayList<Realm> all = new ArrayList<>();
     /** The one that is about to begin: null again if nothing came of it */
-    private static String next;
-    final int n, pid;
-    final String name;
+    private static String next, nextPkg;
+    private static int nextUid;
+    final int n, pid, uid;
+    final String name, pkg;
     IApplicationThread app;
+    private ActivityThread thread;
     private volatile boolean over;
     private boolean ready;
     private ClassLoader loader;
@@ -48,10 +51,10 @@ final class Realm {
     private int hands;
     private final ThreadPoolExecutor pool = new ThreadPoolExecutor(0, Integer.MAX_VALUE, 10, TimeUnit.SECONDS, new SynchronousQueue<>(), this::hand);
 
-    private Realm(int n, String name) { this.n = n; this.name = name; pid = pid(n); }
+    private Realm(int n, String name, String pkg, int uid) { this.n = n; this.name = name; this.pkg = pkg; this.uid = uid; pid = pid(n); }
 
     /** The current thread is the main thread of a new one. The answer is its number. */
-    private static native int begin(String name);
+    private static native int begin(String name, String pkg, int uid);
     /** Where the current thread is */
     static native int now();
     /** The current thread goes there. The answer is where it was. */
@@ -64,28 +67,88 @@ final class Realm {
     /** It is over: what its native code had goes. False: somebody is still in its code */
     private static native boolean clean(int n);
 
-    /** The one for a process of this name, which has begun, but may not have made its Application yet. Null: it fell on the way */
-    static Realm of(String name) {
+    /** The one for a process of this name in the main app. */
+    static Realm of(String name) { return of(Pm.get().app.packageName, name); }
+    /** The one for a process of this name belonging to `pkg` (may be another installed package such as microG). Null: it fell on the way. */
+    static Realm of(String pkg, String name) {
+        if (pkg == null) pkg = Pm.get().app.packageName;
+        if (name == null) name = pkg;
+        int uid = Pm.get().uidOf(pkg);
         synchronized (all) {
-            if (all.isEmpty()) { Realm a = new Realm(0, Pm.get().app.applicationInfo.processName); a.app = Am.get().app; a.loader = classes(); all.add(a); }
-            Realm r = find(name);
+            if (all.isEmpty()) { Realm a = new Realm(0, Pm.get().app.applicationInfo.processName, Pm.get().app.packageName, Pm.UID); a.app = Am.get().app; a.thread = Boot.thread; a.loader = classes(); all.add(a); }
+            Realm r = find(pkg, name);
             if (r != null) return r;
-            next = name;
-            new Thread(() -> run(name), name.substring(name.indexOf(':') + 1)).start();
+            // wait if another realm is currently starting up
+            while (next != null) try { all.wait(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return null; }
+            r = find(pkg, name);
+            if (r != null) return r;
+            next = name; nextPkg = pkg; nextUid = uid;
+            final String p = pkg, nm = name; final int u = uid;
+            int at = nm.indexOf(':');
+            new Thread(() -> run(nm, p, u), at >= 0 ? nm.substring(at + 1) : p).start();
             boolean cut = false;
-            while ((r = find(name)) == null && next != null) try { all.wait(); } catch (InterruptedException e) { cut = true; }
+            while ((r = find(p, nm)) == null && next != null) try { all.wait(); } catch (InterruptedException e) { cut = true; }
             if (cut) Thread.currentThread().interrupt();
             return r;
         }
     }
-    private static Realm find(String name) { for (Realm r : all) if (r != null && !r.over && r.name.equals(name)) return r; return null; }
+    private static Realm find(String pkg, String name) { for (Realm r : all) if (r != null && !r.over && r.pkg.equals(pkg) && r.name.equals(name)) return r; return null; }
+    static Realm findByPkg(String pkg) { synchronized (all) { for (Realm r : all) if (r != null && !r.over && r.pkg.equals(pkg)) return r; } return null; }
+    static IApplicationThread threadOf(int n) {
+        if (n == 0) return Am.get().app;
+        synchronized (all) { return n > 0 && n < all.size() && all.get(n) != null && !all.get(n).over ? all.get(n).app : null; }
+    }
+    /** Run `r` on the current thread while presenting UID 1000 (system) across Realm Binder calls. */
+    static void asSystem(Runnable r) {
+        Integer prevOv = overrideUid.get(), prevCall = callerUid.get();
+        overrideUid.set(1000);
+        callerUid.set(1000);
+        Sys.caller(1000);
+        try { r.run(); } finally { overrideUid.set(prevOv); callerUid.set(prevCall); Sys.caller(prevCall != null ? prevCall : 0); }
+    }
+    static boolean hasPackage(String pkg) { if (pkg == null) return false; if (Pm.get().app != null && pkg.equals(Pm.get().app.packageName)) return true; return findByPkg(pkg) != null; }
+    static String pkgNow() { int n = now(); synchronized (all) { if (n > 0 && n < all.size() && all.get(n) != null) return all.get(n).pkg; } return Pm.get().app == null ? "android" : Pm.get().app.packageName; }
+    static int uidOf(int n) { synchronized (all) { if (n >= 0 && n < all.size() && all.get(n) != null) return all.get(n).uid; } return Pm.UID; }
+    static boolean foreign(String pkg) { return pkg != null && Pm.get().app != null && !pkg.equals(Pm.get().app.packageName); }
     /** The class loader of the app, also while its Application is being made */
     static ClassLoader classes() { return Boot.thread.getPackageInfoNoCheck(Pm.get().app.applicationInfo, Am.compat()).getClassLoader(); }
     static List<Realm> others() { synchronized (all) { ArrayList<Realm> l = new ArrayList<>(); for (Realm r : all) if (r != null && r.n != 0 && !r.over) l.add(r); return l; } }
 
+    /** Look up a ContentProvider hosted in this realm by authority (waits for bindApplication to finish). */
+    IContentProvider provider(String auth) {
+        if (thread == null || over) return null;
+        long deadline = android.os.SystemClock.uptimeMillis() + 5000;
+        synchronized (all) {
+            while (!ready && !over && android.os.SystemClock.uptimeMillis() < deadline)
+                try { all.wait(100); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return null; }
+        }
+        if (!ready || over) return null;
+        int was = enter(n);
+        try {
+            java.lang.reflect.Field f = ActivityThread.class.getDeclaredField("mProviderMap");
+            f.setAccessible(true);
+            java.util.Map<?, ?> map = (java.util.Map<?, ?>) f.get(thread);
+            synchronized (map) {
+                for (java.util.Map.Entry<?, ?> e : map.entrySet()) {
+                    Object key = e.getKey(), rec = e.getValue();
+                    if (key == null || rec == null) continue;
+                    java.lang.reflect.Field af = key.getClass().getDeclaredField("authority");
+                    af.setAccessible(true);
+                    if (!auth.equals(af.get(key))) continue;
+                    java.lang.reflect.Field pf = rec.getClass().getDeclaredField("mProvider");
+                    pf.setAccessible(true);
+                    IContentProvider cp = (IContentProvider) pf.get(rec);
+                    if (cp != null) return cp;
+                }
+            }
+        } catch (Throwable e) { Log.w("tinydroid", "provider lookup " + auth + " in " + name, e); }
+        finally { enter(was); }
+        return null;
+    }
+
     /** The main thread, from its beginning to its end */
-    private static void run(String name) {
-        int n = begin(name);
+    private static void run(String name, String pkg, int uid) {
+        int n = begin(name, pkg, uid);
         // (what is to be done before a process ends is written down in this)
         try {
             java.lang.reflect.Constructor<Runtime> k = Runtime.class.getDeclaredConstructor();
@@ -95,18 +158,24 @@ final class Realm {
             f.set(null, k.newInstance());
         } catch (ReflectiveOperationException e) { throw new RuntimeException(e); }
         Looper.prepareMainLooper();
-        Thread.setDefaultUncaughtExceptionHandler((t, e) -> { try { Log.e("AndroidRuntime", "FATAL EXCEPTION: " + t.getName() + "\nProcess: " + name + "\n" + Log.getStackTraceString(e)); } finally { Runtime.getRuntime().halt(10); } });
-        try { Boot.attach(n); } catch (Exception e) { throw new RuntimeException(e); }
+        Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+            try { Log.e("AndroidRuntime", "FATAL EXCEPTION: " + t.getName() + "\nProcess: " + name + "\n" + Log.getStackTraceString(e)); }
+            finally { if (pkg.equals(Pm.get().app.packageName)) Runtime.getRuntime().halt(10); }
+        });
+        try { Boot.attach(n); } catch (Throwable e) { Log.e("tinydroid", "realm attach " + name, e); synchronized (all) { next = null; nextPkg = null; all.notifyAll(); } return; }
         Looper.loop();
     }
     /** It has said that it is there, and hears what it is there for. */
     static void attached(IApplicationThread t, int n) throws RemoteException {
-        String name = next;
-        Realm r = new Realm(n, name);
+        String name = next, pkg = nextPkg; int uid = nextUid;
+        Realm r = new Realm(n, name, pkg, uid);
         Pm pm = Pm.get();
-        ApplicationInfo i = pm.getApplicationInfo(pm.app.packageName, 0x400 | 0x80, 0);
+        boolean other = !pkg.equals(pm.app.packageName);
+        if (other) pm.peer(pkg);
+        ApplicationInfo i = pm.getApplicationInfo(pkg, 0x400 | 0x80, 0);
         r.app = t;
-        r.apk = ActivityThread.currentActivityThread().getPackageInfoNoCheck(i, Am.compat());
+        r.thread = ActivityThread.currentActivityThread();
+        r.apk = r.thread.getPackageInfoNoCheck(i, Am.compat());
         // classes of its own: the platform would give it those that are there
         try {
             java.lang.reflect.Field f = ApplicationLoaders.class.getDeclaredField("mLoaders");
@@ -137,13 +206,14 @@ final class Realm {
         }
         Bundle core = new Bundle();
         core.putString("time_12_24", Boot.hours());
-        t.bindApplication(name, i, ProviderInfoList.fromList(new ArrayList<>()), null, null, null, null, null, 0, false, false, false, false, new Configuration(Boot.config()), null, null, core, "unknown", null, null, new long[0]);
+        java.util.List<android.content.pm.ProviderInfo> provs = other ? pm.providersOf(pkg, name) : new ArrayList<>();
+        t.bindApplication(name, i, ProviderInfoList.fromList(provs), null, null, null, null, null, 0, false, false, false, false, new Configuration(Boot.config()), null, null, core, "unknown", null, null, new long[0]);
         new Handler().post(() -> { Providers.endThreadProviderList(null); r.ready(); });
-        Log.i("tinydroid", "process " + name + " (" + r.pid + ") begins");
-        synchronized (all) { while (all.size() <= n) all.add(null); all.set(n, r); all.notifyAll(); }
+        Log.i("tinydroid", "process " + name + " (" + r.pid + ", uid " + r.uid + ") begins");
+        synchronized (all) { next = null; nextPkg = null; while (all.size() <= n) all.add(null); all.set(n, r); all.notifyAll(); }
     }
     /** It has set what whoever begins sets for all. The app may have set that in another way: it gets it back when nobody else is about to do so. */
-    private void ready() { synchronized (all) { if (ready) return; ready = true; if (--busy == 0) { back.run(); back = null; } } }
+    private void ready() { synchronized (all) { if (ready) return; ready = true; if (--busy == 0 && back != null) { back.run(); back = null; } all.notifyAll(); } }
     private static Runnable back;
     private static int busy;
     /** Nobody is in it any more. */
@@ -180,6 +250,7 @@ final class Realm {
         return h < 0 || h == now() ? b : far(b);
     }
     static IServiceConnection see(IServiceConnection c) { IBinder b = c.asBinder(), s = see(b); return s == b ? c : IServiceConnection.Stub.asInterface(s); }
+    static IContentProvider see(IContentProvider c) { if (c == null) return null; IBinder b = c.asBinder(), s = see(b); return s == b ? c : android.content.ContentProviderNative.asInterface(s); }
 
     private static final WeakHashMap<IBinder, WeakReference<Far>> far = new WeakHashMap<>();
     /** What stands for a binder where it is not at home: always the same, for some compare them. Also asked by the runtime, when somebody reads one out of a parcel */
@@ -210,9 +281,25 @@ final class Realm {
         public boolean transact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
             if (at.over) throw new DeadObjectException();
             if ((flags & FLAG_ONEWAY) == 0) return new Call(this, code, data, reply, flags).ask();
+            Integer ov = overrideUid.get();
+            final int fromUid = ov != null ? ov : uidOf(now());
             Parcel d = Parcel.obtain();
             d.appendFrom(data, 0, data.dataSize());
-            synchronized (line) { line.add(() -> { Parcel r = Parcel.obtain(); try { answer(code, d, r, flags); } finally { d.recycle(); r.recycle(); } }); if (line.size() > 1) return true; }
+            synchronized (line) {
+                line.add(() -> {
+                    Integer prevUid = callerUid.get();
+                    callerUid.set(fromUid);
+                    Sys.caller(fromUid);
+                    Parcel r = Parcel.obtain();
+                    try { answer(code, d, r, flags); }
+                    finally {
+                        callerUid.set(prevUid);
+                        Sys.caller(prevUid != null ? prevUid : 0);
+                        d.recycle(); r.recycle();
+                    }
+                });
+                if (line.size() > 1) return true;
+            }
             at.pool.execute(() -> { for (Runnable r; ; ) { synchronized (line) { r = line.peek(); } r.run(); synchronized (line) { line.remove(); if (line.isEmpty()) return; } } });
             return true;
         }
@@ -243,16 +330,30 @@ final class Realm {
 
     /** What the current thread does for somebody who waits */
     private static final ThreadLocal<Call> doing = new ThreadLocal<>();
+    private static final ThreadLocal<Integer> callerUid = new ThreadLocal<>();
+    private static final ThreadLocal<Integer> overrideUid = new ThreadLocal<>();
     /** A thread waits for an answer. What it is asked itself meanwhile, by those who work for it, it does itself, as on a phone: it may have a lock that this takes. */
     private static final class Call implements Runnable {
-        private final Far to; private final int code, flags, from = now(); private final Parcel data, reply; private final Call above = doing.get();
+        private final Far to; private final int code, flags, from = now(), fromUid; private final Parcel data, reply; private final Call above = doing.get();
         private boolean done, ok; private Call back;
-        Call(Far to, int code, Parcel data, Parcel reply, int flags) { this.to = to; this.code = code; this.data = data; this.reply = reply; this.flags = flags; }
+        Call(Far to, int code, Parcel data, Parcel reply, int flags) {
+            this.to = to; this.code = code; this.data = data; this.reply = reply; this.flags = flags;
+            Integer ov = overrideUid.get();
+            this.fromUid = ov != null ? ov : uidOf(from);
+        }
         public void run() {
             Call was = doing.get();
+            Integer prevUid = callerUid.get();
             doing.set(this);
+            callerUid.set(fromUid);
+            Sys.caller(fromUid);
             boolean y = false;
-            try { y = to.answer(code, data, reply, flags); } finally { doing.set(was); synchronized (this) { ok = y; done = true; notifyAll(); } }
+            try { y = to.answer(code, data, reply, flags); } finally {
+                doing.set(was);
+                callerUid.set(prevUid);
+                Sys.caller(prevUid != null ? prevUid : 0);
+                synchronized (this) { ok = y; done = true; notifyAll(); }
+            }
         }
         boolean ask() throws RemoteException {
             Call c = above;
@@ -275,5 +376,5 @@ final class Realm {
     }
 
     /** For ActivityManager.getRunningAppProcesses */
-    ActivityManager.RunningAppProcessInfo info() { ActivityManager.RunningAppProcessInfo i = new ActivityManager.RunningAppProcessInfo(name, pid, new String[] { Pm.get().app.packageName }); i.uid = Pm.UID; i.importance = ActivityManager.RunningAppProcessInfo.IMPORTANCE_SERVICE; return i; }
+    ActivityManager.RunningAppProcessInfo info() { ActivityManager.RunningAppProcessInfo i = new ActivityManager.RunningAppProcessInfo(name, pid, new String[] { pkg }); i.uid = uid; i.importance = ActivityManager.RunningAppProcessInfo.IMPORTANCE_SERVICE; return i; }
 }

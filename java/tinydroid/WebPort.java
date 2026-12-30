@@ -21,7 +21,7 @@ final class WebPort extends WebMessagePort {
     public void postMessage(WebMessage m) { check(); if (other.given) page.beside("globalThis.tinydroid_ports[" + id + "].postMessage(" + JSONObject.quote(text(m)) + ")"); else if (!other.shut) other.hear(m); }
     public void close() { if (given) throw new IllegalStateException("Port is already transferred"); if (shut) return; shut = true; page.ports.remove(id); if (other.given) page.beside("globalThis.tinydroid_ports[" + id + "].close()"); }
     public void setWebMessageCallback(WebMessageCallback c) { setWebMessageCallback(c, null); }
-    public void setWebMessageCallback(WebMessageCallback c, Handler h) { check(); synchronized (wait) { to = c; at = h == null ? WebEngine.main : h; while (to != null && !wait.isEmpty()) hear(wait.poll()); } }
+    public void setWebMessageCallback(WebMessageCallback c, Handler h) { check(); synchronized (wait) { to = c; at = h == null ? WebEngine.caller() : h; while (to != null && !wait.isEmpty()) hear(wait.poll()); } }
     void hear(WebMessage m) { synchronized (wait) { WebMessageCallback c = to; if (c == null) wait.add(m); else at.post(() -> { if (!shut) c.onMessage(this, m); }); } }
     private static String text(WebMessage m) { return m.getData() == null ? "" : m.getData(); }
 

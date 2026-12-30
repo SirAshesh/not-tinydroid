@@ -8,7 +8,9 @@ import android.os.Bundle;
 import android.view.*;
 import android.widget.*;
 import java.util.*;
+import tinydroid.Apps;
 import tinydroid.Browse;
+import tinydroid.MicroG;
 import tinydroid.Prefs;
 import tinydroid.Stats;
 
@@ -70,6 +72,18 @@ public class Settings extends Activity {
         l.addView(t);
         section(l, tr("Device"));
         row(l, tr("Language and time"), tr("Language, region, time zone and clock. Until you choose something, they are the same as on this computer."), false, null, () -> startActivity(new android.content.Intent().setClassName("android", "tinydroid.Place")));
+        List<Apps.App> spoof = MicroG.spoofable();
+        Apps.App gms = MicroG.gmsApp();
+        if (!spoof.isEmpty() || gms != null) {
+            section(l, tr("microG"));
+            for (Apps.App a : spoof) {
+                String pkg = a.pkg;
+                row(l, tr("Signature spoofing: {0}", a.label), pkg, false, () -> MicroG.spoofing(pkg), () -> MicroG.setSpoofing(pkg, !MicroG.spoofing(pkg)));
+            }
+            if (gms != null && !gms.main.isEmpty()) {
+                row(l, tr("Open {0}", gms.label), gms.pkg, false, null, () -> startActivity(new android.content.Intent(android.content.Intent.ACTION_MAIN).addCategory(android.content.Intent.CATEGORY_LAUNCHER).setClassName(gms.pkg, gms.main)));
+            }
+        }
         section(l, tr("Status bar"));
         row(l, tr("Show FPS"), tr("How many frames were really shown in the last second."), false, Prefs::meter, () -> Prefs.meter(!Prefs.meter()));
         if (Stats.can()) {

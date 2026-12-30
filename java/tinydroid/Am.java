@@ -64,7 +64,7 @@ public abstract class Am extends IActivityManager.Stub {
     public void stopDelegateShellPermissionIdentity() { Probe.shell = false; Probe.only = null; }
 
     // ---- broadcasts ----
-    static class Rec { IIntentReceiver r; IntentFilter f; String perm; final int in = Realm.now(); }
+    static class Rec { IIntentReceiver r; IntentFilter f; String perm; final int in = Realm.now(); final String pkg = Realm.pkgNow(); IApplicationThread at() { return Realm.threadOf(in); } }
     final ArrayList<Rec> recs = new ArrayList<>();
     static Intent battery() {
         Intent i = new Intent(Intent.ACTION_BATTERY_CHANGED);
@@ -77,7 +77,8 @@ public abstract class Am extends IActivityManager.Stub {
         else if (f.hasAction("android.net.conn.CONNECTIVITY_CHANGE")) sticky = new Intent("android.net.conn.CONNECTIVITY_CHANGE").putExtra("noConnectivity", !Misc.online());
         if (r != null) {
             Rec k = new Rec(); k.r = r; k.f = f; k.perm = perm; synchronized (recs) { recs.add(k); }
-            if (sticky != null) try { app.scheduleRegisteredReceiver(r, sticky, -1, null, null, false, true, 0, PROC_TOP); } catch (RemoteException e) { }
+            IApplicationThread to = k.at();
+            if (sticky != null && to != null) try { to.scheduleRegisteredReceiver(r, sticky, -1, null, null, false, true, 0, PROC_TOP); } catch (RemoteException e) { }
         }
         return sticky;
     }
@@ -86,22 +87,24 @@ public abstract class Am extends IActivityManager.Stub {
     public int broadcastIntentWithFeature(IApplicationThread c, String feat, Intent i, String type, IIntentReceiver done, int code, String data, Bundle ex, String[] perms, int op, Bundle opts, boolean serialized, boolean sticky, int user) {
         i = new Intent(i);
         ArrayList<Rec> here = new ArrayList<>();
-        boolean mine = i.getPackage() == null || i.getPackage().equals(Pm.get().app.packageName);
-        if (i.getComponent() == null && mine) synchronized (recs) { for (Rec k : recs) if (Pm.match(k.f, i, type) >= 0 && (c == null || holds(k.perm))) here.add(k); }
+        String targetPkg = i.getPackage();
+        if (i.getComponent() == null) synchronized (recs) { for (Rec k : recs) if ((targetPkg == null || targetPkg.equals(k.pkg)) && Pm.match(k.f, i, type) >= 0 && (c == null || holds(k.perm))) here.add(k); }
         ArrayList<ResolveInfo> named = new ArrayList<>();
         // since Android 8 a message for everybody reaches only those who listen at the moment, unless it needs a permission that only related apps have
         boolean all = c == null || i.getComponent() != null || i.getPackage() != null || (i.getFlags() & Intent.FLAG_RECEIVER_INCLUDE_BACKGROUND) != 0 || Pm.get().app.applicationInfo.targetSdkVersion < 26 || related(perms);
         if (Pm.get().app != null && all && (i.getFlags() & Intent.FLAG_RECEIVER_REGISTERED_ONLY) == 0) for (ResolveInfo r : Pm.get().receivers(i, type, 0)) {
+            boolean foreign = !r.activityInfo.packageName.equals(Pm.get().app.packageName);
             // those of other processes would be woken for news from the system; what the app sends to one of them arrives
-            if (i.getComponent() == null && !Pm.main(r.activityInfo.processName)) continue;
+            if (!foreign && i.getComponent() == null && !Pm.main(r.activityInfo.processName)) continue;
             if (c != null && !holds(r.activityInfo.permission)) { Log.w("BroadcastQueue", "Permission Denial: broadcasting " + i + " requires " + r.activityInfo.permission + " due to receiver " + r.activityInfo.name); continue; }
             named.add(r);
         }
         if (perms != null) for (String p : perms) if (!holds(p)) { here.clear(); named.clear(); }
+        IApplicationThread callerApp = c != null ? c : app;
         if (serialized) {
             // one after the other, each with what the one before has made of it: those with the highest priority first
             Turn t = new Turn();
-            t.i = i; t.code = code; t.data = data; t.ex = ex == null ? null : new Bundle(ex); t.done = done;
+            t.i = i; t.code = code; t.data = data; t.ex = ex == null ? null : new Bundle(ex); t.done = done; t.doneApp = callerApp;
             t.rest.addAll(here); t.rest.addAll(named);
             t.rest.sort((a, b) -> urgent(b) - urgent(a));
             synchronized (turns) { turns.add(t); if (turns.size() > 1) return 0; }
@@ -109,25 +112,33 @@ public abstract class Am extends IActivityManager.Stub {
             return 0;
         }
         try {
-            for (Rec k : here) app.scheduleRegisteredReceiver(k.r, new Intent(i), code, data, ex, false, false, 0, PROC_TOP);
+            for (Rec k : here) { IApplicationThread to = k.at(); if (to != null) to.scheduleRegisteredReceiver(k.r, k.in == 0 ? new Intent(i) : Realm.copy(i), code, data, ex, false, false, 0, PROC_TOP); }
             for (ResolveInfo r : named) give(r, i, code, data, ex, false);
-            if (done != null) app.scheduleRegisteredReceiver(done, i, code, data, ex, false, false, 0, PROC_TOP);
+            if (done != null && callerApp != null) callerApp.scheduleRegisteredReceiver(done, i, code, data, ex, false, false, 0, PROC_TOP);
         } catch (RemoteException e) { Log.w("tinydroid", "broadcast", e); }
         return 0;
     }
-    private static boolean holds(String perm) { return perm == null || Pm.get().perm(perm, Pm.get().app.packageName) == 0; }
+    private static boolean holds(String perm) { return perm == null || Pm.get().perm(perm, Realm.pkgNow()) == 0; }
     private static boolean related(String[] perms) {
         if (perms == null || perms.length == 0) return false;
         for (String p : perms) { PermissionInfo x = Pm.permission(Pm.get().app, p); if (x == null || (x.protectionLevel & PermissionInfo.PROTECTION_MASK_BASE) != PermissionInfo.PROTECTION_SIGNATURE) return false; }
         return true;
     }
-    private void give(ResolveInfo r, Intent i, int code, String data, Bundle ex, boolean turns) throws RemoteException {
+    private IApplicationThread give(ResolveInfo r, Intent i, int code, String data, Bundle ex, boolean turns) throws RemoteException {
         Intent j = Realm.copy(i); j.setComponent(new ComponentName(r.activityInfo.packageName, r.activityInfo.name));
-        Boot.beside(r.activityInfo.applicationInfo);
-        app.scheduleReceiver(j, r.activityInfo, compat(), code, data, ex, turns, 0, PROC_TOP);
+        IApplicationThread to = app;
+        if (!r.activityInfo.packageName.equals(Pm.get().app.packageName)) {
+            Realm rl = Realm.of(r.activityInfo.packageName, r.activityInfo.processName != null ? r.activityInfo.processName : r.activityInfo.packageName);
+            if (rl == null) return null;
+            to = rl.app;
+        } else {
+            Boot.beside(r.activityInfo.applicationInfo);
+        }
+        to.scheduleReceiver(j, r.activityInfo, compat(), code, data, ex, turns, 0, PROC_TOP);
+        return to;
     }
     /** A broadcast that goes from one to the next */
-    private static class Turn { Intent i; int code, n; String data; Bundle ex; IIntentReceiver done; final ArrayList<Object> rest = new ArrayList<>(); IBinder who; }
+    private static class Turn { Intent i; int code, n; String data; Bundle ex; IIntentReceiver done; IApplicationThread doneApp; final ArrayList<Object> rest = new ArrayList<>(); IBinder who; }
     private final ArrayDeque<Turn> turns = new ArrayDeque<>();
     private static int urgent(Object o) { return o instanceof Rec ? ((Rec) o).f.getPriority() : ((ResolveInfo) o).priority; }
     private void step(Turn t) {
@@ -136,15 +147,24 @@ public abstract class Am extends IActivityManager.Stub {
                 if (!t.rest.isEmpty()) {
                     Object o = t.rest.remove(0);
                     int n = ++t.n;
-                    t.who = o instanceof Rec ? ((Rec) o).r.asBinder() : app.asBinder();
-                    // one that never says that it is ready does not hold up the others for ever
                     Turn x = t;
-                    new Handler(Boot.looper).postDelayed(() -> { synchronized (turns) { if (turns.peek() != x || x.n != n) return; x.n++; } step(x); }, 10000);
-                    if (o instanceof Rec) app.scheduleRegisteredReceiver(((Rec) o).r, Realm.copy(t.i), t.code, t.data, t.ex, true, false, 0, PROC_TOP); else give((ResolveInfo) o, t.i, t.code, t.data, t.ex, true);
+                    if (o instanceof Rec) {
+                        Rec rec = (Rec) o;
+                        IApplicationThread to = rec.at();
+                        if (to == null) continue;
+                        t.who = rec.r.asBinder();
+                        new Handler(Boot.looper).postDelayed(() -> { synchronized (turns) { if (turns.peek() != x || x.n != n) return; x.n++; } step(x); }, 10000);
+                        to.scheduleRegisteredReceiver(rec.r, Realm.copy(t.i), t.code, t.data, t.ex, true, false, 0, PROC_TOP);
+                    } else {
+                        IApplicationThread to = give((ResolveInfo) o, t.i, t.code, t.data, t.ex, true);
+                        if (to == null) continue;
+                        t.who = to.asBinder();
+                        new Handler(Boot.looper).postDelayed(() -> { synchronized (turns) { if (turns.peek() != x || x.n != n) return; x.n++; } step(x); }, 10000);
+                    }
                     return;
                 }
                 t.who = null;
-                if (t.done != null) app.scheduleRegisteredReceiver(t.done, Realm.copy(t.i), t.code, t.data, t.ex, false, false, 0, PROC_TOP);
+                if (t.done != null && t.doneApp != null) t.doneApp.scheduleRegisteredReceiver(t.done, Realm.copy(t.i), t.code, t.data, t.ex, false, false, 0, PROC_TOP);
             } catch (RemoteException e) { Log.w("tinydroid", "broadcast", e); }
             synchronized (turns) { turns.poll(); t = turns.peek(); }
         }
@@ -197,8 +217,10 @@ public abstract class Am extends IActivityManager.Stub {
         if (v != null) return v;
         v = idle.remove(n);
         if (v == null) { v = new Svc(); v.info = s; v.n = n; }
+        boolean foreign = !s.packageName.equals(Pm.get().app.packageName);
+        v.in = foreign ? Realm.of(s.packageName, s.processName != null ? s.processName : s.packageName) : Pm.get().apart(s) ? Realm.of(s.processName) : null;
+        if (foreign && v.in == null) throw new RemoteException("could not start realm for " + s.packageName);
         svcs.put(n, v);
-        v.in = Pm.get().apart(s) ? Realm.of(s.processName) : null;
         if (v.in == null) Boot.beside(s.applicationInfo);
         v.at().scheduleCreateService(v, s, compat(), PROC_TOP);
         for (Bind b : v.binds) ask(v, b, false);
@@ -206,8 +228,8 @@ public abstract class Am extends IActivityManager.Stub {
     }
     private void ask(Svc s, Bind b, boolean again) throws RemoteException { if (b.asked && !again || b.conns.isEmpty()) return; b.asked = true; b.off = b.again = false; s.at().scheduleBindService(s, s.in == null ? b.i : Realm.copy(b.i), again, PROC_TOP); }
     /**
-     * There is one process, except for an app that wants several services of a kind at once (Pm.apart). A service that an app wants to have in another one (push, crash reports) works for itself
-     * there, and nobody in this one sees whether it does: it is not started. Whoever binds to it wants to talk to it, though, and gets it here.
+     * There is one process, except for an app that wants several services of a kind at once (Pm.apart) or services of an installed peer package (such as microG).
+     * A service that an app wants to have in another one of its own processes (push, crash reports) works for itself there, and nobody in this one sees whether it does: it is not started.
      */
     private final HashMap<ComponentName, Intent> put = new HashMap<>();
     public ComponentName startService(IApplicationThread c, Intent i, String type, boolean fg, String pkg, String feat, int user) {
@@ -215,7 +237,8 @@ public abstract class Am extends IActivityManager.Stub {
             ServiceInfo x = find(i, type);
             if (x == null) return null;
             ComponentName n = new ComponentName(x.packageName, x.name);
-            synchronized (svcs) { if (!Pm.main(x.processName) && !svcs.containsKey(n)) { Log.i("tinydroid", "service of a second process not started: " + n.flattenToShortString() + " in " + x.processName); put.put(n, new Intent(i)); return n; } }
+            boolean foreign = !x.packageName.equals(Pm.get().app.packageName);
+            synchronized (svcs) { if (!foreign && !Pm.main(x.processName) && !svcs.containsKey(n)) { Log.i("tinydroid", "service of a second process not started: " + n.flattenToShortString() + " in " + x.processName); put.put(n, new Intent(i)); return n; } }
             synchronized (svcs) {
                 Svc s = svc(x);
                 s.started = true;
@@ -241,7 +264,9 @@ public abstract class Am extends IActivityManager.Stub {
             was = s.note;
             if (id != 0) {
                 if (x == null) throw new IllegalArgumentException("null notification");
-                if (Pm.get().app.applicationInfo.targetSdkVersion >= 28 && Pm.get().perm("android.permission.FOREGROUND_SERVICE", n.getPackageName()) != 0) throw new SecurityException("Permission Denial: startForeground from pid=" + android.os.Process.myPid() + ", uid=" + Pm.UID + " requires android.permission.FOREGROUND_SERVICE");
+                PackageParser.Package owner = Pm.get().pkg(n.getPackageName());
+                int sdk = owner != null ? owner.applicationInfo.targetSdkVersion : Pm.get().app.applicationInfo.targetSdkVersion;
+                if (sdk >= 28 && Pm.get().perm("android.permission.FOREGROUND_SERVICE", n.getPackageName()) != 0) throw new SecurityException("Permission Denial: startForeground from pid=" + android.os.Process.myPid() + ", uid=" + Pm.get().uidOf(n.getPackageName()) + " requires android.permission.FOREGROUND_SERVICE");
                 int may = s.info.getForegroundServiceType();
                 if (kind != -1 && (kind & may) != kind) throw new IllegalArgumentException(String.format("foregroundServiceType 0x%08X is not a subset of foregroundServiceType attribute 0x%08X in service element of manifest file", kind, may));
                 s.kind = kind == -1 ? may : kind;
@@ -272,7 +297,7 @@ public abstract class Am extends IActivityManager.Stub {
             Intent was = put.remove(n);
             if (was != null && s == null && (flags & Context.BIND_AUTO_CREATE) == 0) { svc(x); startService(c, was, type, false, pkg, null, user); s = svcs.get(n); }
             if (s == null && (flags & Context.BIND_AUTO_CREATE) == 0) { s = idle.get(n); if (s == null) { s = new Svc(); s.info = x; s.n = n; idle.put(n, s); } }
-            if (s == null) { s = svc(x); if (s.in == null && !Pm.main(x.processName)) Log.i("tinydroid", "service of a second process runs in this one: " + n.flattenToShortString() + " in " + x.processName); }
+            if (s == null) { s = svc(x); if (s.in == null && x.packageName.equals(Pm.get().app.packageName) && !Pm.main(x.processName)) Log.i("tinydroid", "service of a second process runs in this one: " + n.flattenToShortString() + " in " + x.processName); }
             b = s.bind(i);
             Conn k = new Conn(); k.c = conn; k.flags = flags;
             b.conns.add(k);
@@ -342,7 +367,15 @@ public abstract class Am extends IActivityManager.Stub {
         ProviderInfo p = Pm.get().resolveContentProvider(auth, 0x80, 0);
         if (p == null) return null;
         ContentProviderHolder h = new ContentProviderHolder(p);
-        if (Store.ours(p.name)) h.provider = Store.provider(auth);
+        if (Store.ours(p.name)) { h.provider = Store.provider(auth); h.noReleaseNeeded = true; return h; }
+        if (!p.packageName.equals(Realm.pkgNow())) {
+            Realm r = Realm.of(p.packageName, p.processName != null ? p.processName : p.packageName);
+            IContentProvider cp = r == null ? null : r.provider(auth);
+            if (cp == null) return null;
+            h.provider = Realm.see(cp);
+            h.noReleaseNeeded = true;
+            return h;
+        }
         h.noReleaseNeeded = true;
         return h;
     }

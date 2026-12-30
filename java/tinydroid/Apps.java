@@ -271,7 +271,7 @@ public final class Apps {
     static ActivityInfo info(App a) {
         ActivityInfo i = new ActivityInfo();
         ApplicationInfo p = i.applicationInfo = new ApplicationInfo();
-        p.packageName = i.packageName = a.pkg; p.uid = Pm.UID + 1; p.targetSdkVersion = a.target; p.icon = i.icon = a.icon; p.theme = a.theme; p.processName = i.processName = a.pkg; p.nonLocalizedLabel = i.nonLocalizedLabel = a.label; p.enabled = i.enabled = i.exported = true; p.flags = ApplicationInfo.FLAG_INSTALLED | (a.system ? ApplicationInfo.FLAG_SYSTEM : 0) | ApplicationInfo.FLAG_HAS_CODE; Pm.place(p, Bundles.base(a.file));
+        p.packageName = i.packageName = a.pkg; p.uid = Pm.get().uidOf(a.pkg); p.targetSdkVersion = a.target; p.icon = i.icon = a.icon; p.theme = a.theme; p.processName = i.processName = a.pkg; p.nonLocalizedLabel = i.nonLocalizedLabel = a.label; p.enabled = i.enabled = i.exported = true; p.flags = ApplicationInfo.FLAG_INSTALLED | (a.system ? ApplicationInfo.FLAG_SYSTEM : 0) | ApplicationInfo.FLAG_HAS_CODE; Pm.place(p, Bundles.base(a.file));
         i.name = a.main;
         return i;
     }

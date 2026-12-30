@@ -581,7 +581,7 @@ pub fn register(n: &mut Nats) {
     // ---- Binder ----
     n.class("Landroid/os/Binder;");
     n.n("getCallingPid", |vm, _| Ok(vm.pid() as u64));
-    n.n("getCallingUid", |vm, _| { let t = vm.t().id; Ok(vm.ext.fw.callers.iter().find(|x| x.0 == t).map_or(vm.ext.uid(), |x| x.1 as _) as u64) });
+    n.n("getCallingUid", |vm, _| { let t = vm.t().id; Ok(vm.ext.fw.callers.iter().find(|x| x.0 == t).map_or(vm.uid(), |x| x.1 as _) as u64) });
     n.n("isHandlingTransaction", |_, _| Ok(0));
     // (not null, and where it is at home)
     n.n("getNativeBBinderHolder", |vm, _| Ok(vm.t().realm as u64 + 1));

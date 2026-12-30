@@ -393,10 +393,10 @@ pub fn register(n: &mut Nats) {
     n.n("kill", |vm, a| if crate::fw::os::kill(vm, a.i(1), a.i(2))? { Ok(0) } else { errno(vm, "kill", 3) });
     n.n("getppid", |_, _| Ok(1));
     n.n("gettid", |vm, _| Ok(vm.tid() as u64));
-    n.n("getuid", |vm, _| Ok(vm.ext.uid() as u64));
-    n.n("geteuid", |vm, _| Ok(vm.ext.uid() as u64));
-    n.n("getgid", |vm, _| Ok(vm.ext.uid() as u64));
-    n.n("getegid", |vm, _| Ok(vm.ext.uid() as u64));
+    n.n("getuid", |vm, _| Ok(vm.uid() as u64));
+    n.n("geteuid", |vm, _| Ok(vm.uid() as u64));
+    n.n("getgid", |vm, _| Ok(vm.uid() as u64));
+    n.n("getegid", |vm, _| Ok(vm.uid() as u64));
     n.n("getenv", |vm, a| { let k = path(vm, a.r(1))?; let v = crate::a64::proc::environ(vm).iter().find_map(|s| s.strip_prefix(&k)?.strip_prefix('=').map(String::from)); Ok(v.map_or(0, |v| vm.str_new(&v)) as u64) });
     n.n("environ", |vm, _| { let v = crate::a64::proc::environ(vm); Ok(vm.arr_strs(&v) as u64) });
     // (name, value, may it replace another one?)

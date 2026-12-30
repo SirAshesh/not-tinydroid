@@ -20,6 +20,10 @@ import static tinydroid.WebEngine.o;
 /** One WebView. Until its page is to be seen it only remembers what it should load. */
 public abstract class WebPage implements WebViewProvider, WebViewProvider.ViewDelegate, WebViewProvider.ScrollDelegate {
     WebView v; WebView.PrivateAccess p; Web.Set s; private WebViewClient c; private WebChromeClient cc; private DownloadListener down;
+    /** Handler for the Looper that created this WebView (so callbacks run on the right Realm's UI thread). */
+    Handler own = WebEngine.main;
+    void run(Runnable r) { if (Looper.myLooper() == own.getLooper()) r.run(); else own.post(r); }
+    void dispatch(String k, JSONObject a) { run(() -> { try { heard(k, a); } catch (JSONException e) { Log.w("tinydroid", "web", e); } }); }
     /** Its number with the engine (0: it has no page there), whether it can be spoken to, and whether somebody looks at it */
     int n; private boolean ready; boolean seen;
     private boolean dead, broken;
@@ -49,10 +53,10 @@ public abstract class WebPage implements WebViewProvider, WebViewProvider.ViewDe
     private void look(boolean leaving) {
         boolean w = window(leaving);
         boolean x = w && v.isShown() && big() || !dead && Prefs.web().equals("always") && (want != null || n != 0);
-        WebEngine.main.removeCallbacks(hidden);
-        if (!x && alone()) { if (!seen && want != null) WebEngine.main.postDelayed(hidden, 300); return; }
+        own.removeCallbacks(hidden);
+        if (!x && alone()) { if (!seen && want != null) own.postDelayed(hidden, 300); return; }
         // one that is there but tiny only counts visits
-        if (!x && w && !v.isShown() && (want != null || n != 0)) { if (seen) return; if (want != null) WebEngine.main.postDelayed(hidden, 700); return; }
+        if (!x && w && !v.isShown() && (want != null || n != 0)) { if (seen) { if (WebEngine.own && ready) place(); return; } if (want != null) own.postDelayed(hidden, 700); return; }
         see(x);
     }
     private void see(boolean x) {
@@ -90,7 +94,7 @@ public abstract class WebPage implements WebViewProvider, WebViewProvider.ViewDe
         for (Runnable r : l) r.run();
         if (w == null || c == null) return;
         String u = w.url;
-        WebEngine.main.post(() -> {
+        own.post(() -> {
             if (c == null) return;
             c.onPageStarted(v, u, null);
             if (w.data == null && !u.startsWith("about:")) error(u, "net::ERR_INTERNET_DISCONNECTED", true);
@@ -104,7 +108,7 @@ public abstract class WebPage implements WebViewProvider, WebViewProvider.ViewDe
     /** What is said to the page itself: while one gives way to the next the engine refuses it, so again a little later, as long as somebody wants it. */
     private void firm(String method, JSONObject a, java.util.function.BooleanSupplier wanted) {
         int m = n;
-        say(method, a, r -> { if (r.optString("error").contains("active page")) WebEngine.main.postDelayed(() -> { if (m == n && wanted.getAsBoolean()) firm(method, a, wanted); }, 20); });
+        say(method, a, r -> { if (r.optString("error").contains("active page")) own.postDelayed(() -> { if (m == n && wanted.getAsBoolean()) firm(method, a, wanted); }, 20); });
     }
     /** What happens in the page, told by a script that lives beside it and not in it: which field has the focus, title, height, how far it is scrolled */
     private static final String WATCH = "(()=>{const say=globalThis.tinydroid_say;if(!say)return;let f='',t=null,h=0,y='0 0';"
@@ -326,11 +330,14 @@ public abstract class WebPage implements WebViewProvider, WebViewProvider.ViewDe
                 });
                 break;
             }
-            case "Page.navigatedWithinDocument":
+            case "Page.navigatedWithinDocument": {
                 if (!a.optString("frameId").equals(frame)) break;
-                url = a.getString("url");
-                fresh(() -> { if (c != null) c.doUpdateVisitedHistory(v, url, false); });
+                String prev = url;
+                String u = url = a.getString("url");
+                boolean finish = !u.equals(prev) && (u.indexOf('#') >= 0 || "fragment".equals(a.optString("navigationType")) || u.contains("/signin/continue") || u.contains("/o/oauth2/programmatic_auth"));
+                fresh(() -> { if (c != null) { c.doUpdateVisitedHistory(v, u, false); if (finish && c != null) c.onPageFinished(v, u); } });
                 break;
+            }
             case "Page.domContentEventFired": { String u = url; if (loading) soon(() -> { progress(80); if (c != null) c.onPageCommitVisible(v, u); }); break; }
             case "Page.loadEventFired": if (!sick) finished(); break;
             case "Page.frameStoppedLoading": if (a.optString("frameId").equals(frame)) finished(); break;
@@ -387,7 +394,7 @@ public abstract class WebPage implements WebViewProvider, WebViewProvider.ViewDe
         if (!loading) { stopped(); return; }
         loading = false; ours = false;
         String u = url;
-        fresh(() -> { progress(100); if (c != null) c.onPageFinished(v, u); if (!v.isShown() && !Prefs.web().equals("always")) WebEngine.main.postDelayed(gone, 10000); });
+        fresh(() -> { progress(100); if (c != null) c.onPageFinished(v, u); if (!v.isShown() && !Prefs.web().equals("always")) own.postDelayed(gone, 10000); });
     }
     /** It was loaded where nobody sees it, and nobody has shown it since. */
     private final Runnable gone = () -> { if (seen && !printing && !v.isShown() && want == null && progress == 100) see(false); };
@@ -469,7 +476,7 @@ public abstract class WebPage implements WebViewProvider, WebViewProvider.ViewDe
             byte[] b = null;
             if (x != null) try { b = x.getData() == null ? new byte[0] : bytes(x.getData()); } catch (IOException e) { b = new byte[0]; }
             byte[] y = b;
-            WebEngine.main.post(() -> { if (x == null) send(id, q, w); else serve(id, x.getStatusCode() == 0 ? 200 : x.getStatusCode(), x.getReasonPhrase(), x.getMimeType() == null ? null : x.getMimeType() + (x.getEncoding() == null || x.getMimeType().contains("charset") ? "" : ";charset=" + x.getEncoding()), x.getResponseHeaders(), y); });
+            own.post(() -> { if (x == null) send(id, q, w); else serve(id, x.getStatusCode() == 0 ? 200 : x.getStatusCode(), x.getReasonPhrase(), x.getMimeType() == null ? null : x.getMimeType() + (x.getEncoding() == null || x.getMimeType().contains("charset") ? "" : ";charset=" + x.getEncoding()), x.getResponseHeaders(), y); });
         });
     }
     private static byte[] bytes(InputStream i) throws IOException { ByteArrayOutputStream o = new ByteArrayOutputStream(); byte[] b = new byte[16384]; try { for (int n; (n = i.read(b)) > 0; ) o.write(b, 0, n); } finally { i.close(); } return o.toByteArray(); }
@@ -523,7 +530,7 @@ public abstract class WebPage implements WebViewProvider, WebViewProvider.ViewDe
         if (u == null || u.isEmpty() || u.equals("about:blank") && !s.many) return;
         if (s.many && cc != null) {
             WebView.WebViewTransport t = v.new WebViewTransport();
-            Message m = Message.obtain(new Handler(Boot.looper, x -> { WebView w = ((WebView.WebViewTransport) x.obj).getWebView(); if (w != null) w.loadUrl(u); return true; }), 0, t);
+            Message m = Message.obtain(new Handler(own.getLooper(), x -> { WebView w = ((WebView.WebViewTransport) x.obj).getWebView(); if (w != null) w.loadUrl(u); return true; }), 0, t);
             if (cc.onCreateWindow(v, false, hand, m)) return;
         }
         if (foreign(u)) { ask(u, true, false, hand, null, "GET", null); return; }
@@ -579,9 +586,9 @@ public abstract class WebPage implements WebViewProvider, WebViewProvider.ViewDe
             // it waits for the page, if one is on its way
             boolean[] done = { false };
             Runnable x = () -> { if (done[0]) return; done[0] = true; if (ready) evaluateJavaScript(j, r); else if (r != null) r.onReceiveValue("null"); };
-            if (want == null && n == 0 || broken) { WebEngine.main.post(x); return; }
+            if (want == null && n == 0 || broken) { own.post(x); return; }
             late.add(x);
-            WebEngine.main.postDelayed(x, 8000);
+            own.postDelayed(x, 8000);
             return;
         }
         say("Runtime.evaluate", o("expression", j, "returnByValue", true, "userGesture", true, "allowUnsafeEvalBlockedByCSP", true), a -> {
@@ -667,7 +674,7 @@ public abstract class WebPage implements WebViewProvider, WebViewProvider.ViewDe
     /** A start brings a picture, and so does each new page. If none comes, the browser has lost its way (Chrome 158 does that now and then when a page goes elsewhere right after the start), and only a new start helps. A page that cannot paint is asked less and less often. */
     private void expect() {
         int k = casts, p = came;
-        if (casting) WebEngine.main.postDelayed(() -> { if (casting && ready && k == casts && p == came && patience < 40000) { patience *= 2; Log.i("tinydroid", "web: no picture yet, once more"); cast(); } }, patience);
+        if (casting) own.postDelayed(() -> { if (casting && ready && k == casts && p == came && patience < 40000) { patience *= 2; Log.i("tinydroid", "web: no picture yet, once more"); cast(); } }, patience);
     }
     private void picture(JSONObject a) {
         if (casts <= DEAF) return;
@@ -743,7 +750,7 @@ public abstract class WebPage implements WebViewProvider, WebViewProvider.ViewDe
             }
             @Override public void onWrite(android.print.PageRange[] p, ParcelFileDescriptor to, CancellationSignal c, WriteResultCallback r) {
                 // the engine may have gone meanwhile, and loads the page again
-                if (n != 0 && how != null && (!ready || progress < 100) && !(c != null && c.isCanceled()) && tries++ < 60) { WebEngine.main.postDelayed(() -> onWrite(p, to, c, r), 250); return; }
+                if (n != 0 && how != null && (!ready || progress < 100) && !(c != null && c.isCanceled()) && tries++ < 60) { own.postDelayed(() -> onWrite(p, to, c, r), 250); return; }
                 if (n == 0 || how == null) { r.onWriteFailed("no page"); return; }
                 android.print.PrintAttributes.MediaSize s = how.getMediaSize(); android.print.PrintAttributes.Margins m = how.getMinMargins();
                 // thousandths of an inch here, inches there
@@ -888,8 +895,8 @@ public abstract class WebPage implements WebViewProvider, WebViewProvider.ViewDe
     public WebViewProvider.ScrollDelegate getScrollDelegate() { return this; }
     public void onAttachedToWindow() { look(false); v.getViewTreeObserver().addOnPreDrawListener(before); }
     public void onDetachedFromWindow() { v.getViewTreeObserver().removeOnPreDrawListener(before); look(true); if (WebEngine.own && ready) put(false); }
-    public void onVisibilityChanged(View x, int k) { if (v != null) look(false); }
-    public void onWindowVisibilityChanged(int k) { look(false); }
+    public void onVisibilityChanged(View x, int k) { if (v != null) { look(false); if (WebEngine.own && ready) place(); } }
+    public void onWindowVisibilityChanged(int k) { look(false); if (WebEngine.own && ready) place(); }
     public void onSizeChanged(int w, int h, int ow, int oh) { if (ready) { size(); cast(); } look(false); }
     public boolean setFrame(int l, int t, int r, int b) { return p.super_setFrame(l, t, r, b); }
     public void setLayoutParams(ViewGroup.LayoutParams l) { p.super_setLayoutParams(l); }
@@ -930,8 +937,8 @@ public abstract class WebPage implements WebViewProvider, WebViewProvider.ViewDe
     public void setWebChromeClient(WebChromeClient x) { cc = x; }
     public WebChromeClient getWebChromeClient() { return cc; }
     public void setDownloadListener(DownloadListener x) { down = x; }
-    public Looper getWebViewLooper() { return Boot.looper; }
-    public void insertVisualStateCallback(long id, WebView.VisualStateCallback r) { WebEngine.main.post(() -> r.onComplete(id)); }
+    public Looper getWebViewLooper() { return own.getLooper(); }
+    public void insertVisualStateCallback(long id, WebView.VisualStateCallback r) { own.post(() -> r.onComplete(id)); }
     public void documentHasImages(Message m) { evaluateJavaScript("document.images.length", r -> { m.arg1 = r.equals("0") || r.equals("null") ? 0 : 1; m.sendToTarget(); }); }
     public void clearCache(boolean files) { if (ready) { say("Network.clearBrowserCache", null, null); } }
     public void onPause() { }

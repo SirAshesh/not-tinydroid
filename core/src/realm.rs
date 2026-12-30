@@ -19,7 +19,7 @@ const OWN: [(&str, &str); 13] = [
 /// `pid`: the number of its process, which is that of its main thread; `kept`: what `OWN` holds while others go on; `space`: where the linker has its libraries (a64/jni.rs); `keys` and `vars`: the keys of its threads and its variables (a64/own.rs);
 /// `loader`: that of its classes. What is given back when it is over: `refs`, global references of its native code, and `asked`, memory as `proc::left` wants to know it
 #[derive(Default)]
-pub struct Realm { pub pid: u32, pub name: String, pub over: bool, gone: bool, pub space: u64, pub keys: u64, pub vars: u64, kept: [Ref; OWN.len()], loader: Ref, pub refs: HashSet<u64>, pub asked: Vec<(u64, u64, Asked)> }
+pub struct Realm { pub pid: u32, pub uid: u32, pub name: String, pub pkg: String, pub over: bool, gone: bool, pub space: u64, pub keys: u64, pub vars: u64, kept: [Ref; OWN.len()], loader: Ref, pub refs: HashSet<u64>, pub asked: Vec<(u64, u64, Asked)> }
 /// Memory of a realm: what one of its libraries has asked for; what the linker has put behind one; and the stack of a thread, with what libc knows about that at its end
 #[derive(Clone, Copy, PartialEq)]
 pub enum Asked { Whole, Within, Stack }
@@ -39,6 +39,8 @@ impl Vm {
     pub fn realm(&self) -> u16 { if self.cur.is_null() { 0 } else { self.t().realm } }
     /// The number of the process that the current thread sees
     pub fn pid(&self) -> u32 { self.realms.all.get(self.t().realm as usize).map_or(APP, |r| r.pid) }
+    /// The user id of the package that the current thread's realm belongs to
+    pub fn uid(&self) -> u32 { self.realms.all.get(self.t().realm as usize).map_or_else(|| self.ext.uid(), |r| if r.uid != 0 { r.uid } else { self.ext.uid() }) }
     /// Somebody of another one goes on.
     #[cold]
     pub fn enter(&mut self, to: u16) {
@@ -52,13 +54,15 @@ impl Vm {
     }
 }
 /// The current thread is the main thread of a new one.
-fn begin(vm: &mut Vm, name: String) -> u16 {
+fn begin(vm: &mut Vm, name: String, pkg: String, uid: u32) -> u16 {
     if vm.realms.all.is_empty() {
         vm.realms.own = OWN.iter().map(|(c, f)| { let c = vm.boot(c); vm.static_by_name(c, f) }).collect();
-        let first = Realm { pid: APP, name: vm.ext.fw.pkg.clone(), ..Default::default() };
+        let first = Realm { pid: APP, uid: vm.ext.uid(), name: vm.ext.fw.pkg.clone(), pkg: vm.ext.fw.pkg.clone(), ..Default::default() };
         vm.realms.all.push(first);
     }
-    vm.realms.all.push(Realm { pid: vm.t().id, name, ..Default::default() });
+    let pkg = if pkg.is_empty() { vm.ext.fw.pkg.clone() } else { pkg };
+    let uid = if uid == 0 { vm.ext.uid() } else { uid };
+    vm.realms.all.push(Realm { pid: vm.t().id, uid, name, pkg, ..Default::default() });
     let n = vm.realms.all.len() as u16 - 1;
     vm.t().realm = n;
     vm.enter(n);
@@ -181,7 +185,9 @@ pub fn register(n: &mut Nats) {
         let (t, c) = (vm.t(), vm.boot("Landroid/os/AsyncTask;"));
         vm.ensure_init(t, c)?;
         let s = vm.str_get(a.r(0));
-        let n = begin(vm, s);
+        let pkg = if a.r(1) == 0 { String::new() } else { vm.str_get(a.r(1)) };
+        let uid = a.i(2) as u32;
+        let n = begin(vm, s, pkg, uid);
         let m = vm.method(c, "<clinit>", "()V");
         Err(Trap::call(m, &[]).then(|_, st, r| r.map(|_| st[0] as u64).map_err(Trap::Throw), &[n as u32], 0))
     });

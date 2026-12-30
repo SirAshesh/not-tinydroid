@@ -25,6 +25,9 @@ public abstract class Atm extends IActivityTaskManager.Stub {
     static class Act {
         final Binder token = new Binder();
         ActivityInfo info; Intent intent; Act to; int req; /* the fragment of `to` that asked, or null */ String who; int state = NEW; boolean finishing, visible, /* brought back, and not seen since */ back; Bundle icicle; int code; Intent data; ArrayList<ResultInfo> results;
+        /** Realm for a foreign peer package activity (e.g. microG sign-in), or null for the main app. */
+        Realm in;
+        IApplicationThread at() { return in == null ? Am.get().app : in.app; }
         /** How it wants the device to be held; what it knows about how it is held; can one see through it? */
         int orient; Configuration cfg; Boolean clear;
         /** It comes to the front, and its picture is not there yet. */
@@ -42,7 +45,7 @@ public abstract class Atm extends IActivityTaskManager.Stub {
         if (a != null && a.waits != null) seen(a);
         if (a == null || !a.enters) return;
         a.enters = false;
-        try { IApplicationThread x = Boot.thread.getApplicationThread(); x.scheduleEnterAnimationComplete(a.token); } catch (RemoteException e) { }
+        try { IApplicationThread x = a.at(); if (x != null) x.scheduleEnterAnimationComplete(a.token); } catch (RemoteException e) { }
     }
     /** Does this belong to the activity in front? */
     boolean front(IBinder t) { return resumed != null && resumed.token == t; }
@@ -55,8 +58,10 @@ public abstract class Atm extends IActivityTaskManager.Stub {
     /** What is sent waits until the app itself is on its way. */
     void hold() { held = new ArrayList<>(); }
     void go() { ArrayList<ClientTransaction> l = held; held = null; for (ClientTransaction t : l) send(t); }
-    private void send(ClientTransaction t) { if (held != null) { held.add(t); return; } try { Am.get().app.scheduleTransaction(t); } catch (RemoteException e) { throw new RuntimeException(e); } }
-    private ClientTransaction tx(Act a) { return ClientTransaction.obtain(Am.get().app, a.token); }
+    private void send(ClientTransaction t) { send(Am.get().app, t); }
+    private void send(Act a, ClientTransaction t) { send(a == null ? Am.get().app : a.at(), t); }
+    private void send(IApplicationThread to, ClientTransaction t) { if (held != null) { held.add(t); return; } if (to == null) return; try { to.scheduleTransaction(t); } catch (RemoteException e) { throw new RuntimeException(e); } }
+    private ClientTransaction tx(Act a) { return ClientTransaction.obtain(a.at(), a.token); }
 
     // ---- which way up ----
     /** Quarters of a turn, as the activity in front wants it, or as it was chosen where it does not mind; then one sees through it to others that may. */
@@ -120,7 +125,7 @@ public abstract class Atm extends IActivityTaskManager.Stub {
             ClientTransaction x = tx(a);
             boolean anew = adapt(a, x);
             if (anew) x.setLifecycleStateRequest(a == resumed ? ResumeActivityItem.obtain(Am.PROC_TOP, true) : PauseActivityItem.obtain());
-            send(x);
+            send(a, x);
             if (!anew) Wm.get().turned(a.token);
             if (i > 0 && !clear(a)) break;
         }
@@ -416,10 +421,13 @@ public abstract class Atm extends IActivityTaskManager.Stub {
         if (r == null && i.getComponent() != null) r = Pm.get().someone(i, type, 0);
         if (r != null && (r.activityInfo.name.equals(Pm.WEB) || r.activityInfo.name.equals(Pm.PAGE))) r = null;
         if (r == null || !r.activityInfo.packageName.equals(Pm.get().app.packageName)) {
-            // somebody else's: that app takes over, this one is put away
-            String n = i.getComponent() != null ? i.getComponent().getPackageName() : i.getPackage();
-            Apps.App a = r != null ? Apps.find(r.activityInfo.packageName) : n == null || n.equals(Pm.get().app.packageName) ? null : Apps.find(n);
-            if (a != null && !(r != null && Store.ours(r.activityInfo.name))) { i = new Intent(i); if (r != null) i.setComponent(new ComponentName(a.pkg, r.activityInfo.name)); leave("open " + a.file + " " + i.toUri(Intent.URI_INTENT_SCHEME)); return 0; }
+            boolean peerInTask = r != null && !Store.ours(r.activityInfo.name) && MicroG.isPeer(r.activityInfo.packageName) && Pm.get().app != null && !Pm.get().home();
+            if (!peerInTask) {
+                // somebody else's: that app takes over, this one is put away
+                String n = i.getComponent() != null ? i.getComponent().getPackageName() : i.getPackage();
+                Apps.App a = r != null ? Apps.find(r.activityInfo.packageName) : n == null || n.equals(Pm.get().app.packageName) ? null : Apps.find(n);
+                if (a != null && !(r != null && Store.ours(r.activityInfo.name))) { i = new Intent(i); if (r != null) i.setComponent(new ComponentName(a.pkg, r.activityInfo.name)); leave("open " + a.file + " " + i.toUri(Intent.URI_INTENT_SCHEME)); return 0; }
+            }
         }
         if (r == null && i.getComponent() == null && i.getPackage() == null && Share.takes(i)) return start(Share.sheet(i), null, to, req, who, wish);
         android.net.Uri g = r == null || r.activityInfo.name.equals("tinydroid.Install") ? Install.play(i) : null;
@@ -455,8 +463,8 @@ public abstract class Atm extends IActivityTaskManager.Stub {
             if (!replace) {
                 ClientTransaction x = tx(old);
                 x.addCallback(NewIntentItem.obtain(Collections.singletonList(new ReferrerIntent(i, info.packageName)), old == resumed));
-                old.intent = i;
-                send(x);
+                old.intent = old.in == null ? i : Realm.copy(i);
+                send(old, x);
                 if (old != resumed) next();
                 return 3; /* START_DELIVERED_TO_TOP */
             }
@@ -464,6 +472,11 @@ public abstract class Atm extends IActivityTaskManager.Stub {
         if (anew) for (Act a : new ArrayList<>(stack)) if (!a.finishing) { a.finishing = true; if (a != resumed) destroy(a); }
         Act a = new Act();
         a.info = info; a.intent = i; a.orient = info.screenOrientation; a.options = options;
+        if (!Store.ours(info.name) && Realm.foreign(info.packageName)) {
+            a.in = Realm.of(info.packageName, info.processName != null ? info.processName : info.packageName);
+            if (a.in == null) return -91;
+            a.intent = Realm.copy(i);
+        }
         if (req >= 0) { a.to = of(to); a.req = req; a.who = who; }
         if ((f & Intent.FLAG_ACTIVITY_FORWARD_RESULT) != 0) { Act s = of(to); if (s != null) { a.to = s.to; a.req = s.req; a.who = s.who; s.to = null; } }
         stack.add(a);
@@ -501,8 +514,9 @@ public abstract class Atm extends IActivityTaskManager.Stub {
         if (a != null) result(a, req, -1, Ask.answer(n), who == null ? "@android:requestPermissions:" : who);
     }
     private synchronized void result(Act a, int req, int code, Intent data, String who) {
-        ResultInfo r = new ResultInfo(who, req, code, data);
-        if (a.state == RESUMED || a.state == PAUSED || a.state == STOPPED) { ClientTransaction t = tx(a); t.addCallback(ActivityResultItem.obtain(new ArrayList<>(Arrays.asList(r)))); send(t); }
+        Intent d = data == null ? null : a.in == null ? data : Realm.copy(data);
+        ResultInfo r = new ResultInfo(who, req, code, d);
+        if (a.state == RESUMED || a.state == PAUSED || a.state == STOPPED) { ClientTransaction t = tx(a); t.addCallback(ActivityResultItem.obtain(new ArrayList<>(Arrays.asList(r)))); send(a, t); }
         else { if (a.results == null) a.results = new ArrayList<>(); a.results.add(r); }
     }
 
@@ -519,7 +533,7 @@ public abstract class Atm extends IActivityTaskManager.Stub {
             ClientTransaction x = tx(w);
             if (w.state == RESUMED) { pausing = w; w.state = PAUSING; if (resumed == w) resumed = null; x.setLifecycleStateRequest(PauseActivityItem.obtain(false, true, 0, false)); }
             else { w.state = STOPPED; pausing = w; x.setLifecycleStateRequest(StopActivityItem.obtain(0)); }
-            send(x);
+            send(w, x);
             return;
         }
         if (resumed != null && resumed != t) {
@@ -528,10 +542,10 @@ public abstract class Atm extends IActivityTaskManager.Stub {
             pausing.state = PAUSING;
             ClientTransaction x = tx(pausing);
             x.setLifecycleStateRequest(PauseActivityItem.obtain(pausing.finishing, true, 0, false));
-            send(x);
+            send(pausing, x);
             return;
         }
-        if (t == null && away) { for (Act a : stack) if (a.state == PAUSED && !a.finishing) { a.state = STOPPED; a.visible = false; ClientTransaction x = tx(a); x.setLifecycleStateRequest(StopActivityItem.obtain(0)); send(x); } return; }
+        if (t == null && away) { for (Act a : stack) if (a.state == PAUSED && !a.finishing) { a.state = STOPPED; a.visible = false; ClientTransaction x = tx(a); x.setLifecycleStateRequest(StopActivityItem.obtain(0)); send(a, x); } return; }
         if (t == null) { leave("home"); return; }
         if (resumed == t) return;
         // (the first one comes together with the app)
@@ -543,8 +557,8 @@ public abstract class Atm extends IActivityTaskManager.Stub {
         boolean stay = false;
         if (t.state == NEW) {
             t.cfg = Boot.config();
-            Boot.beside(t.info.applicationInfo);
-            x.addCallback(LaunchActivityItem.obtain(new Intent(t.intent), System.identityHashCode(t), t.info, new Configuration(Boot.config()), new Configuration(Boot.config()), Am.compat(), t.info.packageName, null, Am.PROC_TOP, t.icicle, null, t.results, null, true, null, t.token, null));
+            if (t.in == null) Boot.beside(t.info.applicationInfo);
+            x.addCallback(LaunchActivityItem.obtain(t.in == null ? new Intent(t.intent) : Realm.copy(t.intent), System.identityHashCode(t), t.info, new Configuration(Boot.config()), new Configuration(Boot.config()), Am.compat(), t.info.packageName, null, Am.PROC_TOP, t.icicle, null, t.results, null, true, null, t.token, null));
             t.results = null;
         } else {
             stay = t.cfg != Boot.config() && !adapt(t, x);
@@ -554,7 +568,7 @@ public abstract class Atm extends IActivityTaskManager.Stub {
         t.visible = true;
         t.state = RESUMED;
         x.setLifecycleStateRequest(ResumeActivityItem.obtain(Am.PROC_TOP, true));
-        send(x);
+        send(t, x);
         if (stay) Wm.get().turned(t.token);
         Wm.get().focusApp(t.token);
     }
@@ -580,7 +594,7 @@ public abstract class Atm extends IActivityTaskManager.Stub {
         if (a.state == NEW) { stack.remove(a); return; }
         ClientTransaction x = tx(a);
         x.setLifecycleStateRequest(DestroyActivityItem.obtain(true, 0));
-        send(x);
+        send(a, x);
     }
 
     public synchronized void activityPaused(IBinder t) {
@@ -608,13 +622,13 @@ public abstract class Atm extends IActivityTaskManager.Stub {
             Act b = stack.get(i - 1);
             if (b.finishing || b.state != NEW || !b.back) continue;
             b.cfg = Boot.config();
-            Boot.beside(b.info.applicationInfo);
+            if (b.in == null) Boot.beside(b.info.applicationInfo);
             ClientTransaction x = tx(b);
-            x.addCallback(LaunchActivityItem.obtain(new Intent(b.intent), System.identityHashCode(b), b.info, new Configuration(Boot.config()), new Configuration(Boot.config()), Am.compat(), b.info.packageName, null, Am.PROC_TOP, b.icicle, null, b.results, null, true, null, b.token, null));
+            x.addCallback(LaunchActivityItem.obtain(b.in == null ? new Intent(b.intent) : Realm.copy(b.intent), System.identityHashCode(b), b.info, new Configuration(Boot.config()), new Configuration(Boot.config()), Am.compat(), b.info.packageName, null, Am.PROC_TOP, b.icicle, null, b.results, null, true, null, b.token, null));
             b.results = null;
             x.setLifecycleStateRequest(PauseActivityItem.obtain());
             b.visible = true; b.back = false; b.state = PAUSED;
-            send(x);
+            send(b, x);
         }
     }
     private synchronized void cover(Act a) {
@@ -623,10 +637,11 @@ public abstract class Atm extends IActivityTaskManager.Stub {
             b.state = STOPPED; b.visible = false;
             ClientTransaction x = tx(b);
             x.setLifecycleStateRequest(StopActivityItem.obtain(0));
-            send(x);
+            send(b, x);
         }
     }
     static boolean translucent(Act a) {
+        if (a.in != null) return false;
         android.content.res.TypedArray ta = null;
         try {
             LoadedApk k = Boot.thread.getPackageInfoNoCheck(a.info.applicationInfo, Am.compat());
@@ -684,8 +699,8 @@ public abstract class Atm extends IActivityTaskManager.Stub {
     public String getPackageForToken(IBinder t) { Act a = of(t); return a == null ? null : a.info.packageName; }
     public ComponentName getCallingActivity(IBinder t) { Act a = of(t); return a == null || a.to == null ? null : new ComponentName(a.to.info.packageName, a.to.info.name); }
     public String getCallingPackage(IBinder t) { Act a = of(t); return a == null || a.to == null ? null : a.to.info.packageName; }
-    public String getLaunchedFromPackage(IBinder t) { return Pm.get().app.packageName; }
-    public int getLaunchedFromUid(IBinder t) { return Pm.UID; }
+    public String getLaunchedFromPackage(IBinder t) { Act a = of(t); return a != null && a.to != null ? a.to.info.packageName : Pm.get().app.packageName; }
+    public int getLaunchedFromUid(IBinder t) { Act a = of(t); return a != null && a.to != null ? Pm.get().uidOf(a.to.info.packageName) : Pm.UID; }
     public int getTaskForActivity(IBinder t, boolean root) { Act a = of(t); return a == null || root && level(t) > root() ? -1 : 1; }
     /** The root is the lowest one that stays: an activity that only showed a picture and ends does not count, nor one that does not want to be it. */
     private int root() {
@@ -708,20 +723,20 @@ public abstract class Atm extends IActivityTaskManager.Stub {
         boolean was = clear(a);
         a.clear = true;
         for (int i = stack.indexOf(a) - 1; i >= 0 && under == null; i--) if (!stack.get(i).finishing) under = stack.get(i);
-        IApplicationThread x = Boot.thread.getApplicationThread();
-        try { if (under != null && under.state != NEW && scene(o) != null) x.scheduleOnNewActivityOptions(under.token, o); } catch (RemoteException e) { }
+        IApplicationThread x = under != null ? under.at() : Boot.thread.getApplicationThread();
+        try { if (under != null && under.state != NEW && scene(o) != null && x != null) x.scheduleOnNewActivityOptions(under.token, o); } catch (RemoteException e) { }
         if (under != null && under.state == STOPPED) {
             // it comes back, and whoever is above it hears when it has drawn itself
             under.state = PAUSED; under.visible = true;
             ClientTransaction k = tx(under);
             k.setLifecycleStateRequest(PauseActivityItem.obtain(false, false, 0, true));
-            send(k);
+            send(under, k);
             if (!was) { under.waits = a; Act u = under; new Handler(Boot.looper).postDelayed(() -> { if (u.waits == a) seen(u); }, 1000); }
         } else if (!was) complete(a);
         return !was;
     }
     private synchronized void seen(Act under) { Act a = under.waits; under.waits = null; if (stack.contains(a)) complete(a); }
-    private void complete(Act a) { IApplicationThread x = Boot.thread.getApplicationThread(); try { x.scheduleTranslucentConversionComplete(a.token, true); } catch (RemoteException e) { } }
+    private void complete(Act a) { IApplicationThread x = a.at(); if (x != null) try { x.scheduleTranslucentConversionComplete(a.token, true); } catch (RemoteException e) { } }
     public synchronized boolean convertFromTranslucent(IBinder t) {
         Act a = of(t);
         if (a == null || !clear(a)) return false;

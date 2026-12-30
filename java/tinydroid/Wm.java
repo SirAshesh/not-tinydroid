@@ -17,9 +17,10 @@ public abstract class Wm extends IWindowManager.Stub {
     static Wm get() { if (me == null) me = Sys.implement(Wm.class); return me; }
 
     static class Win {
-        IWindow client; Id id; WindowManager.LayoutParams a; Win parent; InputChannel in; SurfaceControl sc; final Rect frame = new Rect(); final android.graphics.Point told = new android.graphics.Point(); int reqW, reqH, vis = View.GONE, order, rank; boolean drawn; Splash splash; InsetsState wants; IBinder app; /* the display of the app that it lies on, if not on the screen */ Boards.Board on;
+        IWindow client; Id id; WindowManager.LayoutParams a; Win parent; InputChannel in; SurfaceControl sc; Handler own; final Rect frame = new Rect(); final android.graphics.Point told = new android.graphics.Point(); int reqW, reqH, vis = View.GONE, order, rank; boolean drawn; Splash splash; InsetsState wants; IBinder app; /* the display of the app that it lies on, if not on the screen */ Boards.Board on;
         boolean shown() { return sc != null && vis == View.VISIBLE && (parent == null || parent.shown()); }
         int z() { return parent == null ? rank * 100 : parent.z() + sub(a.type); }
+        void post(Runnable r) { if (own == null || Looper.myLooper() == own.getLooper()) r.run(); else own.post(r); }
     }
     /** What a window is called by others: transitions of views ask whether two of them are in the same one. */
     static class Id extends IWindowId.Stub {
@@ -34,9 +35,9 @@ public abstract class Wm extends IWindowManager.Stub {
             who.finishBroadcast();
         }
     }
-    final ArrayList<Win> wins = new ArrayList<>();
+    final java.util.concurrent.CopyOnWriteArrayList<Win> wins = new java.util.concurrent.CopyOnWriteArrayList<>();
     int orders;
-    Win focus, touch;
+    volatile Win focus, touch;
     Session session;
     final SurfaceSession ss = new SurfaceSession();
     boolean barHidden;
@@ -153,7 +154,7 @@ public abstract class Wm extends IWindowManager.Stub {
     static final int NF = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
     ArrayList<Win> sorted() { ArrayList<Win> l = new ArrayList<>(wins); l.sort((x, y) -> y.z() - x.z()); return l; }
     /** The window in front that fills the screen has the status bar in hand, and no other: it is heard when it hides it with a WindowInsetsController. The bar has no surface of its own. */
-    private Win holder;
+    private volatile Win holder;
     private final InsetsSourceControl bar = new InsetsSourceControl(InsetsState.ITYPE_STATUS_BAR, null, new Point());
     private void hand() {
         Win top = null, old = holder;
@@ -178,7 +179,7 @@ public abstract class Wm extends IWindowManager.Stub {
         try {
             // (each of these may wait for the queue of that window, and somebody else may give the focus away meanwhile)
             if (old != null && focus != old && wins.contains(old)) old.client.windowFocusChanged(false, fingers);
-            if (best != null && focus == best) { best.client.windowFocusChanged(true, fingers); unaware = true; new Handler(Boot.looper).post(() -> unaware = false); appearance(best); }
+            if (best != null && focus == best) { best.client.windowFocusChanged(true, fingers); unaware = true; (best.own != null ? best.own : new Handler(Boot.looper)).post(() -> unaware = false); appearance(best); }
         } catch (RemoteException e) { }
         if (old != null && old.id != null) old.id.tell(false);
         if (best != null && best.id != null) best.id.tell(true);
@@ -193,7 +194,7 @@ public abstract class Wm extends IWindowManager.Stub {
     }
     /** Something that is dragged: until the finger goes up it is no longer a touch for any window */
     static class Drag { final IBinder token = new Binder(); SurfaceControl sc; float cx, cy, x, y; android.content.ClipData data; Win over; final ArrayList<Win> told = new ArrayList<>(); boolean dropped; }
-    Drag drag;
+    volatile Drag drag;
     IBinder drag(Win w, SurfaceControl s, float x, float y, float cx, float cy, android.content.ClipData data) {
         // without a finger there is nobody who could let go of it
         if (w == null || drag != null || touch == null) return null;
@@ -201,7 +202,7 @@ public abstract class Wm extends IWindowManager.Stub {
         g.sc = s; g.cx = cx; g.cy = cy; g.data = data; g.x = x + w.frame.left; g.y = y + w.frame.top;
         // the finger belongs to what is dragged now. (The view may still be busy with the event that began it)
         Win t = touch;
-        { tell(-1); touch = null; tips.removeIf(f -> f.w == t); long now = SystemClock.uptimeMillis(); new Handler(Boot.looper).post(() -> { if (wins.contains(t)) motion(t, MotionEvent.ACTION_CANCEL, g.x, g.y, now, now); }); }
+        { tell(-1); touch = null; synchronized (inLock) { tips.removeIf(f -> f.w == t); } long now = SystemClock.uptimeMillis(); new Handler(Boot.looper).post(() -> { if (wins.contains(t)) motion(t, MotionEvent.ACTION_CANCEL, g.x, g.y, now, now); }); }
         drag = g;
         shadow(g);
         for (Win k : new ArrayList<>(wins)) if (k.shown() && k.in != null) { g.told.add(k); say(k, DragEvent.ACTION_DRAG_STARTED, g, false); }
@@ -302,8 +303,9 @@ public abstract class Wm extends IWindowManager.Stub {
     /** A finger that is down: whose it is (0: that of the mouse, others are those of keys, core/src/keymap.rs), its number for apps, the window that it came down on, since when that
      *  one has fingers, and when (ns) and where on the screen it was when the window last heard of it */
     private static final class Tip { int who, id; Win w; long down, at; float x, y; }
+    private final Object inLock = new Object();
     private final ArrayList<Tip> tips = new ArrayList<>();
-    private Tip tip(int who) { for (Tip f : tips) if (f.who == who) return f; return null; }
+    private Tip tip(int who) { synchronized (inLock) { for (Tip f : tips) if (f.who == who) return f; return null; } }
     /** As many as a screen of glass knows */
     private static final int TIPS = 10;
     private static final MotionEvent.PointerProperties[] pp = new MotionEvent.PointerProperties[TIPS];
@@ -319,24 +321,27 @@ public abstract class Wm extends IWindowManager.Stub {
         if (action != 2) w.tell(-1);
         Tip f = w.tip(meta);
         if (action == 0) {
-            if (f != null) w.tips.remove(f);
-            Win t = w.tips.size() == TIPS ? null : w.hit((int) x, (int) y);
+            boolean full;
+            synchronized (w.inLock) { if (f != null) w.tips.remove(f); full = w.tips.size() == TIPS; }
+            Win t = full ? null : w.hit((int) x, (int) y);
             if (meta == 0) w.touch = t;
             if (android.os.SystemProperties.getBoolean("debug.touch", false)) for (Win i : w.sorted()) Log.i("tinydroid", (i == t ? "touch -> " : "         ") + i.a.getTitle() + " " + i.frame + " type " + i.a.type + " flags " + Integer.toHexString(i.a.flags) + (i.shown() ? "" : " hidden"));
             if (t == null) return;
             f = new Tip();
             f.who = meta; f.w = t; f.down = time;
             // the first one of a window begins something new there, and the first number that is free is its own
-            int ids = 0;
-            for (Tip o : w.tips) { ids |= 1 << o.id; if (o.w == t) f.down = Math.min(f.down, o.down); }
-            f.id = Integer.numberOfTrailingZeros(~ids);
-            w.tips.add(f);
+            synchronized (w.inLock) {
+                int ids = 0;
+                for (Tip o : w.tips) { ids |= 1 << o.id; if (o.w == t) f.down = Math.min(f.down, o.down); }
+                f.id = Integer.numberOfTrailingZeros(~ids);
+                w.tips.add(f);
+            }
         }
         if (f == null) return;
         if (action == 2) { w.move(f, x, y, at); return; }
-        f.at = at; f.x = x; f.y = y;
+        synchronized (w.inLock) { f.at = at; f.x = x; f.y = y; }
         w.motion(f, action, time);
-        if (action == 1 || action == 3) { w.tips.remove(f); if (meta == 0) w.touch = null; }
+        if (action == 1 || action == 3) { synchronized (w.inLock) { w.tips.remove(f); } if (meta == 0) w.touch = null; }
     }
 
     // ---- moves of a finger. They come when the mouse says so, and pictures when the monitor does. As on a phone they wait until the app begins with a picture,
@@ -345,41 +350,60 @@ public abstract class Wm extends IWindowManager.Stub {
     /** The finger that they are of, how many there are, when each was (ns) and where on the screen, and whether the window knows that there are some */
     private Tip moved; private int moves; private final long[] mt = new long[32]; private final float[] mx = new float[32], my = new float[32]; private boolean told;
     private void move(Tip f, float x, float y, long at) {
-        if (f != moved || moves == mt.length) tell(-1);
-        moved = f;
-        mt[moves] = at; mx[moves] = x; my[moves++] = y;
-        if (told) return;
-        told = true;
-        // most answer by asking for them when the next picture begins, some at once
-        if (!Sys.moves(f.w.in, InputDevice.SOURCE_TOUCHSCREEN)) { told = false; moves = 0; }
+        boolean flush;
+        synchronized (inLock) { flush = f != moved || moves == mt.length; }
+        if (flush) tell(-1);
+        boolean ask = false;
+        synchronized (inLock) {
+            moved = f;
+            mt[moves] = at; mx[moves] = x; my[moves++] = y;
+            if (!told) { told = true; ask = true; }
+        }
+        if (!ask) return;
+        // most answer by asking for them when the next picture begins, some at once (must run on the window's own Looper)
+        Win target = f.w;
+        target.post(() -> {
+            if (!Sys.moves(target.in, InputDevice.SOURCE_TOUCHSCREEN)) {
+                synchronized (inLock) { if (moved == f) { told = false; moves = 0; } }
+            }
+        });
     }
     /** A window asks for its moves: those until the moment that its next picture shows, or all there are (-1). Called by the runtime. */
-    static boolean moves(long channel, long frame) { Wm w = me; return w != null && w.moves > 0 && Sys.channel(w.moved.w.in) == channel && w.tell(frame); }
+    static boolean moves(long channel, long frame) {
+        Wm w = me;
+        if (w == null) return false;
+        synchronized (w.inLock) { if (w.moves <= 0 || w.moved == null || Sys.channel(w.moved.w.in) != channel) return false; }
+        return w.tell(frame);
+    }
     private boolean tell(long frame) {
-        int n = moves, k = n;
-        if (n == 0) return false;
-        Tip l = moved;
-        float x = 0, y = 0;
-        boolean between = false;
-        if (frame >= 0) {
-            for (k = 0; k < n && mt[k] <= frame; ) k++;
-            if (k < n) {
-                long a = k > 0 ? mt[k - 1] : l.at;
-                float ax = k > 0 ? mx[k - 1] : l.x, ay = k > 0 ? my[k - 1] : l.y, f = (float) (frame - a) / (mt[k] - a);
-                // nobody knows where it was before that: then there is nothing to wait for
-                if (frame <= a) k = n; else { x = ax + (mx[k] - ax) * f; y = ay + (my[k] - ay) * f; between = true; }
-            }
-        }
+        Win target;
         MotionEvent e = null;
-        for (int i = 0; i < k || i == k && between; i++) {
-            if (i < k) { l.at = mt[i]; l.x = mx[i]; l.y = my[i]; } else { l.at = frame; l.x = x; l.y = y; }
-            int m = points(l, 1);
-            if (e == null) e = event(l.down, l.at / 1000000, 2, m); else e.addBatch(l.at / 1000000, pc, 0);
+        synchronized (inLock) {
+            int n = moves, k = n;
+            if (n == 0) return false;
+            Tip l = moved;
+            target = l.w;
+            float x = 0, y = 0;
+            boolean between = false;
+            if (frame >= 0) {
+                for (k = 0; k < n && mt[k] <= frame; ) k++;
+                if (k < n) {
+                    long a = k > 0 ? mt[k - 1] : l.at;
+                    float ax = k > 0 ? mx[k - 1] : l.x, ay = k > 0 ? my[k - 1] : l.y, f = (float) (frame - a) / (mt[k] - a);
+                    // nobody knows where it was before that: then there is nothing to wait for
+                    if (frame <= a) k = n; else { x = ax + (mx[k] - ax) * f; y = ay + (my[k] - ay) * f; between = true; }
+                }
+            }
+            for (int i = 0; i < k || i == k && between; i++) {
+                if (i < k) { l.at = mt[i]; l.x = mx[i]; l.y = my[i]; } else { l.at = frame; l.x = x; l.y = y; }
+                int m = points(l, 1);
+                if (e == null) e = event(l.down, l.at / 1000000, 2, m); else e.addBatch(l.at / 1000000, pc, 0);
+            }
+            moves = n - k;
+            System.arraycopy(mt, k, mt, 0, moves); System.arraycopy(mx, k, mx, 0, moves); System.arraycopy(my, k, my, 0, moves);
+            if (moves == 0) told = false;
         }
-        moves = n - k;
-        System.arraycopy(mt, k, mt, 0, moves); System.arraycopy(mx, k, mx, 0, moves); System.arraycopy(my, k, my, 0, moves);
-        if (moves == 0) told = false;
-        send(l.w, e);
+        send(target, e);
         return true;
     }
 
@@ -437,16 +461,31 @@ public abstract class Wm extends IWindowManager.Stub {
     /** All fingers that this one's window has: how many. This one presses so much. */
     private int points(Tip f, float pressure) { int n = 0; for (Tip o : tips) if (o.w == f.w) finger(n++, o.id, o.x, o.y, o == f ? pressure : 1); return n; }
     private static MotionEvent event(long down, long time, int action, int n) { return MotionEvent.obtain(down, time, action, n, pp, pc, 0, 0, 1f, 1f, 1, 0, InputDevice.SOURCE_TOUCHSCREEN, 0); }
-    private static void send(Win t, MotionEvent e) { e.offsetLocation(-t.frame.left, -t.frame.top); if (!Sys.send(t.in, e)) e.recycle(); }
+    /** Deliver an InputEvent on the thread that created `t`'s ViewRootImpl (important for foreign Realms like microG). */
+    private static boolean deliver(Win t, InputEvent e) {
+        if (t == null || t.in == null) { if (e instanceof MotionEvent) e.recycle(); return false; }
+        if (t.own == null || Looper.myLooper() == t.own.getLooper()) {
+            if (Sys.send(t.in, e)) return true;
+            if (e instanceof MotionEvent) e.recycle();
+            return false;
+        }
+        t.own.post(() -> { if (!Sys.send(t.in, e) && e instanceof MotionEvent) e.recycle(); });
+        return true;
+    }
+    private static void send(Win t, MotionEvent e) { e.offsetLocation(-t.frame.left, -t.frame.top); deliver(t, e); }
     /** One finger does something, and its window hears of it together with all others that it has. */
     private void motion(Tip f, int action, long time) {
-        int n = points(f, action == 1 ? 0 : 1), i = 0;
-        for (Tip o : tips) { if (o == f) break; if (o.w == f.w) i++; }
-        // (one of several that nobody wants any more just lifts)
-        if (n > 1 && action != 2) action = (action == 0 ? MotionEvent.ACTION_POINTER_DOWN : MotionEvent.ACTION_POINTER_UP) | i << MotionEvent.ACTION_POINTER_INDEX_SHIFT;
-        send(f.w, event(f.down, time, action, n));
+        MotionEvent e;
+        synchronized (inLock) {
+            int n = points(f, action == 1 ? 0 : 1), i = 0;
+            for (Tip o : tips) { if (o == f) break; if (o.w == f.w) i++; }
+            // (one of several that nobody wants any more just lifts)
+            if (n > 1 && action != 2) action = (action == 0 ? MotionEvent.ACTION_POINTER_DOWN : MotionEvent.ACTION_POINTER_UP) | i << MotionEvent.ACTION_POINTER_INDEX_SHIFT;
+            e = event(f.down, time, action, n);
+        }
+        send(f.w, e);
     }
-    private void motion(Win t, int action, float x, float y, long down, long time) { finger(0, 0, x, y, 1); send(t, event(down, time, action, 1)); }
+    private void motion(Win t, int action, float x, float y, long down, long time) { MotionEvent e; synchronized (inLock) { finger(0, 0, x, y, 1); e = event(down, time, action, 1); } send(t, e); }
     private Win hit(int x, int y) {
         for (Win w : sorted()) {
             int f = w.a.flags;
@@ -484,7 +523,7 @@ public abstract class Wm extends IWindowManager.Stub {
         }
         if (f == null) return;
         if (f.keyCode == KeyEvent.KEYCODE_HOME) { home(e.getAction()); return; }
-        if (w.focus != null) Sys.send(w.focus.in, KeyEvent.obtain(e.getDownTime(), e.getEventTime(), e.getAction(), f.keyCode, e.getRepeatCount(), f.metaState, e.getDeviceId(), e.getScanCode(), e.getFlags() | KeyEvent.FLAG_FALLBACK, e.getSource(), e.getDisplayId(), null));
+        if (w.focus != null) deliver(w.focus, KeyEvent.obtain(e.getDownTime(), e.getEventTime(), e.getAction(), f.keyCode, e.getRepeatCount(), f.metaState, e.getDeviceId(), e.getScanCode(), e.getFlags() | KeyEvent.FLAG_FALLBACK, e.getSource(), e.getDisplayId(), null));
     }
     /** The strokes that write a text, for the class of keyboards: up or down, the key, what is held with it. Called by the runtime. */
     static KeyEvent[] strokes(int[] v, int device) {
@@ -506,7 +545,7 @@ public abstract class Wm extends IWindowManager.Stub {
     private final java.util.ArrayDeque<Runnable> early = new java.util.ArrayDeque<>();
     private long since;
     /** The window with the focus has not heard of it yet. */
-    private boolean unaware;
+    private volatile boolean unaware;
     private boolean coming() {
         if (unaware) return true;
         Atm.Act t = Atm.get().top();
@@ -533,7 +572,7 @@ public abstract class Wm extends IWindowManager.Stub {
         if (h != null) down = h[0];
         if (focus == null) { if (key == KeyEvent.KEYCODE_BACK && action == 1) Atm.get().backFallback(); return; }
         KeyEvent e = new KeyEvent(down, time, action, key, action == 0 ? (int) h[1] : 0, meta, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, KeyEvent.FLAG_FROM_SYSTEM, InputDevice.SOURCE_KEYBOARD);
-        Sys.send(focus.in, e);
+        deliver(focus, e);
     }
     /** An event that somebody has made: a test. It goes where one from the machine would, as it is. Mode 0: nobody waits for what comes of it. */
     boolean inject(InputEvent e, int mode) {
@@ -554,11 +593,11 @@ public abstract class Wm extends IWindowManager.Stub {
             if (focus == null) return false;
             int meta = c == k.getKeyCode() ? k.getMetaState() : k.getMetaState() & ~KeyEvent.META_META_MASK;
             // whatever it says of itself, it comes from no real keyboard
-            return Sys.send(focus.in, KeyEvent.obtain(k.getDownTime(), k.getEventTime(), k.getAction(), c, k.getRepeatCount(), meta, KeyCharacterMap.VIRTUAL_KEYBOARD, k.getScanCode(), k.getFlags(), k.getSource(), k.getDisplayId(), k.getCharacters()));
+            return deliver(focus, KeyEvent.obtain(k.getDownTime(), k.getEventTime(), k.getAction(), c, k.getRepeatCount(), meta, KeyCharacterMap.VIRTUAL_KEYBOARD, k.getScanCode(), k.getFlags(), k.getSource(), k.getDisplayId(), k.getCharacters()));
         }
         MotionEvent m = (MotionEvent) e;
         int a = m.getActionMasked();
-        if (!m.isFromSource(InputDevice.SOURCE_CLASS_POINTER)) return focus != null && Sys.send(focus.in, e.copy());
+        if (!m.isFromSource(InputDevice.SOURCE_CLASS_POINTER)) return focus != null && deliver(focus, e.copy());
         if (drag != null && a != MotionEvent.ACTION_DOWN) { draw(a, m.getX(), m.getY()); return true; }
         Win t = touch;
         // a finger stays with the window that it came down on; without one it is about the window below it
@@ -568,7 +607,7 @@ public abstract class Wm extends IWindowManager.Stub {
         if (t == null) return false;
         MotionEvent c = MotionEvent.obtain(m);
         c.offsetLocation(-t.frame.left, -t.frame.top);
-        return Sys.send(t.in, c);
+        return deliver(t, c);
     }
     public boolean injectInputAfterTransactionsApplied(InputEvent e, int mode) { if (Probe.now != null) Probe.robot(); return inject(e, mode); }
     /** Does whoever sits there use fingers, or keys? What has the focus is only shown for the latter. */
@@ -582,11 +621,11 @@ public abstract class Wm extends IWindowManager.Stub {
     static void type(String s) {
         Wm w = get();
         if (Misc.Ime.commit(s)) return;
-        if (w.focus != null) Sys.send(w.focus.in, new KeyEvent(SystemClock.uptimeMillis(), s, KeyCharacterMap.VIRTUAL_KEYBOARD, 0));
+        if (w.focus != null) deliver(w.focus, new KeyEvent(SystemClock.uptimeMillis(), s, KeyCharacterMap.VIRTUAL_KEYBOARD, 0));
     }
 
     /** The host's input method works on this; "" when it has given up or begins. Its list of words opens beside the caret, so the host hears where that is. */
-    static void compose(String s) { Misc.Ime.compose(s); new Handler(Boot.looper).post(Wm::caret); }
+    static void compose(String s) { Misc.Ime.compose(s); Win w = get().focus; if (w != null) w.post(Wm::caret); }
     private static void caret() {
         Win w = get().focus;
         if (w == null) return;
@@ -626,10 +665,12 @@ public abstract class Wm extends IWindowManager.Stub {
         public IWindowId getWindowId(IBinder t) { Win w = wm.of(t); if (w == null) return null; if (w.id == null) w.id = new Id(w); return w.id; }
         public int addToDisplayAsUser(IWindow c, int seq, WindowManager.LayoutParams a, int vis, int disp, int user, Rect frame, Rect ci, Rect si, DisplayCutout.ParcelableWrapper cut, InputChannel ch, InsetsState st, InsetsSourceControl[] ctl) {
             Win w = new Win();
+            Looper lp = Looper.myLooper();
+            w.own = new Handler(lp != null ? lp : Boot.looper);
             w.client = c;
             w.a = new WindowManager.LayoutParams();
             w.a.copyFrom(a);
-            w.order = ++wm.orders;
+            synchronized (wm) { w.order = ++wm.orders; }
             w.on = Boards.of(disp);
             if (disp != 0 && w.on == null) return WindowManagerGlobal.ADD_INVALID_DISPLAY;
             if (a.type >= 1000 && a.type < 2000) { w.parent = wm.of(a.token); if (w.parent == null) return WindowManagerGlobal.ADD_BAD_SUBWINDOW_TOKEN; w.on = w.parent.on; }
@@ -654,8 +695,10 @@ public abstract class Wm extends IWindowManager.Stub {
             try (SurfaceControl.Transaction t = new SurfaceControl.Transaction()) { if (w.sc != null) t.remove(w.sc); wm.dim(t); t.apply(); }
             w.sc = null;
             if (wm.touch == w) wm.touch = null;
-            if (wm.moved != null && wm.moved.w == w) { wm.moves = 0; wm.told = false; }
-            wm.tips.removeIf(f -> f.w == w);
+            synchronized (wm.inLock) {
+                if (wm.moved != null && wm.moved.w == w) { wm.moves = 0; wm.told = false; }
+                wm.tips.removeIf(f -> f.w == w);
+            }
             if (wm.focus == w) wm.focus = null;
             if (wm.holder == w) wm.holder = null;
             wm.restack();

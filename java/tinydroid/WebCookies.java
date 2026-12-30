@@ -27,6 +27,7 @@ public abstract class WebCookies extends CookieManager {
     }
     private LinkedHashMap<String, Cookie> all;
     private int orders, changes;
+    private volatile long syncedAt;
     private boolean accept = true;
     private static File file() { return new File(WebEngine.folder(), "cookies"); }
     /** Several threads of an app ask here, and to read or write the file takes a while: all of it is behind the lock of this object, and nobody of the app is called there. */
@@ -94,12 +95,29 @@ public abstract class WebCookies extends CookieManager {
                 }
                 if (other || n.size() != all().size()) { all = n; changed(); }
             }
+            syncedAt = android.os.SystemClock.uptimeMillis();
     }
-    private static int page() { return WebEngine.up && WebEngine.pages.size() > 0 && !WebEngine.fresh ? WebEngine.pages.keyAt(0) : 0; }
+    /** Fetch fresh cookies synchronously from the browser engine when called off `Boot.looper` (e.g. from JSBridge `closeView()`). */
+    private void sync() {
+        if (android.os.Looper.myLooper() == Boot.looper) return;
+        if (android.os.SystemClock.uptimeMillis() - syncedAt < 50) return;
+        int g = page();
+        if (g == 0) return;
+        java.util.concurrent.CountDownLatch l = new java.util.concurrent.CountDownLatch(1);
+        int then0;
+        synchronized (this) { then0 = changes; }
+        WebEngine.sayRaw(g, WebEngine.own ? "Network.getAllCookies" : "Storage.getCookies", null, r -> {
+            try { synchronized (this) { if (then0 == changes) took(r.optJSONArray("cookies")); } }
+            finally { l.countDown(); }
+        });
+        try { l.await(1500, java.util.concurrent.TimeUnit.MILLISECONDS); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+    }
+    private static int page() { if (!WebEngine.up || WebEngine.fresh) return 0; synchronized (WebEngine.pages) { return WebEngine.pages.size() > 0 ? WebEngine.pages.keyAt(0) : 0; } }
 
     // ---- as apps know it ----
     private static Uri uri(String u) { if (u == null) return null; if (!u.contains("://")) u = "https://" + u; return Uri.parse(u); }
     public String getCookie(String url) {
+        sync();
         Uri u = uri(url);
         if (u == null || u.getHost() == null) return null;
         String h = u.getHost().toLowerCase(Locale.ROOT), p = u.getEncodedPath() == null || u.getEncodedPath().isEmpty() ? "/" : u.getEncodedPath();
@@ -114,7 +132,7 @@ public abstract class WebCookies extends CookieManager {
     public String getCookie(String url, boolean incognito) { return getCookie(url); }
     public void setCookie(String url, String v, ValueCallback<Boolean> r) {
         boolean ok = set(uri(url), v);
-        if (r != null) WebEngine.main.post(() -> r.onReceiveValue(ok));
+        if (r != null) WebEngine.caller().post(() -> r.onReceiveValue(ok));
     }
     public void setCookie(String url, String v) { set(uri(url), v); }
     private synchronized boolean set(Uri u, String v) {
@@ -163,7 +181,7 @@ public abstract class WebCookies extends CookieManager {
         if (any) changed();
         return any;
     }
-    private void answer(ValueCallback<Boolean> r, boolean b) { if (r != null) WebEngine.main.post(() -> r.onReceiveValue(b)); }
+    private void answer(ValueCallback<Boolean> r, boolean b) { if (r != null) WebEngine.caller().post(() -> r.onReceiveValue(b)); }
     /** Whoever waits for it hears it when they are gone in the engine, too. */
     private void removed(ValueCallback<Boolean> r, boolean any) { int g = page(); if (g == 0 || r == null) answer(r, any); else WebEngine.say(g, WebEngine.own ? "Network.getAllCookies" : "Storage.getCookies", null, x -> r.onReceiveValue(any)); }
     public void removeAllCookies(ValueCallback<Boolean> r) { removed(r, remove(false)); }

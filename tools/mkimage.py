@@ -378,6 +378,10 @@ def main():
     for f in ('libc.so', 'libm.so', 'libdl.so', 'libdl_android.so', 'libstdc++.so', 'libz.so', 'liblog.so', 'libandroid.so', 'libEGL.so', 'libGLESv1_CM.so', 'libGLESv2.so', 'libGLESv3.so', 'libOpenSLES.so', 'libOpenMAXAL.so', 'libaaudio.so', 'libmediandk.so', 'libjnigraphics.so', 'libvulkan.so', 'libnativewindow.so', 'libcamera2ndk.so', 'libsync.so', 'libbinder_ndk.so', 'libc++.so'):
         s = os.path.join(S, 'system/lib64', f); os.makedirs(P('system/lib64'), exist_ok=True)
         if os.path.lexists(s): shutil.copy(s, P('system/lib64', f), follow_symlinks=False)
+    for f in ('libicuuc.so', 'libicui18n.so'):
+        for d in ('apex/com.android.art/lib64', 'apex/com.android.i18n/lib64'):
+            s = os.path.join(S, d, f)
+            if os.path.exists(s): shutil.copy(s, P('system/lib64', f), follow_symlinks=False); break
     # TLS and certificates; other names, because apps bring a libcrypto.so and libssl.so of their own
     c = 'apex/com.android.conscrypt/lib64'; os.makedirs(P(c), exist_ok=True)
     for f in ('libjavacrypto.so', 'libssl.so', 'libcrypto.so'):
