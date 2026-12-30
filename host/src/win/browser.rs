@@ -33,7 +33,9 @@ extern "system" {
 }
 /// Chrome of this computer; whoever knows better says so in TINYDROID_BROWSER, and an empty one there means none. Edge is not looked for.
 pub fn find() -> Option<String> {
-    if let Ok(b) = std::env::var("TINYDROID_BROWSER") { return Some(b).filter(|b| !b.is_empty()); }
+    if let Ok(b) = std::env::var("TINYDROID_BROWSER") {
+        if !b.eq_ignore_ascii_case("chrome") { return Some(b).filter(|b| !b.is_empty()); }
+    }
     let there = |p: &String| std::fs::metadata(p).is_ok_and(|m| m.is_file());
     // what its installer has written down: for this user, then for all
     for root in [0x8000_0001u32, 0x8000_0002] {

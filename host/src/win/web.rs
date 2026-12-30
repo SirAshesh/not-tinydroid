@@ -95,6 +95,8 @@ unsafe fn hold(p: P) -> P { com!(p, 1); p }
 /// As JSON has it
 fn quote(s: &str) -> String { let mut o = String::from("\""); for c in s.chars() { match c { '"' => o.push_str("\\\""), '\\' => o.push_str("\\\\"), c if (c as u32) < 32 => o.push_str(&format!("\\u{:04x}", c as u32)), c => o.push(c) } } o.push('"'); o }
 
+/// Whether the WebView2 runtime is installed on this computer.
+pub fn available() -> bool { find().is_some() }
 /// Where the runtime is: the folder of its version. TINYDROID_WEBVIEW2 names another one, and an empty one there means none.
 fn find() -> Option<String> {
     if let Ok(d) = std::env::var("TINYDROID_WEBVIEW2") { return Some(d).filter(|d| !d.is_empty()); }

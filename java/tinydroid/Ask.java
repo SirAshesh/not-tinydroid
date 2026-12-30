@@ -110,7 +110,7 @@ public final class Ask extends Activity {
         else if (a.equals(KEYS)) keys();
         else if (a.equals(RING)) ring();
         else if (a.equals(CERT)) say(null, tr("Certificates can't be installed on this device."));
-        else if (a.equals(MORE) || i.hasExtra(TYPES) || i.hasExtra(AccountManager.KEY_ACCOUNTS)) { if (before == null) accounts(); }
+        else if (a.equals(MORE) || i.hasExtra(TYPES) || i.hasExtra("allowableAccounts") || i.hasExtra(AccountManager.KEY_ACCOUNTS)) { if (before == null) accounts(); }
         else if (a.equals(STAY)) stay();
         else if (takes(i)) own();
         else { left = open(i.getStringArrayExtra(NAMES)); next(); }
@@ -154,7 +154,12 @@ public final class Ask extends Activity {
         if (t != null) l.removeIf(d -> !Arrays.asList(t).contains(d.type));
         return l;
     }
-    private static Account[] seen() { return Accounts.get().getAccountsAsUser(null, 0, null); }
+    private String callerPkg() {
+        String p = getCallingPackage();
+        if (p == null || p.isEmpty() || "android".equals(p)) p = getIntent().getStringExtra("tinydroid.callerPkg");
+        return p != null && !p.isEmpty() ? p : Realm.pkgNow();
+    }
+    private Account[] choosable() { return Accounts.get().choosable(callerPkg(), null); }
     private String named(AuthenticatorDescription d) { CharSequence s = d.labelId == 0 ? null : getPackageManager().getText(d.packageName, d.labelId, null); return s == null ? d.type : s.toString(); }
     /** Who was there when somebody went to add one more; null while nobody does */
     private ArrayList<Account> before;
@@ -170,7 +175,7 @@ public final class Ask extends Activity {
         String[] t = i.getStringArrayExtra(TYPES);
         ArrayList<Account> l = new ArrayList<>(), only = i.getParcelableArrayListExtra("allowableAccounts");
         if (of != null) for (Parcelable a : of) l.add((Account) a);
-        else if (!MORE.equals(i.getAction())) for (Account a : seen()) if ((t == null || Arrays.asList(t).contains(a.type)) && (only == null || only.contains(a))) l.add(a);
+        else if (!MORE.equals(i.getAction())) for (Account a : choosable()) if ((t == null || Arrays.asList(t).contains(a.type)) && (only == null || only.contains(a))) l.add(a);
         ArrayList<AuthenticatorDescription> more = of != null ? new ArrayList<>() : kinds(i);
         listed = !l.isEmpty() || more.size() > 1;
         if (!listed) {
@@ -189,7 +194,7 @@ public final class Ask extends Activity {
     /** The service of the app knows how, and mostly has a page for it. */
     private void add(String type) {
         Intent i = getIntent();
-        before = new ArrayList<>(Arrays.asList(seen()));
+        before = new ArrayList<>(Arrays.asList(choosable()));
         AccountManager.get(this).addAccount(type, i.getStringExtra("authTokenType"), i.getStringArrayExtra("addAccountRequiredFeatures"), i.getBundleExtra("addAccountOptions"), null, f -> {
             try {
                 Bundle b = f.getResult();
@@ -202,11 +207,12 @@ public final class Ask extends Activity {
         String n = d == null ? null : d.getStringExtra(AccountManager.KEY_ACCOUNT_NAME), t = d == null ? null : d.getStringExtra(AccountManager.KEY_ACCOUNT_TYPE);
         Account a = code == RESULT_OK && n != null && t != null ? new Account(n, t) : null;
         // not every page says who has come in there
-        if (a == null) for (Account x : seen()) if (!before.contains(x)) a = x;
+        if (a == null) for (Account x : choosable()) if (!before.contains(x)) a = x;
         before = null;
         if (a != null) answer(a); else if (listed) accounts(); else finish();
     }
     private void answer(Account a) {
+        Accounts.get().grantVisible(a, callerPkg());
         Intent d = new Intent().putExtra(AccountManager.KEY_ACCOUNT_NAME, a.name).putExtra(AccountManager.KEY_ACCOUNT_TYPE, a.type);
         setResult(RESULT_OK, d);
         if (waits != null) waits.onResult(d.getExtras());

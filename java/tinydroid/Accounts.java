@@ -71,7 +71,7 @@ public abstract class Accounts extends IAccountManager.Stub {
     private static Kind kind(String type, JSONObject o, String pkg, String cert) throws JSONException {
         Kind k = new Kind();
         k.type = type; k.pkg = o.getString("pkg"); k.cert = o.getString("cert");
-        k.mine = k.pkg.equals(pkg) || k.cert.equals(cert);
+        k.mine = k.pkg.equals(pkg) || !cert.isEmpty() && k.cert.equals(cert);
         JSONArray a = o.getJSONArray("a");
         for (int i = 0; i < a.length(); i++) {
             JSONObject x = a.getJSONObject(i), s = x.getJSONObject("s");
@@ -161,6 +161,64 @@ public abstract class Accounts extends IAccountManager.Stub {
     }
 
     // ---- what there is ----
+    /** All accounts on the device that the user may pick for `pkg` (everything except explicitly NOT_VISIBLE). */
+    synchronized Account[] choosable(String pkg, String type) {
+        if (pkg == null || pkg.isEmpty()) pkg = me();
+        final String who = pkg, cert = cert(who);
+        Account[] res = alone(() -> {
+            ArrayList<Account> l = new ArrayList<>();
+            JSONObject o = load();
+            for (String t : o.keySet()) {
+                if (type != null && !type.equals(t)) continue;
+                JSONObject kt = o.getJSONObject(t);
+                String kPkg = kt.getString("pkg"), kCert = kt.getString("cert");
+                boolean same = kPkg.equals(who) || !cert.isEmpty() && kCert.equals(cert);
+                if (!same && Apps.find(kPkg) == null) continue;
+                JSONArray a = kt.getJSONArray("a");
+                for (int i = 0; i < a.length(); i++) {
+                    JSONObject x = a.getJSONObject(i), s = x.getJSONObject("s");
+                    int v;
+                    if (who.equals(kPkg)) v = AccountManager.VISIBILITY_VISIBLE;
+                    else if (s.has(who)) v = s.getInt(who);
+                    else if (s.has(same ? SAME : OTHERS)) v = s.getInt(same ? SAME : OTHERS);
+                    else v = same ? AccountManager.VISIBILITY_USER_MANAGED_VISIBLE : AccountManager.VISIBILITY_USER_MANAGED_NOT_VISIBLE;
+                    if (v != AccountManager.VISIBILITY_NOT_VISIBLE) l.add(new Account(x.getString("n"), t));
+                }
+            }
+            return l.toArray(new Account[0]);
+        });
+        return res == null ? new Account[0] : res;
+    }
+    /** Make `a` visible to `pkg` after the user selects or adds it in the system account chooser. */
+    synchronized void grantVisible(Account a, String pkg) {
+        if (a == null || pkg == null || pkg.isEmpty() || "android".equals(pkg)) return;
+        final String who = pkg, cert = cert(who);
+        Boolean changed = alone(() -> {
+            JSONObject o = load();
+            JSONObject kt = o.optJSONObject(a.type);
+            if (kt == null) return false;
+            String kPkg = kt.getString("pkg"), kCert = kt.getString("cert");
+            if (who.equals(kPkg)) return false;
+            boolean same = !cert.isEmpty() && kCert.equals(cert);
+            JSONArray arr = kt.getJSONArray("a");
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject x = arr.getJSONObject(i);
+                if (!a.name.equals(x.getString("n"))) continue;
+                JSONObject s = x.getJSONObject("s");
+                int cur = s.has(who) ? s.getInt(who) : s.has(same ? SAME : OTHERS) ? s.getInt(same ? SAME : OTHERS)
+                    : same ? AccountManager.VISIBILITY_USER_MANAGED_VISIBLE : AccountManager.VISIBILITY_USER_MANAGED_NOT_VISIBLE;
+                if (sees(cur) || cur == AccountManager.VISIBILITY_NOT_VISIBLE) return false;
+                s.put(who, AccountManager.VISIBILITY_USER_MANAGED_VISIBLE);
+                save(o);
+                return true;
+            }
+            return false;
+        });
+        if (Boolean.TRUE.equals(changed)) {
+            allByPkg.clear();
+            news(null);
+        }
+    }
     private synchronized Account[] seen(String type) {
         ArrayList<Account> l = new ArrayList<>();
         String pkg = me();
@@ -280,7 +338,13 @@ public abstract class Accounts extends IAccountManager.Stub {
             new Thread(() -> Realm.asSystem(() -> { try { ask.to(IAccountAuthenticator.Stub.asInterface(b), back); } catch (RemoteException e) { bad(AccountManager.ERROR_CODE_REMOTE_EXCEPTION, "remote exception"); } }), "Binder:account").start();
         }
     }
-    private static Bundle caller(Bundle o) { Bundle b = o == null ? new Bundle() : o; b.putInt(AccountManager.KEY_CALLER_UID, Pm.get().uidOf(me())); b.putInt(AccountManager.KEY_CALLER_PID, android.os.Process.myPid()); return b; }
+    private static Bundle caller(Bundle o, String pkg) {
+        Bundle b = o == null ? new Bundle() : new Bundle(o);
+        b.putInt(AccountManager.KEY_CALLER_UID, Pm.get().uidOf(pkg));
+        b.putInt(AccountManager.KEY_CALLER_PID, android.os.Process.myPid());
+        if (!b.containsKey(AccountManager.KEY_ANDROID_PACKAGE_NAME)) b.putString(AccountManager.KEY_ANDROID_PACKAGE_NAME, pkg);
+        return b;
+    }
 
     public void getAuthToken(IAccountManagerResponse r, Account a, String kind, boolean tell, boolean page, Bundle o) throws RemoteException {
         if (a == null || kind == null) { r.onError(AccountManager.ERROR_CODE_BAD_ARGUMENTS, a == null ? "account is null" : "authTokenType is null"); return; }
@@ -290,7 +354,8 @@ public abstract class Accounts extends IAccountManager.Stub {
         synchronized (this) { if (mine(a.type)) had = find(a); }
         String t = had == null || custom ? null : had.tokens.get(kind);
         if (t != null) { Bundle b = new Bundle(); b.putString(AccountManager.KEY_AUTHTOKEN, t); b.putString(AccountManager.KEY_ACCOUNT_NAME, a.name); b.putString(AccountManager.KEY_ACCOUNT_TYPE, a.type); r.onResult(b); return; }
-        new Talk(r, a.type, page, (s, k) -> s.getAuthToken(k, a, kind, caller(o)), b -> {
+        final Bundle opts = caller(o, me());
+        new Talk(r, a.type, page, (s, k) -> s.getAuthToken(k, a, kind, opts), b -> {
             String n = b.getString(AccountManager.KEY_AUTHTOKEN);
             if (n == null) return b;
             String name = b.getString(AccountManager.KEY_ACCOUNT_NAME), type = b.getString(AccountManager.KEY_ACCOUNT_TYPE);
@@ -302,7 +367,8 @@ public abstract class Accounts extends IAccountManager.Stub {
     public void getAuthTokenLabel(IAccountManagerResponse r, String type, String kind) { new Talk(r, type, false, (s, k) -> s.getAuthTokenLabel(k, kind), null); }
     public void addAccount(IAccountManagerResponse r, String type, String kind, String[] want, boolean page, Bundle o) throws RemoteException {
         if (type == null) throw new IllegalArgumentException("accountType is null");
-        new Talk(r, type, page, (s, k) -> s.addAccount(k, type, kind, want, caller(o)), null);
+        final Bundle opts = caller(o, me());
+        new Talk(r, type, page, (s, k) -> s.addAccount(k, type, kind, want, opts), null);
     }
     public void addAccountAsUser(IAccountManagerResponse r, String type, String kind, String[] want, boolean page, Bundle o, int user) throws RemoteException { addAccount(r, type, kind, want, page, o); }
     public void updateCredentials(IAccountManagerResponse r, Account a, String kind, boolean page, Bundle o) { new Talk(r, a.type, page, (s, k) -> s.updateCredentials(k, a, kind, o), null); }
@@ -333,10 +399,19 @@ public abstract class Accounts extends IAccountManager.Stub {
     public void getAccountsByFeatures(IAccountManagerResponse r, String type, String[] f, String pkg) throws RemoteException { if (type == null) throw new IllegalArgumentException("accountType is null"); accounts(r, type, f, b -> b); }
     public void getAccountByTypeAndFeatures(IAccountManagerResponse r, String type, String[] f, String pkg) throws RemoteException {
         if (type == null) throw new IllegalArgumentException("accountType is null");
-        accounts(r, type, f, b -> {
+        final String who = pkg != null && !pkg.isEmpty() && !"android".equals(pkg) ? pkg : me();
+        final List<Account> vis = Arrays.asList(seen(type));
+        Account[] all = choosable(who, type);
+        which(r, type, f, f == null || f.length == 0 ? new Account[0] : all, 0, new ArrayList<>(f == null || f.length == 0 ? Arrays.asList(all) : Collections.emptyList()), b -> {
             Parcelable[] a = b.getParcelableArray(AccountManager.KEY_ACCOUNTS);
-            // several: somebody has to say which one
-            if (a.length > 1) { Atm.get().start(new Intent().setClassName("android", "tinydroid.Ask").putExtra(AccountManager.KEY_ACCOUNTS, a).putExtra(AccountManager.KEY_ACCOUNT_MANAGER_RESPONSE, new AccountManagerResponse(r)), null, null, -1); return null; }
+            // several, or one that is not yet visible to the caller: ask the user to pick
+            if (a.length > 1 || a.length == 1 && !vis.contains(a[0])) {
+                Atm.get().start(new Intent().setClassName("android", "tinydroid.Ask")
+                    .putExtra(AccountManager.KEY_ACCOUNTS, a)
+                    .putExtra("tinydroid.callerPkg", who)
+                    .putExtra(AccountManager.KEY_ACCOUNT_MANAGER_RESPONSE, new AccountManagerResponse(r)), null, null, -1);
+                return null;
+            }
             Bundle o = new Bundle();
             if (a.length > 0) { o.putString(AccountManager.KEY_ACCOUNT_NAME, ((Account) a[0]).name); o.putString(AccountManager.KEY_ACCOUNT_TYPE, type); }
             return o;
