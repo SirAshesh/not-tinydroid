@@ -177,7 +177,7 @@ impl Cpu {
             let pc = self.pc;
             #[cfg(target_arch = "x86_64")]
             if pc >> 12 != page || pc & 3 != 0 { if !self.page(pc) { break; } page = pc >> 12; }
-            let i = unsafe { *(pc as usize as *const u32) };
+            let i = super::hle::fetch(pc);
             self.pc = pc + 4;
             t[(i >> 21) as usize](self, i);
             if self.stop.is_some() { break; }
@@ -359,7 +359,7 @@ fn system(c: &mut Cpu, i: u32) {
             (3, x) if x == r(3, 0, 0, 1) => 0x8444_c004,  // CTR_EL0
             (3, x) if x == r(3, 14, 0, 0) => 24_000_000,  // CNTFRQ_EL0
             (3, x) if x == r(3, 14, 0, 2) || x == r(3, 14, 0, 1) => { c.now = (c.now + 1).max(unsafe { CLOCK }.map_or(0, |f| f() / 1000 * 24)); c.now }
-            (3, x) if x == r(0, 0, 0, 0) => 0x410f_d034,  // MIDR: a plain Cortex-A53
+            (3, x) if x == r(0, 0, 0, 0) => crate::profile::midr_el1(), // MIDR_EL1 consistent with /proc/cpuinfo
             (3, x) if x >> 11 == 0 => 0,                  // ID registers: nothing optional
             _ => 0,
         };

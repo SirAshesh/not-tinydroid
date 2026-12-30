@@ -742,11 +742,23 @@ fn ask(c: &mut Context, a: &A, how: u8) -> u64 {
     for (k, v) in v.into_iter().enumerate() { match how { b'z' => if a.p(1) >= 4096 { unsafe { *(a.p(1) as usize as *mut u8).add(k) = (v != 0) as u8; } }, b'f' => w32(a.p(1), k, (v as f32).to_bits()), b'l' => { w32(a.p(1), k * 2, v as u32); w32(a.p(1), k * 2 + 1, (v >> 32) as u32); } _ => w32(a.p(1), k, v as u32) } }
     0
 }
+fn gl_passthrough_strings() -> bool {
+    static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *P.get_or_init(|| std::env::var("TINYDROID_GL_PASSTHROUGH_STRINGS").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")))
+}
 fn string(c: &mut Context, e: u32) -> u64 {
     let d = card();
     let s = |e: u32| unsafe { CStr::from_ptr(d.glGetString(e)) }.to_string_lossy().into_owned();
+    let passthrough = gl_passthrough_strings();
     let t = match e {
-        0x1f00 | 0x1f01 => s(e), 0x1f02 => { let v = s(e); format!("OpenGL ES {}.{} {}", d.ver.0, d.ver.1, v.strip_prefix("OpenGL ES ").and_then(|v| v.split_once(' ')).map_or(&v[..], |v| v.1)) }
+        0x1f00 => if passthrough { s(e) } else { crate::profile::active().gl_vendor },
+        0x1f01 => if passthrough { s(e) } else { crate::profile::active().gl_renderer },
+        0x1f02 => if passthrough {
+            let v = s(e);
+            format!("OpenGL ES {}.{} {}", d.ver.0, d.ver.1, v.strip_prefix("OpenGL ES ").and_then(|v| v.split_once(' ')).map_or(&v[..], |v| v.1))
+        } else {
+            format!("OpenGL ES {}.{} {}", d.ver.0, d.ver.1, crate::profile::active().gl_version_suffix)
+        },
         0x8b8c => format!("OpenGL ES GLSL ES {}.{}0", d.ver.0, d.ver.1), 0x1f03 => d.exts.clone(),
         e if e >> 16 == 1 => match d.exts.split(' ').nth(e as usize & 0xffff) { Some(s) => s.into(), None => return c.fail(INVALID_VALUE) },
         _ => return c.fail(INVALID_ENUM),

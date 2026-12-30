@@ -117,7 +117,7 @@ final class Small {
     }
     /** The effects of core/src/fw/effects.rs: kind, name */
     private static final Object[][] EFFECTS = { { AudioEffect.EFFECT_TYPE_EQUALIZER, "Equalizer" }, { AudioEffect.EFFECT_TYPE_BASS_BOOST, "Dynamic Bass Boost" }, { AudioEffect.EFFECT_TYPE_LOUDNESS_ENHANCER, "Loudness Enhancer" }, { AudioEffect.EFFECT_TYPE_DYNAMICS_PROCESSING, "Dynamics Processing" } };
-    private static AudioEffect.Descriptor effect(UUID kind, String name) { return new AudioEffect.Descriptor(kind.toString(), new UUID(kind.getMostSignificantBits(), 1).toString(), AudioEffect.EFFECT_INSERT, name, "Tinydroid"); }
+    private static AudioEffect.Descriptor effect(UUID kind, String name) { return new AudioEffect.Descriptor(kind.toString(), new UUID(kind.getMostSignificantBits(), 1).toString(), AudioEffect.EFFECT_INSERT, name, "The Android Open Source Project"); }
     static Object[] effects() { AudioEffect.Descriptor[] d = new AudioEffect.Descriptor[EFFECTS.length]; for (int i = 0; i < d.length; i++) d[i] = effect((UUID) EFFECTS[i][0], (String) EFFECTS[i][1]); return d; }
     static int effect(String kind, Object[] to) { UUID k = UUID.fromString(kind); String n = "Effect"; for (Object[] e : EFFECTS) if (e[0].equals(k)) n = (String) e[1]; to[0] = effect(k, n); return AudioEffect.SUCCESS; }
     /** The runtime asks for these in place of AudioSystem.listAudioPorts: a speaker and a microphone. */

@@ -155,7 +155,7 @@ public:
         std::uint64_t hwcap2 = 0;
         std::string kernel_release = "5.15.104-android13-8-g000000000000";
         std::string kernel_version = "#1 SMP PREEMPT Thu Jan 1 00:00:00 UTC 2026";
-        std::string soc_hardware   = "tinydroid-arm64";
+        std::string soc_hardware   = "qcom";
         std::uint32_t cpu_implementer = 0x41; // ARM Ltd.
         std::uint32_t cpu_variant     = 0x3;
         std::uint32_t cpu_part        = 0xd0b; // Cortex-A76 class profile

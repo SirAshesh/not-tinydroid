@@ -83,7 +83,7 @@ pub fn functions(r: &mut dyn Table) {
     r.f("eglGetCurrentContext", |vm, _| Ok(current(vm).ctx));
     r.f("eglGetCurrentDisplay", |vm, _| Ok((current(vm).ctx != 0) as u64));
     r.f("eglGetCurrentSurface", |vm, c| { let k = current(vm); Ok(if x!(c, 0) as u32 == 0x305a { k.read } else { k.draw }) });
-    r.f("eglQueryString", |vm, c| { let k = x!(c, 1) as u32; let s = match k { 0x3054 => "1.4 Tinydroid", 0x3053 => "Tinydroid", 0x308d => "OpenGL_ES", 0x3055 => EXTENSIONS, _ => return Ok(fail(vm, 0x300c)) }; Ok(text(vm, k, s)) });
+    r.f("eglQueryString", |vm, c| { let k = x!(c, 1) as u32; let p = crate::profile::active(); let s = match k { 0x3054 => p.egl_version.as_str(), 0x3053 => p.egl_vendor.as_str(), 0x308d => "OpenGL_ES", 0x3055 => EXTENSIONS, _ => return Ok(fail(vm, 0x300c)) }; Ok(text(vm, k, s)) });
     r.f("eglGetProcAddress", |vm, c| { let n = unsafe { cstr(x!(c, 0)) }; let p = address(vm, &n); if p == 0 { vm.log(4, "gl", &format!("eglGetProcAddress: no {n}")); } Ok(p) });
     // fences: everything has happened already
     for n in ["eglCreateSyncKHR", "eglCreateSync"] { r.f(n, |vm, _| { if let Some(g) = context(vm) { g.flush(); } Ok(0x3001) }); }

@@ -216,6 +216,8 @@ const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
   --no-jit         never translate native code of apps, only interpret it (as TINYDROID_JIT=0 does)
   --sandbox        enable strict OS sandbox (Linux namespaces + seccomp-BPF W^X; Windows strict Job/Mitigations)
   --no-sandbox     disable default-on process sandbox hardening (for debugging only)
+  --device-profile NAME    device identity preset (mi11, pixel5; or TINYDROID_DEVICE_PROFILE)
+  --device-config FILE     key=value device property config (or TINYDROID_DEVICE_CONFIG / storage/data/system/device.prop)
   --safe-writes    caches of apps on the disk instead of in memory, and data goes to the disk when an app asks for it
   --fps N          frames per second: 30, 60, 90, 120 or another number; dynamic: as there is something new, up to 60
   --gl gpu|cpu     who draws OpenGL: the graphics card of this computer or the processor; auto: as it fits
@@ -229,7 +231,7 @@ const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
   --script \"...\"  headless: wait ms; tap x y; swipe x y x y ms; key n; text s; rotate 0|1; shot f.png; mem.
                    What touches or reads an app (tap, swipe, key, text ...) works for apps under development (android:debuggable)
   --log 2..7       least important message to print";
-struct Opt { /* a window of X11 (unix/screen.rs) */ screen: bool, link: Option<String>, speaks: Option<String>, console: bool, #[cfg(windows)] window: bool, #[cfg(windows)] from: isize, #[cfg(windows)] died: Option<String>, #[cfg(windows)] rose: Option<(u32, u32)>, nopack: bool, sandbox: sandbox::SandboxMode, program: bool, adb: Option<u16>, afds: Option<String>, serve: Option<u16>, fds: Option<String>, proxy: Option<String>, apk: String, apps: Vec<String>, open: Option<String>, age: f64, share: String, script: String, cfg: Config, trace: u32, sys: String, data: String, dex: String, quiet: i32, stats: bool }
+struct Opt { /* a window of X11 (unix/screen.rs) */ screen: bool, link: Option<String>, speaks: Option<String>, console: bool, #[cfg(windows)] window: bool, #[cfg(windows)] from: isize, #[cfg(windows)] died: Option<String>, #[cfg(windows)] rose: Option<(u32, u32)>, nopack: bool, sandbox: sandbox::SandboxMode, program: bool, adb: Option<u16>, afds: Option<String>, serve: Option<u16>, fds: Option<String>, proxy: Option<String>, apk: String, apps: Vec<String>, open: Option<String>, age: f64, share: String, script: String, cfg: Config, trace: u32, sys: String, data: String, dex: String, device_config_path: Option<String>, quiet: i32, stats: bool }
 /// A number behind an option, or the program ends saying which option wanted one: a typo is no panic
 fn num<T: std::str::FromStr>(o: &str, v: &str) -> T { match v.parse() { Ok(n) => n, Err(_) => { eprintln!("{o} wants a number, not {v:?}\n{FIRST}{HELP}"); std::process::exit(2); } } }
 /// The kinds of --trace, by name
@@ -248,7 +250,7 @@ fn main() {
         Some("1") => sandbox::SandboxMode::Strict,
         _ => sandbox::SandboxMode::Default,
     };
-    let mut o = Opt { screen: false, link: None, speaks: None, console: false, #[cfg(windows)] window: true, #[cfg(windows)] from: 0, #[cfg(windows)] died: None, #[cfg(windows)] rose: None, nopack: false, sandbox: default_sb, program: false, adb: None, afds: None, serve: None, fds: None, proxy: None, apk: String::new(), apps: vec![], open: None, age: 0., share: String::new(), script: "wait 3000; shot /tmp/shot.png; mem".into(), cfg: Config::default(), trace: 0, sys: String::new(), data: String::new(), dex: String::new(), quiet: 4, stats: false };
+    let mut o = Opt { screen: false, link: None, speaks: None, console: false, #[cfg(windows)] window: true, #[cfg(windows)] from: 0, #[cfg(windows)] died: None, #[cfg(windows)] rose: None, nopack: false, sandbox: default_sb, program: false, adb: None, afds: None, serve: None, fds: None, proxy: None, apk: String::new(), apps: vec![], open: None, age: 0., share: String::new(), script: "wait 3000; shot /tmp/shot.png; mem".into(), cfg: Config::default(), trace: 0, sys: String::new(), data: String::new(), dex: String::new(), device_config_path: None, quiet: 4, stats: false };
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let mut raw: Vec<String> = vec![];
@@ -266,6 +268,8 @@ fn main() {
             "--no-jit" => { jit = false; i -= 1; }
             "--sandbox" => { o.sandbox = sandbox::SandboxMode::Strict; i -= 1; }
             "--no-sandbox" => { o.sandbox = sandbox::SandboxMode::Off; i -= 1; }
+            "--device-profile" => o.cfg.device_profile = Some(v),
+            "--device-config" => o.device_config_path = Some(v),
             "--safe-writes" => { disk::SAFE.store(true, std::sync::atomic::Ordering::Relaxed); i -= 1; }
             "--adb" => match v.parse() { Ok(p) => o.adb = Some(p), Err(_) => { o.adb = Some(5555); i -= 1; } },
             "--no-adb" => { noadb = true; i -= 1; }
@@ -459,6 +463,20 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
     if let Some(l) = &o.speaks { o.cfg.locale = l.clone(); }
     // the settings of the device can say so, too
     if chosen(&o.data, "safe=1") { disk::SAFE.store(true, std::sync::atomic::Ordering::Relaxed); }
+    // Load optional device identity config (--device-config, TINYDROID_DEVICE_CONFIG, or <data>/data/system/device.prop).
+    let cfg_path = o.device_config_path.clone()
+        .or_else(|| std::env::var("TINYDROID_DEVICE_CONFIG").ok().filter(|s| !s.is_empty()))
+        .or_else(|| {
+            let p = format!("{}/data/system/device.prop", o.data);
+            std::path::Path::new(&p).exists().then_some(p)
+        });
+    if let Some(p) = &cfg_path {
+        if let Ok(txt) = disk::text(p) {
+            o.cfg.device_config = Some(txt);
+        } else {
+            eprintln!("device-config: cannot read {p}");
+        }
+    }
     // (a program may start others)
     let _ = prog::WITH.set({
         let mut v: Vec<String> = [("--sys", &o.sys), ("--data", &o.data), ("--share", &o.share), ("--locale", o.speaks.as_ref().unwrap_or(&String::new()))].into_iter().filter(|x| !x.1.is_empty()).flat_map(|x| [x.0.to_string(), x.1.clone()]).collect();
@@ -1101,4 +1119,79 @@ fn window(o: Opt, mut m: Machine, guest: String, t0: std::time::Instant, sound: 
         let d = talk.as_mut().map_or(d, |t| d.min(t.pump(&mut m)));
         m.rest(d).min(if close.is_some() { 20_000_000 } else { 1_000_000_000 })
     })
+}
+
+#[cfg(test)]
+mod compat_tests {
+    use tinydroid_core::a64::proc::format_cpuinfo;
+    use tinydroid_core::a64::trace::{is_clean_guest_path, SyscallRing, DUMP_LAST, RING_CAP};
+    use tinydroid_core::profile::{self, DeviceProfile};
+
+    #[test]
+    fn device_profiles_and_build_prop_are_clean() {
+        for p in [DeviceProfile::mi11(), DeviceProfile::pixel5()] {
+            let props = p.system_props();
+            for (k, v) in &props {
+                assert!(!k.to_ascii_lowercase().contains("qemu"), "unexpected qemu key: {k}");
+                assert!(!v.to_ascii_lowercase().contains("tinydroid"), "unexpected tinydroid value in {k}={v}");
+                assert!(!v.to_ascii_lowercase().contains("emulator"), "unexpected emulator value in {k}={v}");
+            }
+            let bp = String::from_utf8(DeviceProfile::format_build_prop(&props)).unwrap();
+            assert!(bp.contains(&format!("ro.product.model={}\n", p.model)));
+            assert!(bp.contains(&format!("ro.build.fingerprint={}\n", p.fingerprint)));
+            assert!(!bp.to_ascii_lowercase().contains("tinydroid"));
+            assert!(!bp.contains("test-keys"));
+        }
+    }
+
+    #[test]
+    fn device_profile_config_override_and_cpuinfo_midr_sync() {
+        let mut p = DeviceProfile::mi11();
+        p.apply_config(
+            "# Example device.prop\n\
+             profile=pixel5\n\
+             ro.product.model=Pixel 5 Custom\n\
+             cpu.implementer=0x41\n\
+             cpu.variant=0x2\n\
+             cpu.part=0xd41\n\
+             cpu.revision=0x1\n\
+             gl.vendor=Qualcomm\n\
+             gl.renderer=Adreno (TM) 660\n",
+        );
+        profile::install(p.clone());
+        assert_eq!(profile::midr_el1(), 0x412f_d411);
+        let cpuinfo = format_cpuinfo(4, &p);
+        assert!(cpuinfo.contains("processor\t: 0\n"));
+        assert!(cpuinfo.contains("processor\t: 3\n"));
+        assert!(cpuinfo.contains("CPU implementer\t: 0x41\n"));
+        assert!(cpuinfo.contains("CPU variant\t: 0x2\n"));
+        assert!(cpuinfo.contains("CPU part\t: 0xd41\n"));
+        assert!(cpuinfo.contains("CPU revision\t: 1\n"));
+        assert!(cpuinfo.contains(&format!("Hardware\t: {}\n", p.cpu_hardware)));
+        assert!(!cpuinfo.to_ascii_lowercase().contains("tinydroid"));
+        assert!(!cpuinfo.to_ascii_lowercase().contains("x86"));
+    }
+
+    #[test]
+    fn syscall_ring_buffer_and_path_sanitization() {
+        let mut ring = SyscallRing::default();
+        for i in 0..(RING_CAP as u64 + 20) {
+            ring.record(
+                i * 5,
+                84,
+                "openat",
+                format!("dir=-100, path=\"/proc/self/status\", flags=0x0 #{i}"),
+                if i % 3 == 0 { -2 } else { 15 },
+                "libanogs.so+0x4200".into(),
+            );
+        }
+        ring.record(800, 84, "kill", "pid=4321, sig=9".into(), 0, "libanogs.so+0x9000".into());
+        assert_eq!(ring.len(), RING_CAP);
+        let dump = ring.last_lines(DUMP_LAST);
+        assert_eq!(dump.len(), DUMP_LAST);
+        assert!(dump.last().unwrap().contains("[tid=84] kill(pid=4321, sig=9) = 0  @ libanogs.so+0x9000"));
+        assert!(is_clean_guest_path("/system/lib64/libc.so"));
+        assert!(!is_clean_guest_path(r"F:\Project\tinydroid\target\quick\tinydroid.exe"));
+        assert!(!is_clean_guest_path("C:/Windows/System32/kernel32.dll"));
+    }
 }

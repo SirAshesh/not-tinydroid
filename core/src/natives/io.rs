@@ -421,7 +421,8 @@ pub fn register(n: &mut Nats) {
     n.n("uname", |vm, _| {
         let c = vm.boot("Landroid/system/StructUtsname;");
         let o = vm.heap.new_obj(c);
-        for (k, v) in [("sysname", "Linux"), ("nodename", "localhost"), ("release", "5.4.0-tinydroid"), ("version", "#1 SMP PREEMPT"), ("machine", "aarch64")] { let s = vm.str_new(v); vm.set_field(o, k, s as u64); }
+        let p = crate::profile::active();
+        for (k, v) in [("sysname", "Linux"), ("nodename", "localhost"), ("release", p.kernel_release.as_str()), ("version", p.kernel_version.as_str()), ("machine", "aarch64")] { let s = vm.str_new(v); vm.set_field(o, k, s as u64); }
         Ok(o as u64)
     });
     n.n("sysconf", |vm, a| Ok(match a.i(1) { 6 => 100, 39 | 40 => 4096, 96 | 97 => crate::fw::os::cores(vm) as u64, 98 => 65536, 99 => 32768, _ => -1i64 as u64 }));

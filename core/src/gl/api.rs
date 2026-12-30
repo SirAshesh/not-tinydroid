@@ -455,9 +455,15 @@ fn enable(c: &mut Context, e: u32, on: bool) -> u64 {
     0
 }
 fn string(c: &mut Context, e: u32) -> u64 {
+    let p = crate::profile::active();
     let s = match e {
-        0x1f00 => "Tinydroid".to_string(), 0x1f01 => "Tinydroid".into(),
-        0x1f02 => match c.ver { 1 => "OpenGL ES-CM 1.1 Tinydroid".into(), 2 => "OpenGL ES 2.0 Tinydroid".into(), _ => "OpenGL ES 3.0 Tinydroid".into() },
+        0x1f00 => p.gl_vendor,
+        0x1f01 => p.gl_renderer,
+        0x1f02 => match c.ver {
+            1 => format!("OpenGL ES-CM 1.1 {}", p.gl_version_suffix),
+            2 => format!("OpenGL ES 2.0 {}", p.gl_version_suffix),
+            _ => format!("OpenGL ES 3.0 {}", p.gl_version_suffix),
+        },
         0x8b8c if c.ver > 1 => if c.ver == 2 { "OpenGL ES GLSL ES 1.00".into() } else { "OpenGL ES GLSL ES 3.00".into() },
         0x1f03 => extensions(c),
         e if e >> 16 == 1 => match extensions(c).split(' ').nth(e as usize & 0xffff) { Some(s) => s.into(), None => return c.fail(INVALID_VALUE) },

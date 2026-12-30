@@ -757,8 +757,8 @@ pub async fn run(sh: &mut Sh, a: Vec<String>, fd: Fds) -> i32 {
         }
         "whoami" => say(user(sh.uid) + "\n").await,
         "groups" => say(groups(sh.uid).into_iter().map(|g| g.1).collect::<Vec<_>>().join(" ") + "\n").await,
-        "hostname" => say("tinydroid\n".into()).await,
-        "uname" => { let v = [("s", "Linux"), ("n", "localhost"), ("r", "5.4.0-tinydroid"), ("v", "#1 SMP PREEMPT"), ("m", "aarch64"), ("o", "Android")]; let f: String = a[1..].iter().map(|x| x.trim_start_matches('-')).collect(); let f = if f.is_empty() { "s".into() } else if f.contains('a') { "snrvmo".into() } else { f }; say(v.iter().filter(|x| f.contains(x.0)).map(|x| x.1).collect::<Vec<_>>().join(" ") + "\n").await }
+        "hostname" => say("localhost\n".into()).await,
+        "uname" => { let p = crate::profile::active(); let v = [("s", "Linux"), ("n", "localhost"), ("r", p.kernel_release.as_str()), ("v", p.kernel_version.as_str()), ("m", "aarch64"), ("o", "Android")]; let f: String = a[1..].iter().map(|x| x.trim_start_matches('-')).collect(); let f = if f.is_empty() { "s".into() } else if f.contains('a') { "snrvmo".into() } else { f }; say(v.iter().filter(|x| f.contains(x.0)).map(|x| x.1).collect::<Vec<_>>().join(" ") + "\n").await }
         "dmesg" => 0,
         "getenforce" => say("Enforcing\n".into()).await,
         "setenforce" => err(if a.len() < 2 { "needs 0 or 1".into() } else { format!("Couldn't set enforcing status to '{}': Permission denied", a[1]) }).await,

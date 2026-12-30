@@ -353,7 +353,15 @@ impl Look for Seen<'_> {
     }
     fn odd(&self, pc: u64) -> bool { !self.odd.is_empty() && self.odd.get(&pc).is_some_and(|n| *n >= ALARMS) }
     /// Pages that were read once are there until the translation is done.
-    fn word(&mut self, pc: u64) -> Option<u32> { if pc >> 12 == self.page && pc & 3 == 0 { return Some(unsafe { *(pc as usize as *const u32) }); } let w = trap::word(pc)?; self.page = pc >> 12; Some(w) }
+    fn word(&mut self, pc: u64) -> Option<u32> {
+        if pc & 3 == 0 {
+            if let Some(w) = super::hle::shadow(pc) { return Some(w); }
+            if pc >> 12 == self.page { return Some(unsafe { *(pc as usize as *const u32) }); }
+        }
+        let w = trap::word(pc)?;
+        self.page = pc >> 12;
+        Some(w)
+    }
 }
 
 impl Jit {
@@ -740,7 +748,7 @@ pub(crate) static mut EXACT: bool = false;
 /// Called by translated code: one instruction that has no translation. Not 0 if something came up.
 extern "sysv64" fn slow(c: *mut Cpu, pc: u64) -> u64 {
     let c = unsafe { &mut *c };
-    let i = unsafe { *(pc as usize as *const u32) };
+    let i = super::hle::fetch(pc);
     c.flags_in();
     c.pc = pc + 4;
     c.busy = 1;

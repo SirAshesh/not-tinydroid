@@ -45,7 +45,7 @@ public final class Misc {
             if (id != 0) return Boards.info(id);
             int[] d = Sys.display();
             DisplayInfo i = sized(0, d[0], d[1], d[2]);
-            i.type = android.view.Display.TYPE_INTERNAL; i.name = "Tinydroid"; i.uniqueId = "local:0"; i.address = DisplayAddress.fromPhysicalDisplayId(0);
+            i.type = android.view.Display.TYPE_INTERNAL; i.name = "Built-in Screen"; i.uniqueId = "local:0"; i.address = DisplayAddress.fromPhysicalDisplayId(0);
             i.flags = android.view.Display.FLAG_SECURE | android.view.Display.FLAG_SUPPORTS_PROTECTED_BUFFERS;
             i.rotation = d[4]; i.state = android.view.Display.STATE_ON;
             i.supportedModes = new android.view.Display.Mode[] { new android.view.Display.Mode(1, d[d[4] & 1], d[1 - (d[4] & 1)], Prefs.hz()) };

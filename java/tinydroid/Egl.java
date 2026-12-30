@@ -68,7 +68,7 @@ public final class Egl {
     static EGLDisplay eglGetDisplay(long id) { return id == 0 ? display : EGL14.EGL_NO_DISPLAY; }
     static boolean eglInitialize(EGLDisplay d, int[] major, int i, int[] minor, int j) { if (major != null) major[i] = 1; if (minor != null) minor[j] = 4; return true; }
     static boolean eglTerminate(EGLDisplay d) { return true; }
-    static String eglQueryString(EGLDisplay d, int name) { return name == EGL14.EGL_VENDOR ? "Tinydroid" : name == EGL14.EGL_VERSION ? "1.4 Tinydroid" : name == EGL14.EGL_CLIENT_APIS ? "OpenGL_ES" : name == EGL14.EGL_EXTENSIONS ? "EGL_KHR_image_base EGL_KHR_gl_texture_2D_image EGL_KHR_fence_sync EGL_KHR_surfaceless_context EGL_KHR_create_context EGL_ANDROID_presentation_time EGL_ANDROID_recordable" : null; }
+    static String eglQueryString(EGLDisplay d, int name) { return name == EGL14.EGL_VENDOR ? "Android" : name == EGL14.EGL_VERSION ? "1.4 Android META-EGL" : name == EGL14.EGL_CLIENT_APIS ? "OpenGL_ES" : name == EGL14.EGL_EXTENSIONS ? "EGL_KHR_image_base EGL_KHR_gl_texture_2D_image EGL_KHR_fence_sync EGL_KHR_surfaceless_context EGL_KHR_create_context EGL_ANDROID_presentation_time EGL_ANDROID_recordable" : null; }
     static boolean eglGetConfigs(EGLDisplay d, EGLConfig[] c, int off, int n, int[] num, int noff) { return give(choose(null, 0), c, off, n, num, noff); }
     static boolean eglChooseConfig(EGLDisplay d, int[] want, int off, EGLConfig[] c, int coff, int n, int[] num, int noff) { return give(choose(want, off), c, coff, n, num, noff); }
     static boolean eglGetConfigAttrib(EGLDisplay d, EGLConfig c, int a, int[] v, int off) { int x = config((int) id(c), a); if (x == NONE) return false; v[off] = x; return true; }

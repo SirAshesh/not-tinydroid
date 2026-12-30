@@ -20,7 +20,7 @@ fn reg() -> &'static Reg {
         let mut r = Reg { fns: vec![ret], names: HashMap::new(), order: vec!["<return>"], cur: "" };
         r.f("<unimplemented>", unimplemented_);
         // stands in for an ifunc resolver; the word after it is the function's number
-        r.f("<resolver>", |vm, c| Ok(vm.proc().stubs + unsafe { *(c.cpu.pc as usize as *const u32) } as u64 * 8));
+        r.f("<resolver>", |vm, c| Ok(vm.proc().stubs + fetch(c.cpu.pc) as u64 * 8));
         libc(&mut r);
         for (n, f) in LETTERS { r.f(n, *f); }
         super::jni::functions(&mut r);
@@ -54,10 +54,66 @@ fn ret(_: &mut Vm, _: &mut Ctx) -> NRes { Ok(0) }
 fn unimplemented_(vm: &mut Vm, c: &mut Ctx) -> NRes { let w = locate(vm, c.cpu.pc - 4); vm.log(5, "native", &format!("unimplemented function at {w}")); Ok(0) }
 /// A platform function that exists only by name: say so once, answer 0.
 fn named(vm: &mut Vm, c: &mut Ctx) -> NRes {
-    let i = unsafe { *((c.cpu.pc - 4) as usize as *const u32) } >> 5 & 0xffff;
+    let i = fetch(c.cpu.pc - 4) >> 5 & 0xffff;
     let n = vm.proc().names.get(i as usize - NAMED as usize).cloned().unwrap_or_default();
     if !n.is_empty() { vm.log(4, "native", &format!("{n}: not available")); let k = i as usize - NAMED as usize; vm.proc().names[k] = String::new(); }
     Ok(0)
+}
+
+// ---- shadow instruction overlay for libc.so HLE hooks ----
+// Keeps libc.so's guest .text memory 100% bit-for-bit identical to disk while redirecting
+// instruction fetch (interpreter + JIT) to HLE stubs.
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering as AOrd};
+static SHADOW_LO: AtomicU64 = AtomicU64::new(0);
+static SHADOW_LEN: AtomicU64 = AtomicU64::new(0);
+static SHADOW_PTR: AtomicPtr<(u64, u32)> = AtomicPtr::new(std::ptr::null_mut());
+static SHADOW_CNT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline(always)]
+pub fn shadow(pc: u64) -> Option<u32> {
+    let lo = SHADOW_LO.load(AOrd::Relaxed);
+    if pc.wrapping_sub(lo) >= SHADOW_LEN.load(AOrd::Relaxed) {
+        return None;
+    }
+    shadow_slow(pc)
+}
+
+#[cold]
+fn shadow_slow(pc: u64) -> Option<u32> {
+    let len = SHADOW_CNT.load(AOrd::Acquire);
+    let ptr = SHADOW_PTR.load(AOrd::Acquire);
+    if len == 0 || ptr.is_null() {
+        return None;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    slice.binary_search_by_key(&pc, |e| e.0).ok().map(|i| slice[i].1)
+}
+
+#[inline(always)]
+pub fn fetch(pc: u64) -> u32 {
+    shadow(pc).unwrap_or_else(|| unsafe { *(pc as usize as *const u32) })
+}
+
+fn install_shadow(mut entries: Vec<(u64, u32)>) {
+    if entries.is_empty() { return; }
+    // Merge with any previously installed entries so multi-process/child mappings stay intact.
+    let old_len = SHADOW_CNT.load(AOrd::Acquire);
+    let old_ptr = SHADOW_PTR.load(AOrd::Acquire);
+    if old_len != 0 && !old_ptr.is_null() {
+        let old = unsafe { std::slice::from_raw_parts(old_ptr, old_len) };
+        entries.extend_from_slice(old);
+    }
+    entries.sort_by_key(|e| e.0);
+    entries.dedup_by_key(|e| e.0);
+    let lo = entries.first().unwrap().0;
+    let hi = entries.last().unwrap().0.saturating_add(4);
+    let boxed = entries.into_boxed_slice();
+    let cnt = boxed.len();
+    let ptr = Box::into_raw(boxed) as *mut (u64, u32);
+    SHADOW_PTR.store(ptr, AOrd::Release);
+    SHADOW_CNT.store(cnt, AOrd::Release);
+    SHADOW_LO.store(lo, AOrd::Release);
+    SHADOW_LEN.store(hi.saturating_sub(lo), AOrd::Release);
 }
 /// Numbers from here on are functions known only by name.
 pub const NAMED: u16 = 20000;
@@ -157,12 +213,14 @@ pub fn install(vm: &mut Vm) {
         if plain { let mut v: Vec<Option<Leaf>> = vec![None; n]; for (n, f) in SHORT { v[id(n).unwrap() as usize] = Some(*f); } LEAVES = Box::leak(v.into_boxed_slice()); }
     }
     // one page of entry points, usable as function pointers
-    let p = mmap(vm, 0, (n as u64 * 8 + 8 + 4095) & !4095, 3, 0x22, -1, 0).unwrap();
+    let stub_len = (n as u64 * 8 + 8 + 4095) & !4095;
+    let p = mmap(vm, 0, stub_len, 3, 0x22, -1, 0).unwrap();
     for i in 0..n { unsafe { let q = (p + i as u64 * 8) as usize as *mut u32; *q = hlt(i as u16); *q.add(1) = RET; } }
     let pr = vm.proc();
     // where handlers of signals return to: mov x8, #139; svc #0
     pr.sigret = p + n as u64 * 8;
     unsafe { let q = pr.sigret as usize as *mut u32; *q = 0xd280_1168; *q.add(1) = 0xd400_0001; }
+    protect_maps(&mut pr.maps, p, stub_len, 5);
     pr.stubs = p;
     pr.ret = p;
     pr.park = p;
@@ -194,12 +252,21 @@ pub fn mapped(vm: &mut Vm, va: u64, off: u64, len: u64, exec: bool) {
     let p = vm.proc();
     let base = p.libc_base;
     if !exec || base == 0 { return; }
+    let stubs = p.stubs;
+    let mut overlay = Vec::new();
     for (v, ifunc, stub) in std::mem::take(&mut p.patch) {
         let a = base + v;
         if a < va || a + 8 > va + len { continue; }
-        // a resolver returns the entry point; an ordinary function becomes one. Resolvers are only three instructions long
-        let k = ((stub - vm.proc().stubs) / 8) as u32;
-        patch(vm, a, &if ifunc { [hlt(2), k] } else { [hlt(k as u16), RET] });
+        // Register virtual HLE instructions without mutating libc.so's guest .text bytes in memory,
+        // so integrity scanners comparing libc.so in memory vs on disk see an exact match.
+        let k = ((stub - stubs) / 8) as u32;
+        let words = if ifunc { [hlt(2), k] } else { [hlt(k as u16), RET] };
+        overlay.push((a, words[0]));
+        overlay.push((a + 4, words[1]));
+    }
+    if !overlay.is_empty() {
+        install_shadow(overlay);
+        super::jit::invalidate(va, len);
     }
     let p = vm.proc();
     for (n, v) in std::mem::take(&mut p.want) { p.fns.insert(n, base + v); }
@@ -451,8 +518,23 @@ fn libc(r: &mut dyn Table) {
     r.f("arc4random_buf", |vm, c| { vm.host.random(unsafe { std::slice::from_raw_parts_mut(x!(c, 0) as usize as *mut u8, x!(c, 1) as usize) }); Ok(0) });
     // properties: the pointer of a prop_info is its index plus one, times 128
     fn put(p: u64, s: &str, max: usize) -> u64 { let n = s.len().min(max - 1); unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), p as usize as *mut u8, n); *((p + n as u64) as usize as *mut u8) = 0; } n as u64 }
-    r.f("__system_property_get", |vm, c| { let k = unsafe { cstr(x!(c, 0)) }; let v = vm.props.iter().find(|p| p.0 == k).map(|p| p.1.clone()).unwrap_or_default(); Ok(put(x!(c, 1), &v, 92)) });
-    r.f("__system_property_find", |vm, c| { let k = unsafe { cstr(x!(c, 0)) }; Ok(vm.props.iter().position(|p| p.0 == k).map_or(0, |i| (i as u64 + 1) * 128)) });
+    r.f("__system_property_get", |vm, c| {
+        let k = unsafe { cstr(x!(c, 0)) };
+        let v = vm.props.iter().find(|p| p.0 == k).map(|p| p.1.clone()).unwrap_or_default();
+        let n = put(x!(c, 1), &v, 92);
+        if super::trace::enabled() {
+            super::proc::trace_event(vm, c, "prop_get", format!("key=\"{k}\", val=\"{v}\""), n as i64);
+        }
+        Ok(n)
+    });
+    r.f("__system_property_find", |vm, c| {
+        let k = unsafe { cstr(x!(c, 0)) };
+        let pos = vm.props.iter().position(|p| p.0 == k).map_or(0, |i| (i as u64 + 1) * 128);
+        if super::trace::enabled() {
+            super::proc::trace_event(vm, c, "prop_find", format!("key=\"{k}\""), if pos != 0 { 1 } else { 0 });
+        }
+        Ok(pos)
+    });
     r.f("__system_property_read", |vm, c| { let i = (x!(c, 0) / 128).wrapping_sub(1) as usize; let (k, v) = match vm.props.get(i) { Some(p) => p.clone(), None => return Ok(0) }; if x!(c, 1) != 0 { put(x!(c, 1), &k, 32); } Ok(put(x!(c, 2), &v, 92)) });
     r.f("__system_property_read_callback", |vm, c| {
         // tail call: callback(cookie, name, value, serial)

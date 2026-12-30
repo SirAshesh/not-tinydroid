@@ -26,7 +26,7 @@ fn back(p: u64, v: &[u8]) { unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), p
 /// The variables of the library that this address is in: where they are, and what is in them
 fn variables(vm: &mut Vm, pc: u64) -> Vec<(u64, Vec<u8>)> {
     let l = &vm.proc().maps;
-    let Some(name) = l.iter().find(|m| m.0 <= pc && pc < m.1).map(|m| m.2.clone()) else { return vec![] };
+    let Some(name) = l.iter().find(|m| !m.2.is_empty() && !m.2.starts_with('[') && m.0 <= pc && pc < m.1).map(|m| m.2.clone()) else { return vec![] };
     // (what lies in an archive has its name and another offset)
     let Some(base) = l.iter().filter(|m| m.2 == name && m.0 <= pc && copy(m.0, 4) == b"\x7fELF").map(|m| m.0).max() else { return vec![] };
     let head = copy(base, 4096);
@@ -125,7 +125,15 @@ fn child(vm: &mut Vm, c: &mut Ctx, pid: u32, over: &mut Option<i32>) -> Option<E
                     93 | 94 => return Some(End::Over(a[0] as i32 & 255)),
                     96 | 172 | 178 | 157 => pid as u64,
                     // it ends itself, as abort does
-                    nr @ (129..=131 | 240) if a[0] as u32 == pid => { let k = a[if nr < 131 { 1 } else { 2 }] as i32; if matches!(k, 6 | 9 | 15) { return Some(End::Over(-k)); } return None; }
+                    nr @ (129..=131 | 240) if a[0] as u32 == pid => {
+                        let k = a[if nr < 131 { 1 } else { 2 }] as i32;
+                        if super::trace::enabled() {
+                            super::proc::trace_event(vm, c, "child_signal", format!("nr={nr}, pid={pid}, sig={k}"), 0);
+                            if matches!(k, 6 | 9 | 15) { super::proc::dump_trace(vm, c, &format!("child signal {k}")); }
+                        }
+                        if matches!(k, 6 | 9 | 15) { return Some(End::Over(-k)); }
+                        return None;
+                    }
                     // the names of threads and the like belong to the parent, and so do its timers
                     103 | 167 => 0,
                     221 => {

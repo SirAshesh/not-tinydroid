@@ -1327,11 +1327,19 @@ impl Files {
         Ok(match &f.kind {
             FKind::File(h) => self.fs.fstat(*h)?,
             FKind::Dir => self.fs.stat(&f.path, true)?,
-            FKind::Bytes(b) => Stat { mode: S_REG | 0o444, size: b.len() as u64, mtime: 0, ino: Rc::as_ptr(b) as *const u8 as u64 >> 3, nlink: 1 },
+            FKind::Bytes(b) => {
+                if f.path.starts_with("/proc/") {
+                    let ino = f.path.bytes().fold(1u64 << 48, |h, c| h.wrapping_mul(31).wrapping_add(c as u64) & 0xffff_ffff | 1 << 48);
+                    Stat { mode: S_REG | 0o444, size: 0, mtime: 0, ino, nlink: 1 }
+                } else {
+                    Stat { mode: S_REG | 0o444, size: b.len() as u64, mtime: 0, ino: Rc::as_ptr(b) as *const u8 as u64 >> 3, nlink: 1 }
+                }
+            }
             // (both ends of a pipe have the same number)
             FKind::Chan(r, w) => Stat { mode: if r.is_some() && w.is_some() { 0o140777 } else { 0o010600 }, size: 0, mtime: 0, ino: r.as_ref().or(w.as_ref()).map_or(9, |q| Rc::as_ptr(q) as *const u8 as u64 >> 3), nlink: 1 },
             FKind::Made(m) => Stat { mode: S_REG | 0o600, size: m.size.get(), mtime: 0, ino: Rc::as_ptr(m) as *const u8 as u64 >> 3, nlink: 1 },
-            FKind::Net(_) | FKind::Unix(_) => Stat { mode: 0o140777, size: 0, mtime: 0, ino: 9, nlink: 1 },
+            FKind::Net(h) => Stat { mode: 0o140777, size: 0, mtime: 0, ino: 10000 + (*h as u64), nlink: 1 },
+            FKind::Unix(d) => Stat { mode: 0o140777, size: 0, mtime: 0, ino: 20000 + (Rc::as_ptr(d) as *const u8 as u64 >> 3 & 0xfff_ffff), nlink: 1 },
             FKind::Mem(m) if !m.dev => Stat { mode: S_REG | 0o777, nlink: 0, ..self.fs.fstat(m.h)? },
             FKind::GuestMem => Stat { mode: S_REG | 0o600, size: 0, mtime: 0, ino: (1u64 << 48) | 0x4d45, nlink: 1 },
             // (what is neither a file nor a device is of no kind)

@@ -512,7 +512,15 @@ impl Fs for HostFs {
         let mode = mode & 0o755 | if m.is_dir() { 0o700 } else { 0 };
         if m.mode() & 0o777 == mode { Ok(()) } else { std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).map_err(e) }
     }
-    fn readlink(&mut self, p: &str) -> Result<String, i32> { let p = self.real(p).0; if self.inside(&p) { return Err(EINVAL); } std::fs::read_link(p).map(|p| p.to_string_lossy().into_owned()).map_err(e) }
+    fn readlink(&mut self, p: &str) -> Result<String, i32> {
+        let p = self.real(p).0;
+        if self.inside(&p) { return Err(EINVAL); }
+        let target = std::fs::read_link(p).map(|p| p.to_string_lossy().into_owned()).map_err(e)?;
+        if let Some(rel) = target.strip_prefix(&self.sys).or_else(|| target.strip_prefix(&self.data)) {
+            return Ok(if rel.starts_with('/') { rel.to_string() } else { format!("/{rel}") });
+        }
+        Ok(target)
+    }
     fn map(&mut self, h: u32, off: u64, len: usize, write: bool, shared: bool) -> Result<*mut u8, i32> {
         let pg = off & 4095;
         if write && shared { if let Some(Some(f)) = self.fds.get_mut(h as usize) { f.mapped = true; } }

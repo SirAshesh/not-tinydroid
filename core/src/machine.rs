@@ -6,8 +6,8 @@ use crate::vm::*;
 
 /// `locale`: languages that its user understands, the best one first, with commas between them; `tz`: see zone.rs; `hours`: Some(true) with 24 of them, None: as the language has it; `sim`: country of the SIM card,
 /// empty without one
-pub struct Config { pub w: i32, pub h: i32, pub dpi: i32, pub rgb565: bool, pub locale: String, pub tz: String, pub hours: Option<bool>, pub sim: String, pub ram_mb: u32, pub cache: String, pub budget_mb: u32, pub net: bool, pub props: Vec<(String, String)> }
-impl Default for Config { fn default() -> Config { Config { w: 720, h: 1280, dpi: 320, rgb565: false, locale: "en-US".into(), tz: "UTC".into(), hours: None, sim: String::new(), ram_mb: 512, cache: String::new(), budget_mb: 50, net: false, props: vec![] } } }
+pub struct Config { pub w: i32, pub h: i32, pub dpi: i32, pub rgb565: bool, pub locale: String, pub tz: String, pub hours: Option<bool>, pub sim: String, pub ram_mb: u32, pub cache: String, pub budget_mb: u32, pub net: bool, pub props: Vec<(String, String)>, pub device_profile: Option<String>, pub device_config: Option<String> }
+impl Default for Config { fn default() -> Config { Config { w: 720, h: 1280, dpi: 320, rgb565: false, locale: "en-US".into(), tz: "UTC".into(), hours: None, sim: String::new(), ram_mb: 512, cache: String::new(), budget_mb: 50, net: false, props: vec![], device_profile: None, device_config: None } } }
 /// The languages of a device from what a computer says. `shown`: those of its windows, the best one first; `counts`: the one whose dates and numbers it has. Who has English windows
 /// in Indonesia speaks English there, and then Indonesian.
 pub fn languages(shown: &[String], counts: &str) -> String {
@@ -328,20 +328,36 @@ impl Machine {
         let locale = locales.split(',').next().unwrap_or("");
         let region = crate::natives::world::Tag::parse(locale).region;
         let zone = crate::zone::name(&mut vm, &c.tz, &region);
+        let profile = crate::profile::DeviceProfile::resolve(c.device_profile.as_deref(), c.device_config.as_deref());
+        crate::profile::install(profile.clone());
+        for (k, v) in profile.system_props() { crate::fw::os::set_prop(&mut vm, &k, &v); }
         for (k, v) in [
-            ("ro.build.version.sdk", "30"), ("ro.build.version.release", "11"), ("ro.build.version.release_or_codename", "11"), ("ro.build.version.codename", "REL"), ("ro.build.version.all_codenames", "REL"), ("ro.build.version.incremental", "1"), ("ro.build.version.security_patch", "2021-10-01"), ("ro.build.version.preview_sdk", "0"), ("ro.build.version.min_supported_target_sdk", "23"),
-            ("ro.product.first_api_level", "30"), ("ro.build.id", "TINYDROID"), ("ro.build.display.id", "Tinydroid"), ("ro.build.type", "user"), ("ro.build.tags", "release-keys"), ("ro.build.user", "tinydroid"), ("ro.build.host", "tinydroid"), ("ro.build.date.utc", "1633046400"), ("ro.build.fingerprint", "tinydroid/tinydroid/tinydroid:11/TINYDROID/1:user/release-keys"),
-            ("ro.product.brand", "Tinydroid"), ("ro.product.manufacturer", "Tinydroid"), ("ro.product.model", "Tinydroid"), ("ro.product.name", "tinydroid"), ("ro.product.device", "tinydroid"), ("ro.product.board", "tinydroid"), ("ro.board.platform", "tinydroid"), ("ro.hardware", "tinydroid"), ("ro.bootloader", "none"), ("ro.serialno", "unknown"),
-            ("tinydroid.net", if c.net { "true" } else { "false" }), ("ro.product.cpu.abi", "arm64-v8a"), ("ro.product.cpu.abilist", "arm64-v8a"), ("ro.product.cpu.abilist64", "arm64-v8a"), ("ro.product.cpu.abilist32", ""), ("ro.config.low_ram", "true"), ("ro.debuggable", "0"), ("ro.secure", "1"), ("ro.opengles.version", "196608"), ("ro.zygote", "none"),
-            /* what an installer writes goes straight into the file */ ("fw.revocable_fd", "true"), ("dalvik.vm.heapsize", "64m"), ("dalvik.vm.heapgrowthlimit", "64m"), ("persist.sys.timezone", &zone), ("persist.sys.locale", locale), ("tinydroid.locales", &locales), ("tinydroid.hours", match c.hours { Some(true) => "24", Some(false) => "12", None => "" }), ("ro.product.locale", locale), ("sys.boot_completed", "1"), ("dev.bootcomplete", "1"), ("init.svc.bootanim", "stopped"), ("debug.force_rtl", "false"), ("persist.debug.new_insets", "2"), ("persist.sys.strictmode.disable", "true"), ("debug.hwui.render_dirty_regions", "true"),
+            ("tinydroid.net", if c.net { "true" } else { "false" }),
+            /* what an installer writes goes straight into the file */ ("fw.revocable_fd", "true"),
+            ("dalvik.vm.heapsize", "256m"), ("dalvik.vm.heapgrowthlimit", "128m"),
+            ("persist.sys.timezone", &zone), ("persist.sys.locale", locale),
+            ("tinydroid.locales", &locales), ("tinydroid.hours", match c.hours { Some(true) => "24", Some(false) => "12", None => "" }),
+            ("ro.product.locale", locale), ("sys.boot_completed", "1"), ("dev.bootcomplete", "1"),
+            ("init.svc.bootanim", "stopped"), ("debug.force_rtl", "false"),
+            ("persist.debug.new_insets", "2"), ("persist.sys.strictmode.disable", "true"),
+            ("debug.hwui.render_dirty_regions", "true"),
         ] { crate::fw::os::set_prop(&mut vm, k, v); }
-        for (k, v) in [("ro.sf.lcd_density", c.dpi.to_string()), ("qemu.sf.lcd_density", c.dpi.to_string())] { crate::fw::os::set_prop(&mut vm, k, &v); }
+        crate::fw::os::set_prop(&mut vm, "ro.sf.lcd_density", &c.dpi.to_string());
         if let Some(mcc) = MCC.split(' ').find(|m| m[..2] == c.sim).map(|m| &m[2..]) {
             // a card of no operator in particular: apps look at the country to tell where they are
             let n = format!("{mcc}99");
-            for (k, v) in [("gsm.sim.state", "READY"), ("gsm.sim.operator.iso-country", &c.sim), ("gsm.operator.iso-country", &c.sim), ("gsm.sim.operator.numeric", &n), ("gsm.operator.numeric", &n), ("gsm.sim.operator.alpha", "Tinydroid"), ("gsm.operator.alpha", "Tinydroid")] { crate::fw::os::set_prop(&mut vm, k, v); }
+            let carrier = profile.carrier_alpha.as_str();
+            for (k, v) in [("gsm.sim.state", "READY"), ("gsm.sim.operator.iso-country", &c.sim), ("gsm.operator.iso-country", &c.sim), ("gsm.sim.operator.numeric", &n), ("gsm.operator.numeric", &n), ("gsm.sim.operator.alpha", carrier), ("gsm.operator.alpha", carrier)] { crate::fw::os::set_prop(&mut vm, k, v); }
         }
         for (k, v) in &c.props { if k == "tinydroid.zone" { let z = crate::zone::name(&mut vm, v, &region); crate::fw::os::set_prop(&mut vm, k, &z); } else { crate::fw::os::set_prop(&mut vm, k, v); } }
+        // Synthesize /system/build.prop and /vendor/build.prop from active properties so direct
+        // guest reads match SystemProperties and never expose the raw AOSP emulator image build.prop.
+        let build_prop = std::rc::Rc::new(crate::profile::DeviceProfile::format_build_prop(&vm.props));
+        vm.ext.files.synth.insert("/system/build.prop".into(), build_prop.clone());
+        vm.ext.files.synth.insert("/vendor/build.prop".into(), build_prop);
+        // Ensure Settings global/device_name and secure/bluetooth_name match the device model
+        // even when running against a prebuilt tinydroid.dex.
+        sync_device_settings(&mut vm, &profile.model);
         vm.start()?;
         vm.start_daemons()?;
         Ok(Machine { vm, went: 0, pull: false, keep: Keeper { budget: c.budget_mb as u64 * 1024, ..Default::default() }, _only: only })
@@ -492,6 +508,44 @@ impl Machine {
             let (k, v) = c.split_once(' ').unwrap_or((&c, ""));
             match k { "home" => Event::Home, "open" => Event::Open(v.into()), "ime" => Event::Keyboard(v == "1"), "drawn" => Event::Drawn(v.into()), "idle" => Event::Idle(v.into()), "crash" => Event::Crash(v.into()), _ => Event::Other(c.clone()) }
         }).collect()
+    }
+}
+
+/// Ensure `/data/system/settings` sets `global/device_name`, `secure/bluetooth_name`, and IME
+/// identifiers to realistic values when missing or still referencing `"Tinydroid"`, so Java
+/// `Settings.Global` / `Settings.Secure` reflect the profile even with a prebuilt `tinydroid.dex`.
+fn sync_device_settings(vm: &mut Vm, model: &str) {
+    use crate::vfs::{O_CREAT, O_TRUNC};
+    const PATH: &str = "/data/system/settings";
+    const REALISTIC_IME: &str = "com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME";
+    let existing = vm.ext.files.slurp(PATH).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let mut lines: Vec<String> = existing.lines().map(|l| l.to_string()).collect();
+    let mut changed = false;
+    for (key, target) in [
+        ("global/device_name", model),
+        ("secure/bluetooth_name", model),
+        ("secure/default_input_method", REALISTIC_IME),
+        ("secure/enabled_input_methods", REALISTIC_IME),
+    ] {
+        let prefix = format!("{key}=");
+        if let Some(slot) = lines.iter_mut().find(|l| l.starts_with(&prefix)) {
+            let cur = &slot[prefix.len()..];
+            if cur.to_ascii_lowercase().contains("tinydroid") || cur.is_empty() {
+                *slot = format!("{prefix}{target}");
+                changed = true;
+            }
+        } else {
+            lines.push(format!("{prefix}{target}"));
+            changed = true;
+        }
+    }
+    if !changed { return; }
+    let _ = vm.ext.files.fs.mkdir("/data");
+    let _ = vm.ext.files.fs.mkdir("/data/system");
+    let body = format!("{}\n", lines.join("\n"));
+    if let Ok(h) = vm.ext.files.fs.open(PATH, 1 | O_CREAT | O_TRUNC, 0o600) {
+        let _ = vm.ext.files.fs.write(h, 0, body.as_bytes());
+        vm.ext.files.fs.close(h);
     }
 }
 
