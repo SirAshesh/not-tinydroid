@@ -188,6 +188,50 @@ pub const HANDS: usize = 10;
 pub fn many() -> bool { ALL.many.load(Relaxed) }
 /// What belongs to all of them and hardly ever changes. Two processors wait for each other when one writes into the 64 bytes that the other one reads or
 /// writes; so this stands by itself, and so does what each of them writes all the time (`Own`).
+/// Lockless 16,384-bit bloom filter of 64 KiB guest chunks that have ever held translated code.
+/// Cleared only on full `flush()`. Lets `invalidate()` skip `LOCK` + scanning tens of thousands of regions
+/// for data-page `mprotect()` calls (e.g. GC write barriers / guard pages).
+static CODE_CHUNKS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+pub(super) fn code_chunks_ptr() -> u64 { CODE_CHUNKS.as_ptr() as u64 }
+#[inline(always)]
+fn chunk_bit(chunk: u64) -> (usize, u64) {
+    let h = (chunk.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 50) as usize;
+    (h >> 6, 1u64 << (h & 63))
+}
+#[inline(always)]
+fn mark_chunks(lo: u64, hi: u64) {
+    if hi <= lo { return; }
+    for ch in (lo >> 16)..=((hi - 1) >> 16) {
+        let (w, b) = chunk_bit(ch);
+        CODE_CHUNKS[w].fetch_or(b, Release);
+    }
+}
+#[inline(always)]
+fn has_chunks(a: u64, n: u64) -> bool {
+    if n == 0 { return false; }
+    if n > (4 << 20) { return true; }
+    let end = a.saturating_add(n - 1);
+    for ch in (a >> 16)..=(end >> 16) {
+        let (w, b) = chunk_bit(ch);
+        if CODE_CHUNKS[w].load(Acquire) & b != 0 { return true; }
+    }
+    false
+}
+/// Sampled dynamic `INTP` (stop) opcodes: (masked opcode, count) for profiling hot JIT exits.
+#[cfg(feature = "trace")]
+static STOP_SAMP: [(AtomicU32, AtomicU32); 32] = [const { (AtomicU32::new(0), AtomicU32::new(0)) }; 32];
+#[cfg(feature = "trace")]
+#[cold]
+fn note_stop(pc: u64) {
+    if let Some(w) = trap::word(pc) {
+        let k = if w == 0xd400_0001 { w } else if w >> 21 == 0x6a2 && w & 31 == 0 { w } else { w & 0xffff_fc00 };
+        for (op, cnt) in &STOP_SAMP {
+            let cur = op.load(Relaxed);
+            if cur == k { cnt.fetch_add(1, Relaxed); return; }
+            if cur == 0 && op.compare_exchange(0, k, Relaxed, Relaxed).is_ok() { cnt.fetch_add(1, Relaxed); return; }
+        }
+    }
+}
 #[repr(align(128))]
 struct All {
     many: AtomicBool,
@@ -483,6 +527,7 @@ impl Jit {
         let _alone = Alone::new();
         self.regions = vec![];
         self.notes = vec![];
+        for w in &CODE_CHUNKS { w.store(0, Release); }
         (self.split, self.turned, self.press) = (0, None, 0);
         for o in &OWN { let t = o.counts.load(Relaxed); if !t.is_null() { for k in 0..self.slots { unsafe { (*t.add(k)).store(0, Relaxed); } } } }
         self.tabs = [Tab::new(), Tab::new()];
@@ -586,6 +631,7 @@ impl Jit {
         self.stats.ins += u.ins as u64;
         self.stats.bytes += u.code.len() as u64;
         self.regions.push(Region { lo: u.lo, wide: (u.hi - u.lo) as u32, at: at as u32, len: u.code.len() as u32, note, notes, careful, lone: u.lone, dead: false });
+        mark_chunks(u.lo, u.hi);
         self.stats.ns += t.elapsed().as_nanos() as u64;
         self.touch();
         Some(host)
@@ -662,7 +708,15 @@ impl Jit {
         let mut v: Vec<(String, u32)> = vec![];
         for (i, n) in &self.slow { let k = class(*i); match v.iter_mut().find(|x| x.0 == k) { Some(x) => x.1 += n, None => v.push((k, *n)) } }
         v.sort_by_key(|x| std::cmp::Reverse(x.1));
-        format!("jit: {} units there, {} KiB of {} in use, {} KiB of tables, {} times are often; translated {} units with {} ways in, {} instructions into {} KiB in {} ms; {} flushes, {} units forgotten, {} thrown out in {} parts, {} links, {} trips, {} searches, {} slices, {} stops, {} traps, {} faults, {} blocks interpreted\n  left to the interpreter: {}", self.regions.len(), self.held() >> 10, self.s.len >> 10, self.tables() >> 10, self.enough(), s.units, s.entries, s.ins, s.bytes >> 10, s.ns / 1_000_000, s.flushes, s.gone, s.ago, s.parts, s.links, s.trips, s.looks, s.ends, s.stops, s.traps, s.faults, s.walked, v.iter().take(40).map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", "))
+        #[cfg(feature = "trace")]
+        let stop_str = {
+            let mut sv: Vec<(u32, u32)> = STOP_SAMP.iter().filter_map(|(o, c)| { let (o, c) = (o.load(Relaxed), c.load(Relaxed)); (o != 0 && c != 0).then_some((o, c)) }).collect();
+            sv.sort_by_key(|x| std::cmp::Reverse(x.1));
+            if sv.is_empty() { String::new() } else { format!("\n  hot stops (1/64): {}", sv.iter().take(12).map(|(o, c)| format!("{o:08x} {c}")).collect::<Vec<_>>().join(", ")) }
+        };
+        #[cfg(not(feature = "trace"))]
+        let stop_str = "";
+        format!("jit: {} units there, {} KiB of {} in use, {} KiB of tables, {} times are often; translated {} units with {} ways in, {} instructions into {} KiB in {} ms; {} flushes, {} units forgotten, {} thrown out in {} parts, {} links, {} trips, {} searches, {} slices, {} stops, {} traps, {} faults, {} blocks interpreted\n  left to the interpreter: {}{stop_str}", self.regions.len(), self.held() >> 10, self.s.len >> 10, self.tables() >> 10, self.enough(), s.units, s.entries, s.ins, s.bytes >> 10, s.ns / 1_000_000, s.flushes, s.gone, s.ago, s.parts, s.links, s.trips, s.looks, s.ends, s.stops, s.traps, s.faults, s.walked, v.iter().take(40).map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", "))
     }
     fn tables(&self) -> usize { (self.tabs[0].t.len() + self.tabs[1].t.len()) * 8 + self.near.iter().flatten().map(|q| q.len()).sum::<usize>() * 16 + OWN.iter().filter(|o| !o.counts.load(Relaxed).is_null()).count() * self.slots * 4 + self.regions.capacity() * std::mem::size_of::<Region>() + self.notes.capacity() }
     /// Every unit: where its instructions start and end, where its code runs, and the code (for looking at it)
@@ -831,7 +885,12 @@ pub fn run(c: &mut Cpu, n: u32) -> (Stop, u32) {
                 if c.pc == from && had < 400 { c.left = had; let (s, k) = c.walk(had as u32); c.left -= k as i32; if s != Stop::Budget { return (s, used(c)); } }
             }
             INTP | REDO => {
-                if r == INTP { c.pc = way.0; more(&own.stops, 1); }
+                if r == INTP {
+                    c.pc = way.0;
+                    more(&own.stops, 1);
+                    #[cfg(feature = "trace")]
+                    if own.stops.load(Relaxed) & 63 == 0 { note_stop(c.pc); }
+                }
                 else { let _held = lock(); j.alarm(c.pc); link = None; }
                 c.left -= one;
                 let (s, _) = c.interpret(1);
@@ -927,6 +986,7 @@ pub fn fault(r: &mut Regs) -> bool {
 /// The guest changes the memory in [a, a + n), or gives it back: translations of code in there are not true any more.
 pub fn invalidate(a: u64, n: u64) {
     let Some(j) = jit() else { return };
+    if !has_chunks(a, n) { return; }
     // the interpreter may be on its way from one block to the next (`further`), and whoever has the lock may be waiting until nobody is inside
     OWN[if many() { me() } else { 0 }].inside.store(null_mut(), Release);
     let _held = lock();

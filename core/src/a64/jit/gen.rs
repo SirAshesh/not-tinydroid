@@ -1315,6 +1315,23 @@ impl Gen {
                 self.a.alu_i(AND, true, RCX, -64);
                 self.vzero(0);
                 for k in 0..4 { self.trap(); self.vmovu_store(at(RCX, k * 16), 0); }
+            } else if (op1, crn, crm, op2) == (3, 7, 5, 1) {
+                // IC IVAU: inline bloom check of CODE_CHUNKS; only exit via INTP if this 64 KiB chunk actually holds translated code
+                self.clob();
+                let h = self.src(t, RAX);
+                self.a.mov(true, RAX, h);
+                self.a.shift_i(SHR, true, RAX, 16);
+                self.a.movi(RDX, 0x9e37_79b9_7f4a_7c15);
+                self.a.imul(true, RAX, RDX);
+                self.a.shift_i(SHR, true, RAX, 50);
+                self.a.mov(false, RCX, RAX);
+                self.a.shift_i(SHR, false, RAX, 6);
+                self.a.movi(RDX, super::code_chunks_ptr());
+                self.a.mov(true, RAX, idx(RDX, RAX, 3, 0));
+                self.a.shift(SHR, true, RAX);
+                self.a.test8_i(Rm::R(RAX), 1);
+                let j = self.a.jcc_(NE);
+                self.outs.push(Out { from: vec![j], pc: self.pc, how: INTP, dirty: self.dirty, fl: self.st.fl, saved: self.st.saved, need: self.need, hot: false, bare: false });
             },
             _ => { let m = cpu(offset_of!(Cpu, tpidr)); if l == 1 { let h = self.dst(t, RAX); self.a.mov(true, h, m); self.put(t, h); } else { let h = self.src(t, RAX); self.a.store(true, m, h); } }
         }

@@ -54,6 +54,10 @@ pub struct Cpu {
     /// its stack when it was entered, and where it left from
     pub land: u64,
     pub site: u64,
+    /// thread id for fast lockless gettid (0 = ask kernel, e.g. main thread)
+    pub tid: u32,
+    /// consecutive lockless sched_yield bursts on worker hands
+    pub yields: u8,
 }
 pub type H = fn(&mut Cpu, u32);
 /// A function of ours that needs nothing but the registers and memory: the result for x0, or None if it has to be done the long way (`Stop::Hle`).
@@ -65,7 +69,7 @@ pub fn leaf(n: u16) -> Option<Leaf> { unsafe { let l = LEAVES; l.get(n as usize)
 pub static mut CLOCK: Option<&'static dyn Fn() -> u64> = None;
 /// The same since 1970
 pub static mut WALL: Option<&'static dyn Fn() -> u64> = None;
-impl Default for Cpu { fn default() -> Cpu { Cpu { x: [0; 32], sp: 0, pc: 0, v: [[0; 2]; 32], n: false, z: false, c: false, vf: false, tpidr: 0, fpcr: 0, fpsr: 0, excl: 0, seen: [0; 2], fence: 0, stop: None, now: 0, fetch: false, jf: 0, left: 0, tab: 0, mask: 0, base: 0, near: 0, mx: 0, mx0: 0, busy: 0, counts: 0, cmask: 0, careful: false, blocks: 0, halt: false, land: 0, site: 0 } } }
+impl Default for Cpu { fn default() -> Cpu { Cpu { x: [0; 32], sp: 0, pc: 0, v: [[0; 2]; 32], n: false, z: false, c: false, vf: false, tpidr: 0, fpcr: 0, fpsr: 0, excl: 0, seen: [0; 2], fence: 0, stop: None, now: 0, fetch: false, jf: 0, left: 0, tab: 0, mask: 0, base: 0, near: 0, mx: 0, mx0: 0, busy: 0, counts: 0, cmask: 0, careful: false, blocks: 0, halt: false, land: 0, site: 0, tid: 0, yields: 0 } } }
 
 #[inline(always)] pub fn bits(i: u32, hi: u32, lo: u32) -> u32 { i >> lo & ((1u32 << (hi - lo + 1)) - 1) }
 #[inline(always)] pub fn rd(i: u32) -> usize { (i & 31) as usize }
@@ -295,9 +299,30 @@ fn clock(c: &mut Cpu) -> bool {
     if c.stop.is_none() { c.x[0] = 0; }
     true
 }
+fn timeofday(c: &mut Cpu) -> bool {
+    let tv = c.x[0];
+    if tv < 4096 || tv & 7 != 0 || tv >> 47 != 0 { return false; }
+    let Some(f) = (unsafe { WALL }) else { return false };
+    let ns = f();
+    c.st(tv, [ns / 1_000_000_000, (ns % 1_000_000_000) / 1000]);
+    if c.stop.is_none() { c.x[0] = 0; }
+    true
+}
 fn exc(c: &mut Cpu, i: u32) {
     let imm = (i >> 5) as u16;
-    if i == 0xd400_0001 && c.x[8] == 113 && clock(c) { return; }
+    if i == 0xd400_0001 {
+        if c.x[8] == 113 && clock(c) { return; }
+        if c.x[8] == 169 && timeofday(c) { return; }
+        if c.x[8] == 178 && c.tid != 0 { c.x[0] = c.tid as u64; return; }
+        #[cfg(target_arch = "x86_64")]
+        if c.x[8] == 124 && c.tid != 0 && c.yields < 32 && crate::hands::many() && super::jit::me() != 0 {
+            c.yields += 1;
+            c.left = c.left.saturating_sub(256);
+            std::thread::yield_now();
+            c.x[0] = 0;
+            return;
+        }
+    }
     if i >> 21 & 7 == 2 && i & 31 == 0 { if let Some(f) = leaf(imm) { if let Some(v) = f(c) { c.x[0] = v; return; } } }
     c.stop = Some(match (i >> 21 & 7, i & 31) { (0, 1) => Stop::Svc, (1, 0) => Stop::Brk(imm), (2, 0) => Stop::Hle(imm), _ => Stop::Undef(i) });
 }

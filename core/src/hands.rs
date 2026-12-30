@@ -475,24 +475,43 @@ fn turn(vm: &mut Vm, t: &'static mut Thread, k: u8, until: u64) {
     let start = vm.host.now();
     vm.since = start;
     let c = vm.ctx().unwrap();
+    c.cpu.tid = t.id;
     let p = vm.proc();
     let told = &mut unsafe { &mut *(&mut vm.ext.fw as *mut crate::fw::Fw) }.ledger;
     use crate::fw::ledger::{self, ticks};
     let mut calls = 0u32;
+    let mut ystreak = 0u32;
+    let slice = if k == FIRST { 200_000 } else { 500_000 };
     loop {
         if c.sigpend != 0 || vm.exit_code.is_some() || !may(vm, t, c) { home(vm, t); break; }
         // somebody who calls us all the time never gets to the end of what he may compute, and others wait for a hand, too
         calls += 1;
         if calls & 15 == 0 { let now = vm.host.now(); if now - start > TURN || now >= until || k == FIRST && CALL.load(Relaxed) { break; } }
+        c.cpu.yields = 0;
         let from = if told.on { ticks() } else { 0 };
-        let (s, used) = if many() { RUN.fetch_add(1, SeqCst); free(vm, || { let r = spent(0, || c.cpu.run(200_000)); RUN.fetch_sub(1, SeqCst); r }) } else { c.cpu.run(200_000) };
+        let (s, used) = if many() { RUN.fetch_add(1, SeqCst); free(vm, || { let r = spent(0, || c.cpu.run(slice)); RUN.fetch_sub(1, SeqCst); r }) } else { c.cpu.run(slice) };
         // somebody may have collected meanwhile, and called everybody an old one: what this one gets hold of from now on has to be looked at the next time
         t.fresh = true;
         if told.on { told.arm(t.id, from); }
         c.insns += used as u64;
         p.count += used as u64;
         match s {
-            Stop::Budget => { let now = vm.host.now(); if now - start > TURN || now >= until || k == FIRST && CALL.load(Relaxed) { break; } }
+            Stop::Budget => { ystreak = 0; let now = vm.host.now(); if now - start > TURN || now >= until || k == FIRST && CALL.load(Relaxed) { break; } }
+            Stop::Svc if c.cpu.x[8] == 124 => {
+                // sched_yield: avoid double BIG-lock trip and pace busy-spin yield loops (e.g. HttpManager)
+                c.pend = Pend::None;
+                c.cpu.w(0, 0);
+                let now = vm.host.now();
+                let other = k == FIRST || vm.threads.iter().flatten().any(|o| o.id != t.id && o.out && o.on == 0 && !o.dead && !o.held && (o.wait == Wait::None || o.wake_at <= now));
+                if other || now - start > TURN || now >= until { break; }
+                ystreak += 1;
+                if ystreak >= 4 {
+                    t.wake_at = now + 200_000;
+                    t.wait = Wait::Sleep;
+                    break;
+                }
+                free(vm, std::thread::yield_now);
+            }
             Stop::Svc if simple(c.cpu.x[8]) => {
                 let nr = c.cpu.x[8];
                 let a = [c.cpu.x[0], c.cpu.x[1], c.cpu.x[2], c.cpu.x[3], c.cpu.x[4], c.cpu.x[5]];
@@ -502,15 +521,29 @@ fn turn(vm: &mut Vm, t: &'static mut Thread, k: u8, until: u64) {
                 // there is room in a pipe again, or somebody has closed one: others may wait for that
                 if vm.ext.files.stirred { crate::natives::io::wake_io(vm); }
                 match r {
-                    Ok(v) => { if nr != 139 { c.pend = Pend::None; } c.cpu.w(0, v); }
+                    Ok(v) => {
+                        if nr != 139 { c.pend = Pend::None; }
+                        c.cpu.w(0, v);
+                        if matches!(nr, 22 | 72 | 73) && v == 0 {
+                            ystreak += 1;
+                            if ystreak >= 8 {
+                                t.wake_at = vm.host.now() + 200_000;
+                                t.wait = Wait::Sleep;
+                                break;
+                            }
+                        } else {
+                            ystreak = 0;
+                        }
+                    }
                     // a signal that came before it began to wait ends that: the first hand sees to it
-                    Err(Trap::Block(w)) => { c.cpu.pc -= 4; if c.sigpend & !c.sigmask != 0 { home(vm, t); } else { t.wait = w; } break; }
+                    Err(Trap::Block(w)) => { ystreak = 0; c.cpu.pc -= 4; if c.sigpend & !c.sigmask != 0 { home(vm, t); } else { t.wait = w; } break; }
                     // it was done meanwhile (`errand`): ask again
-                    Err(Trap::Yield) => { c.cpu.pc -= 4; break; }
+                    Err(Trap::Yield) => { ystreak = 0; c.cpu.pc -= 4; break; }
                     Err(x) => { c.trap = Some(x); home(vm, t); break; }
                 }
             }
             Stop::Hle(n) if n != 0 && easy(n) => {
+                ystreak = 0;
                 p.hle_calls += 1;
                 #[cfg(feature = "trace")]
                 hle::holders::call(c);
@@ -554,12 +587,13 @@ pub fn others(vm: &mut Vm) {
     if many() { free(vm, std::thread::yield_now); }
 }
 /// System calls that touch nothing but memory, files and the table of threads
-fn simple(nr: u64) -> bool { matches!(nr, 56 | 57 | 62 | 63 | 67 | 79 | 80 | 98 | 101 | 113..=115 | 124 | 135 | 169 | 172 | 178 | 215 | 216 | 222 | 226 | 233) }
+fn simple(nr: u64) -> bool { matches!(nr, 22 | 48 | 56 | 57 | 62 | 63 | 67 | 72 | 73 | 79 | 80 | 98 | 101 | 113..=115 | 124 | 135 | 169 | 172 | 178 | 215 | 216 | 222 | 226 | 233 | 278) }
 /// Functions of ours that do so, by number
 fn easy(n: u16) -> bool {
     static T: std::sync::OnceLock<Vec<bool>> = std::sync::OnceLock::new();
     T.get_or_init(|| {
         const L: &[&str] = &["memcpy", "memmove", "memset", "memcmp", "memchr", "strlen", "strnlen", "strcmp", "strncmp", "strchr", "strrchr", "malloc", "free", "calloc", "realloc", "reallocarray", "memalign", "aligned_alloc", "posix_memalign", "valloc", "pvalloc", "malloc_usable_size",
+            "u_charType_android", "u_hasBinaryProperty_android", "u_getIntPropertyValue_android", "u_isdigit_android", "u_ispunct_android", "u_tolower_android", "u_toupper_android",
             "arc4random", "arc4random_buf", "arc4random_uniform", "getentropy", "__system_property_get", "__system_property_find", "__system_property_read", "__system_property_serial", "__system_property_area_serial", "GetEnv", "ExceptionCheck", "ExceptionClear", "PushLocalFrame", "PopLocalFrame", "DeleteLocalRef", "NewLocalRef", "NewGlobalRef", "DeleteGlobalRef", "IsSameObject", "GetVersion", "GetArrayLength"];
         let mut v = vec![];
         for n in L { if let Some(i) = hle::id(n) { let i = i as usize; if v.len() <= i { v.resize(i + 1, false); } v[i] = true; } }

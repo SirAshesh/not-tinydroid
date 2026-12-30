@@ -524,12 +524,13 @@ fn go(vm: &mut Vm, budget: u32, nudged: bool) -> NRes {
             if let Some(Stop::Svc | Stop::Hle(_)) = c.due.take() { c.cpu.pc -= 4; }
             super::signal::pending(vm, c);
         }
+        if c.cpu.tid == 0 && c.tid != vm.main_tid { c.cpu.tid = c.tid; }
         let from = if told.on { ticks() } else { 0 };
         let (s, used) = if let Some(s) = c.due.take() { (s, 0) } else if crate::hands::many() {
             // somebody who calls us all the time never gets to the end of what he may compute
             if left == 0 { return Err(Trap::Yield); }
             // a short turn: somebody may want something that only the first hand can do, and what computes goes out
-            let n = if c.tied { 40_000 } else if c.hot { 4_000 } else { 30_000 };
+            let n = if c.tied { 100_000 } else if c.hot { 4_000 } else { 30_000 };
             crate::hands::run(vm, || c.cpu.run(n))
         } else if vm.trace & T_STEP == 0 { c.cpu.run(left.min(if cfg!(feature = "trace") && unsafe { hle::holders::on() } { 5_000 } else { 200_000 })) } else {
             // single steps, for breakpoints: TINYDROID_BP="libc.so+0x1234,..."
@@ -554,6 +555,12 @@ fn go(vm: &mut Vm, budget: u32, nudged: bool) -> NRes {
                 let nr = c.cpu.x[8];
                 #[cfg(feature = "trace")]
                 { let n = nr.min(511) as usize; if p.svcs.is_empty() { p.svcs.resize(512, 0); } p.svcs[n] += 1; }
+                if nr == 124 && vm.trace & T_SVC == 0 {
+                    c.pend = Pend::None;
+                    c.cpu.w(0, 0);
+                    if crate::hands::many() { crate::hands::send(vm, c); }
+                    return Err(Trap::Yield);
+                }
                 let a = [c.cpu.x[0], c.cpu.x[1], c.cpu.x[2], c.cpu.x[3], c.cpu.x[4], c.cpu.x[5]];
                 // the kernel believes nothing: an address where nothing is gives an error and no signal. Whoever looks for the way
                 // through the stack of a thread that fell asks for many of them
