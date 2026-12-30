@@ -4,6 +4,13 @@
 //!   tinydroid.exe                                        a window (Windows)
 //!   tinydroid --serve 8080 [--net] [--app a.apk ...]     use it in a browser window
 //!   tinydroid app.apk --script "wait 2000; tap 360 640; shot a.png; mem"     headless
+/// Hint Windows hybrid/dual-GPU drivers (NVIDIA Optimus / AMD Switchable Graphics) to select the discrete GPU.
+#[cfg(windows)]
+#[no_mangle]
+pub static NvOptimusEnablement: u32 = 1;
+#[cfg(windows)]
+#[no_mangle]
+pub static AmdPowerXpressRequestHighPerformance: i32 = 1;
 /// A log that cannot be written (the disk is full, whoever read it is gone) is no reason to end: those of the standard library panic then.
 macro_rules! eprintln { ($($a:tt)*) => {{ use std::io::Write as _; let _ = writeln!(std::io::stderr(), $($a)*); }} }
 macro_rules! println { ($($a:tt)*) => {{ use std::io::Write as _; let _ = writeln!(std::io::stdout(), $($a)*); }} }
@@ -16,6 +23,7 @@ mod adb;
 mod big;
 mod cold;
 mod console;
+mod defaults;
 mod disk;
 mod fonts;
 mod link;
@@ -28,6 +36,7 @@ mod os;
 #[path = "win/mod.rs"]
 mod os;
 mod roam;
+mod sandbox;
 mod serve;
 mod web;
 mod card;
@@ -205,6 +214,8 @@ const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
   --budget MB      give file pages back and pack unused memory above this (default 50)
   --no-pack        never pack memory
   --no-jit         never translate native code of apps, only interpret it (as TINYDROID_JIT=0 does)
+  --sandbox        enable strict OS sandbox (Linux namespaces + seccomp-BPF W^X; Windows strict Job/Mitigations)
+  --no-sandbox     disable default-on process sandbox hardening (for debugging only)
   --safe-writes    caches of apps on the disk instead of in memory, and data goes to the disk when an app asks for it
   --fps N          frames per second: 30, 60, 90, 120 or another number; dynamic: as there is something new, up to 60
   --gl gpu|cpu     who draws OpenGL: the graphics card of this computer or the processor; auto: as it fits
@@ -218,7 +229,7 @@ const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
   --script \"...\"  headless: wait ms; tap x y; swipe x y x y ms; key n; text s; rotate 0|1; shot f.png; mem.
                    What touches or reads an app (tap, swipe, key, text ...) works for apps under development (android:debuggable)
   --log 2..7       least important message to print";
-struct Opt { /* a window of X11 (unix/screen.rs) */ screen: bool, link: Option<String>, speaks: Option<String>, console: bool, #[cfg(windows)] window: bool, #[cfg(windows)] from: isize, #[cfg(windows)] died: Option<String>, #[cfg(windows)] rose: Option<(u32, u32)>, nopack: bool, program: bool, adb: Option<u16>, afds: Option<String>, serve: Option<u16>, fds: Option<String>, proxy: Option<String>, apk: String, apps: Vec<String>, open: Option<String>, age: f64, share: String, script: String, cfg: Config, trace: u32, sys: String, data: String, dex: String, quiet: i32, stats: bool }
+struct Opt { /* a window of X11 (unix/screen.rs) */ screen: bool, link: Option<String>, speaks: Option<String>, console: bool, #[cfg(windows)] window: bool, #[cfg(windows)] from: isize, #[cfg(windows)] died: Option<String>, #[cfg(windows)] rose: Option<(u32, u32)>, nopack: bool, sandbox: sandbox::SandboxMode, program: bool, adb: Option<u16>, afds: Option<String>, serve: Option<u16>, fds: Option<String>, proxy: Option<String>, apk: String, apps: Vec<String>, open: Option<String>, age: f64, share: String, script: String, cfg: Config, trace: u32, sys: String, data: String, dex: String, quiet: i32, stats: bool }
 /// A number behind an option, or the program ends saying which option wanted one: a typo is no panic
 fn num<T: std::str::FromStr>(o: &str, v: &str) -> T { match v.parse() { Ok(n) => n, Err(_) => { eprintln!("{o} wants a number, not {v:?}\n{FIRST}{HELP}"); std::process::exit(2); } } }
 /// The kinds of --trace, by name
@@ -232,7 +243,12 @@ fn main() {
     if std::env::var("TINYDROID_HEAP").is_ok() { prof::begin(); }
     #[cfg(feature = "trace")]
     if std::env::var_os("TINYDROID_USED").is_some() { tinydroid_core::dex::used::ON.store(true, std::sync::atomic::Ordering::Relaxed); }
-    let mut o = Opt { screen: false, link: None, speaks: None, console: false, #[cfg(windows)] window: true, #[cfg(windows)] from: 0, #[cfg(windows)] died: None, #[cfg(windows)] rose: None, nopack: false, program: false, adb: None, afds: None, serve: None, fds: None, proxy: None, apk: String::new(), apps: vec![], open: None, age: 0., share: String::new(), script: "wait 3000; shot /tmp/shot.png; mem".into(), cfg: Config::default(), trace: 0, sys: String::new(), data: String::new(), dex: String::new(), quiet: 4, stats: false };
+    let default_sb = match std::env::var("TINYDROID_SANDBOX").ok().as_deref() {
+        Some("0") => sandbox::SandboxMode::Off,
+        Some("1") => sandbox::SandboxMode::Strict,
+        _ => sandbox::SandboxMode::Default,
+    };
+    let mut o = Opt { screen: false, link: None, speaks: None, console: false, #[cfg(windows)] window: true, #[cfg(windows)] from: 0, #[cfg(windows)] died: None, #[cfg(windows)] rose: None, nopack: false, sandbox: default_sb, program: false, adb: None, afds: None, serve: None, fds: None, proxy: None, apk: String::new(), apps: vec![], open: None, age: 0., share: String::new(), script: "wait 3000; shot /tmp/shot.png; mem".into(), cfg: Config::default(), trace: 0, sys: String::new(), data: String::new(), dex: String::new(), quiet: 4, stats: false };
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let mut raw: Vec<String> = vec![];
@@ -248,6 +264,8 @@ fn main() {
             "--program" => { o.program = true; i -= 1; }
             "--no-pack" => { o.nopack = true; i -= 1; }
             "--no-jit" => { jit = false; i -= 1; }
+            "--sandbox" => { o.sandbox = sandbox::SandboxMode::Strict; i -= 1; }
+            "--no-sandbox" => { o.sandbox = sandbox::SandboxMode::Off; i -= 1; }
             "--safe-writes" => { disk::SAFE.store(true, std::sync::atomic::Ordering::Relaxed); i -= 1; }
             "--adb" => match v.parse() { Ok(p) => o.adb = Some(p), Err(_) => { o.adb = Some(5555); i -= 1; } },
             "--no-adb" => { noadb = true; i -= 1; }
@@ -362,6 +380,23 @@ fn main() {
     #[cfg(windows)]
     if let Some(f) = check { std::process::exit(os::check::run(&o.sys, &o.data, &f)); }
     if o.dex.is_empty() { let own = format!("{}/system/framework/tinydroid.dex", o.sys); o.dex = if std::path::Path::new(&own).exists() { own } else { at("target/tinydroid.dex") }; }
+    match o.sandbox {
+        sandbox::SandboxMode::Off => {}
+        sandbox::SandboxMode::Default => {
+            if let Err(e) = sandbox::enter_default() {
+                eprintln!("sandbox(default): {e}");
+            }
+        }
+        sandbox::SandboxMode::Strict => {
+            let mut sb = sandbox::SandboxOptions::default();
+            sb.system_image_dir = o.sys.clone();
+            sb.app_data_dir = o.data.clone();
+            if let Err(e) = sandbox::enter(&sb) {
+                eprintln!("sandbox: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
     #[cfg(windows)]
     let window = o.window;
     if let Err(e) = run(o, raw) {
@@ -393,7 +428,7 @@ fn chosen(data: &str, line: &str) -> bool { disk::text(format!("{data}/data/syst
 fn stress(m: &mut Machine, data: &str) {
     use tinydroid_core::hands::{allow, When};
     // the others take processors that somebody else may want: not all of them. A clock that only goes while this process works would not know what to say
-    let n = if skipped() != 0 || chosen(data, "cores=1") { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()).min(6) };
+    let n = if skipped() != 0 || chosen(data, "cores=1") { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()).min(8) };
     let (n, w) = match std::env::var("TINYDROID_HANDS") { Ok(v) => (v.trim_end_matches(['!', '+']).parse().unwrap_or(n), if v.ends_with('!') { When::Chance } else if v.ends_with('+') { When::Always } else { When::Needed }), Err(_) => (n, When::Needed) };
     allow(n, w);
     if n > 1 { cold::aside(); }
@@ -465,8 +500,10 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     let page = page.or(screen.map(|s| -> std::rc::Rc<std::cell::RefCell<dyn serve::Front>> { std::rc::Rc::new(std::cell::RefCell::new(s.0)) }));
     let view = match &page { Some(w) => View::Front(w.clone()), #[cfg(windows)] None if o.window => View::Window, None => View::Nowhere };
+    let interactive = !matches!(view, View::Nowhere);
     let host = Box::new(H { data: o.data.clone(), shelf: None, t0, seen: Default::default(), quiet: o.quiet, net: net::Net::new(o.cfg.net, o.proxy.clone()), sound: sound.clone(), view, fonts: Default::default() });
     let mut fs = os::fs::HostFs::new(&o.sys, &o.data);
+    if o.age == 0. && interactive && o.open.is_none() && o.apk.is_empty() && raw.is_empty() { defaults::seed(&o.sys, &o.data); }
     if !o.share.is_empty() { if let Err(e) = fs.share(&o.share) { eprintln!("--share: {e}"); } }
     let mut guest = String::new();
     // files that are there for this run only do not take the place of what is installed

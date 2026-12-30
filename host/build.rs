@@ -18,4 +18,79 @@ fn main() {
     if !own.is_empty() { println!("cargo:rerun-if-changed={own}"); }
     let b = if own.is_empty() { vec![] } else { std::fs::read(&own).expect("TINYDROID_OWN") };
     std::fs::write(format!("{}/own.zip", std::env::var("OUT_DIR").unwrap()), b).unwrap();
+
+    // Optional C++20 sandbox FFI compilation on Linux (`cargo build --features sandbox-ffi`).
+    if std::env::var("CARGO_FEATURE_SANDBOX_FFI").is_ok()
+        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+    {
+        build_sandbox_ffi();
+    }
+}
+
+fn build_sandbox_ffi() {
+    let manifest_dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let sandbox_dir = manifest_dir.parent().unwrap().join("sandbox");
+    let include_dir = sandbox_dir.join("include");
+    let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+
+    let sources = [
+        "src/memory_arena.cpp",
+        "src/syscall_bridge.cpp",
+        "src/signal_bridge.cpp",
+        "src/app_sandbox.cpp",
+        "src/c_api.cpp",
+    ];
+    for h in [
+        "include/td_isolation/types.hpp",
+        "include/td_isolation/memory_arena.hpp",
+        "include/td_isolation/syscall_bridge.hpp",
+        "include/td_isolation/signal_bridge.hpp",
+        "include/td_isolation/app_sandbox.hpp",
+        "include/td_isolation/c_api.h",
+    ] {
+        println!("cargo:rerun-if-changed={}", sandbox_dir.join(h).display());
+    }
+
+    let cxx = std::env::var("CXX").unwrap_or_else(|_| "g++".into());
+    let mut objs = Vec::with_capacity(sources.len());
+    for src in sources {
+        let src_path = sandbox_dir.join(src);
+        println!("cargo:rerun-if-changed={}", src_path.display());
+        let stem = src_path.file_stem().unwrap().to_string_lossy();
+        let obj_path = out_dir.join(format!("td_iso_{stem}.o"));
+        let status = std::process::Command::new(&cxx)
+            .args([
+                "-std=c++20",
+                "-O2",
+                "-D_GNU_SOURCE",
+                "-Wall",
+                "-Wextra",
+                "-fstack-protector-strong",
+                "-D_FORTIFY_SOURCE=2",
+                "-fPIC",
+                "-I",
+            ])
+            .arg(&include_dir)
+            .arg("-c")
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&obj_path)
+            .status()
+            .unwrap_or_else(|e| panic!("failed to invoke C++ compiler `{cxx}` for sandbox-ffi: {e}"));
+        assert!(status.success(), "C++ compilation failed for {}", src_path.display());
+        objs.push(obj_path);
+    }
+
+    let lib_path = out_dir.join("libtd_isolation.a");
+    let status = std::process::Command::new("ar")
+        .arg("rcs")
+        .arg(&lib_path)
+        .args(&objs)
+        .status()
+        .expect("failed to invoke `ar` to archive libtd_isolation.a");
+    assert!(status.success(), "failed to create {}", lib_path.display());
+
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=td_isolation");
+    println!("cargo:rustc-link-lib=stdc++");
 }

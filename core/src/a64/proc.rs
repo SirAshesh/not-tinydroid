@@ -279,7 +279,7 @@ fn image(vm: &mut Vm, path: &str, args: &[String], envs: &[String], at: Option<u
     v.extend(&envs);
     v.push(0);
     // AT_HWCAP: floating point, SIMD, and the optional parts every phone has: AES, PMULL, SHA, CRC32
-    for (k, x) in [(3u64, ph), (4, 56), (5, phn), (6, 4096), (7, ib), (8, 0), (9, at.filter(|_| !alone).unwrap_or(entry)), (11, 10085), (12, 10085), (13, 10085), (14, 10085), (15, plat), (16, 0xfb), (17, 100), (23, 0), (25, rnd), (26, 0), (31, exe), (0, 0)] { v.push(k); v.push(x); }
+    for (k, x) in [(3u64, ph), (4, 56), (5, phn), (6, 4096), (7, ib), (8, 0), (9, at.filter(|_| !alone).unwrap_or(entry)), (11, 10085), (12, 10085), (13, 10085), (14, 10085), (15, plat), (16, GUEST_HWCAP), (17, 100), (23, 0), (25, rnd), (26, 0), (31, exe), (0, 0)] { v.push(k); v.push(x); }
     let sp = (top - v.len() as u64 * 8) & !15;
     for (i, x) in v.iter().enumerate() { w64(sp + i as u64 * 8, *x); }
     let mut cpu = Cpu::default();
@@ -944,12 +944,41 @@ fn clone_thread(vm: &mut Vm, c: &mut Ctx, a: &[u64; 6]) -> NRes {
     vm.called(id);
     Ok(id as u64)
 }
+/// Consistent ARM64 AT_HWCAP advertised across auxv, /proc/self/auxv, and /proc/cpuinfo:
+/// FP | ASIMD | AES | PMULL | SHA1 | SHA2 | CRC32 (matches interpreter/JIT support).
+const GUEST_HWCAP: u64 = 0xfb;
+
 fn stat_out(p: u64, s: &Stat, uid: u32) {
     let b = sl(p, 128);
     b.fill(0);
     let (sec, ns) = ((s.mtime / 1000) as u64, (s.mtime % 1000) as u64 * 1_000_000);
     w64(p, 1); w64(p + 8, s.ino); w32(p + 16, s.mode); w32(p + 20, s.nlink); w32(p + 24, uid); w32(p + 28, uid); w64(p + 32, s.dev()); w64(p + 48, s.size); w32(p + 56, 4096); w64(p + 64, (s.size + 511) / 512);
     for k in 0..3 { w64(p + 72 + k * 16, sec); w64(p + 80 + k * 16, ns); }
+}
+
+/// Writes Linux ARM64 `struct statx` (256 bytes, uapi/linux/stat.h) into guest memory.
+fn statx_out(p: u64, s: &Stat, uid: u32) {
+    let b = sl(p, 256);
+    b.fill(0);
+    let (sec, ns) = ((s.mtime / 1000) as u64, (s.mtime % 1000) as u32 * 1_000_000);
+    let dev = s.dev();
+    w32(p, 0x07ff); // STATX_BASIC_STATS
+    w32(p + 4, 4096); // stx_blksize
+    w32(p + 16, s.nlink);
+    w32(p + 20, uid);
+    w32(p + 24, uid);
+    unsafe { *((p + 28) as usize as *mut u16) = s.mode as u16; }
+    w64(p + 32, s.ino);
+    w64(p + 40, s.size);
+    w64(p + 48, (s.size + 511) / 512);
+    for off in [64u64, 80, 96, 112] {
+        w64(p + off, sec);
+        w32(p + off + 8, ns);
+    }
+    w32(p + 128, ((dev >> 8) & 0xfff) as u32);
+    w32(p + 132, (dev & 0xff) as u32);
+    w32(p + 136, 0);
+    w32(p + 140, 1);
 }
 fn path_at(vm: &mut Vm, dir: i32, p: u64) -> String {
     let s = unsafe { cstr(p) };
@@ -961,9 +990,10 @@ fn made(p: &str) -> bool { ["/proc", "/sys", "/dev"].iter().any(|d| p.strip_pref
 /// What is there. A folder is one because something lies in it; the processors after the first one look like it.
 const MADE: &[&str] = &["/dev/ashmem", "/dev/fd", "/dev/null", "/dev/ptmx", "/dev/random", "/dev/stderr", "/dev/stdin", "/dev/stdout", "/dev/tty", "/dev/urandom", "/dev/zero", "/proc/cpuinfo", "/proc/filesystems", "/proc/loadavg", "/proc/meminfo", "/proc/mounts", "/proc/net/arp",
     "/proc/net/route", "/proc/net/tcp", "/proc/net/tcp6", "/proc/net/unix", "/proc/stat", "/proc/sys/kernel/pid_max", "/proc/sys/kernel/random/boot_id", "/proc/sys/kernel/random/uuid", "/proc/sys/vm/overcommit_memory", "/proc/uptime", "/proc/version",
-    "/proc/self/cgroup", "/proc/self/cmdline", "/proc/self/comm", "/proc/self/exe", "/proc/self/fd", "/proc/self/io", "/proc/self/limits", "/proc/self/maps", "/proc/self/mountinfo", "/proc/self/mounts", "/proc/self/oom_score_adj", "/proc/self/smaps", "/proc/self/stat", "/proc/self/statm", "/proc/self/status", "/proc/self/task",
+    "/proc/self/attr/current", "/proc/self/auxv", "/proc/self/cgroup", "/proc/self/cmdline", "/proc/self/comm", "/proc/self/environ", "/proc/self/exe", "/proc/self/fd", "/proc/self/io", "/proc/self/limits", "/proc/self/maps", "/proc/self/mem", "/proc/self/mountinfo", "/proc/self/mounts", "/proc/self/oom_score_adj", "/proc/self/smaps", "/proc/self/stat", "/proc/self/statm", "/proc/self/status", "/proc/self/task", "/proc/self/wchan",
     "/sys/devices/system/cpu/online", "/sys/devices/system/cpu/possible", "/sys/devices/system/cpu/present", "/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", "/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_min_freq",
-    "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", "/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", "/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq"];
+    "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", "/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", "/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq",
+    "/sys/devices/system/cpu/cpu0/topology/core_id", "/sys/devices/system/cpu/cpu0/topology/physical_package_id", "/sys/devices/system/cpu/cpu0/topology/core_siblings_list", "/sys/devices/system/cpu/cpu0/topology/thread_siblings_list"];
 const CPUS: &str = "/sys/devices/system/cpu";
 fn folder(vm: &mut Vm, p: &str) -> Option<Vec<String>> {
     match p {
@@ -1047,6 +1077,7 @@ pub fn stat_path(vm: &mut Vm, path: &str, follow: bool) -> Result<Stat, i32> {
         // numbers no real file can have: the linker tells libraries apart by them
         let ino = p.bytes().fold(1u64 << 48, |h, c| h.wrapping_mul(31).wrapping_add(c as u64) & 0xffff_ffff | 1 << 48);
         if folder(vm, &p).is_some() { return Ok(Stat { mode: S_DIR | 0o555, size: 0, mtime: 0, ino, nlink: 2 }); }
+        if p == "/proc/self/mem" { return Ok(Stat { mode: S_REG | 0o600, size: 0, mtime: 0, ino, nlink: 1 }); }
         if p.starts_with("/dev/") { return vm.ext.files.stat(&p, follow); }
         return proc_file(vm, &p).map(|_| Stat { mode: S_REG | 0o444, size: 0, mtime: 0, ino, nlink: 1 }).ok_or(2);
     }
@@ -1096,6 +1127,30 @@ fn proc_file(vm: &mut Vm, p: &str) -> Option<Vec<u8>> {
             }
             s.into_bytes()
         }
+        "/proc/self/attr/current" => b"u:r:untrusted_app:s0:c85,c256,c512,c768\0".to_vec(),
+        "/proc/self/wchan" => b"0".to_vec(),
+        "/proc/self/environ" => b"ANDROID_ROOT=/system\0ANDROID_DATA=/data\0ANDROID_STORAGE=/storage\0EXTERNAL_STORAGE=/sdcard\0PATH=/system/bin:/system/xbin\0".to_vec(),
+        "/proc/self/auxv" => {
+            let uid = vm.uid() as u64;
+            let pairs: [(u64, u64); 10] = [
+                (6, 4096),        // AT_PAGESZ
+                (11, uid),        // AT_UID
+                (12, uid),        // AT_EUID
+                (13, uid),        // AT_GID
+                (14, uid),        // AT_EGID
+                (16, GUEST_HWCAP),// AT_HWCAP
+                (17, 100),        // AT_CLKTCK
+                (23, 0),          // AT_SECURE
+                (26, 0),          // AT_HWCAP2
+                (0, 0),           // AT_NULL
+            ];
+            let mut out = Vec::with_capacity(pairs.len() * 16);
+            for (k, v) in pairs {
+                out.extend_from_slice(&k.to_le_bytes());
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        }
         "/proc/self/status" => format!("Name:\t{comm}\nState:\tR (running)\nTgid:\t{me}\nPid:\t{me}\nPPid:\t{of}\nTracerPid:\t0\nUid:\t10085\t10085\t10085\t10085\nGid:\t10085\t10085\t10085\t10085\nFDSize:\t256\nVmPeak:\t{0} kB\nVmSize:\t{0} kB\nVmHWM:\t{1} kB\nVmRSS:\t{1} kB\nThreads:\t{2}\n", rss * 4, rss, vm.threads.iter().flatten().count()).into_bytes(),
         "/proc/self/cmdline" => { let l = &vm.proc().line; if l.is_empty() { format!("{}\0", vm.realms.all.get(vm.realm() as usize).map_or(&vm.ext.fw.pkg, |r| &r.name)).into_bytes() } else { l.iter().map(|a| format!("{a}\0")).collect::<String>().into_bytes() } }
         "/proc/self/comm" => format!("{comm}\n").into_bytes(),
@@ -1123,7 +1178,23 @@ fn proc_file(vm: &mut Vm, p: &str) -> Option<Vec<u8>> {
         "/proc/sys/kernel/random/boot_id" => format!("{}\n", &ASHMEM["/dev/ashmem".len()..]).into_bytes(),
         "/proc/sys/kernel/pid_max" => b"4194304\n".to_vec(),
         "/sys/devices/system/cpu/possible" | "/sys/devices/system/cpu/present" | "/sys/devices/system/cpu/online" => format!("0-{}\n", crate::fw::os::cores(vm) - 1).into_bytes(),
-        p if p.starts_with(CPUS) && MADE.contains(&&*first(vm, p)) => if p.ends_with("min_freq") { b"300000\n".to_vec() } else { b"1800000\n".to_vec() },
+        p if p.starts_with(CPUS) && MADE.contains(&&*first(vm, p)) => {
+            if p.ends_with("min_freq") {
+                b"300000\n".to_vec()
+            } else if p.ends_with("physical_package_id") {
+                b"0\n".to_vec()
+            } else if p.ends_with("core_id") {
+                let id = p.strip_prefix(CPUS).and_then(|r| r.strip_prefix("/cpu")).and_then(|r| r.split('/').next()).and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+                format!("{id}\n").into_bytes()
+            } else if p.ends_with("core_siblings_list") {
+                format!("0-{}\n", crate::fw::os::cores(vm).saturating_sub(1)).into_bytes()
+            } else if p.ends_with("thread_siblings_list") {
+                let id = p.strip_prefix(CPUS).and_then(|r| r.strip_prefix("/cpu")).and_then(|r| r.split('/').next()).and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+                format!("{id}\n").into_bytes()
+            } else {
+                b"1800000\n".to_vec()
+            }
+        }
         _ => return None,
     })
 }
@@ -1180,6 +1251,7 @@ fn open_at(vm: &mut Vm, path: &str, flags: i32, mode: u32) -> Result<i32, i32> {
         // a pipe has no path: the same one once more, which is how a shell hands over what another program says (`<(…)`)
         if let Some(f) = numbered(path) { let f = vm.ext.files.get(f).map_err(|_| 2)?; return Ok(vm.ext.files.add_fd(f)); }
         if path == "/proc/self/exe" { let e = running(vm); return vm.ext.files.open(&e, flags, mode); }
+        if path == "/proc/self/mem" { return Ok(vm.ext.files.add(OpenFile { kind: FKind::GuestMem, pos: 0, flags, path: path.into() })); }
         if folder(vm, path).is_some() { return if flags & 3 != 0 { Err(21) } else { Ok(vm.ext.files.add(OpenFile { kind: FKind::Dir, pos: 0, flags, path: path.into() })) }; }
         // (since Android 10: those who ask the library do not notice)
         if path == "/dev/ashmem" && vm.ext.fw.target > 28 { return Err(13); }
@@ -1274,6 +1346,64 @@ fn deadline(vm: &Vm, c: &Ctx, ms: i64) -> u64 { if let Pend::Until(t) = c.pend {
 /// A struct timespec in ns; one that is too long is for ever
 pub fn span(p: u64) -> u64 { r64(p).saturating_mul(1_000_000_000).saturating_add(r64(p + 8)) }
 
+/// Verifies that `[addr, addr + len)` is strictly within guest-mapped VMAs (never host translator
+/// memory or JIT cache) and satisfies logical guest read (`prot & 1`) or write (`prot & 2`) rights.
+fn guest_vma_range_ok(maps: &[Map], stack: (u64, u64), addr: u64, len: usize, write: bool) -> bool {
+    if len == 0 { return true; }
+    let Some(end) = addr.checked_add(len as u64) else { return false; };
+    if addr < 4096 || (end >> 47) != 0 { return false; }
+    let need = if write { 2 } else { 1 };
+    let mut cur = addr;
+    // Fast-path: check main guest stack.
+    if stack.1 > stack.0 && cur >= stack.0 && end <= stack.1 {
+        return true;
+    }
+    // Cover [addr, end) across guest VMAs without relying on unsorted order.
+    while cur < end {
+        let mut next = None;
+        if stack.1 > stack.0 && cur >= stack.0 && cur < stack.1 {
+            next = Some(stack.1.min(end));
+        }
+        for &(lo, hi, _, _, prot, _) in maps {
+            let hi_aligned = (hi.saturating_add(4095)) & !4095;
+            if cur >= lo && cur < hi_aligned && (prot & need) == need {
+                let reach = hi_aligned.min(end);
+                next = Some(next.map_or(reach, |n: u64| n.max(reach)));
+            }
+        }
+        match next {
+            Some(n) if n > cur => cur = n,
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn guest_mem_access(vm: &mut Vm, fd: i32, buf: u64, len: u64, at: Option<u64>, write: bool) -> Option<i64> {
+    let f = vm.ext.files.get(fd).ok()?;
+    if !matches!(f.borrow().kind, FKind::GuestMem) { return None; }
+    let n = len.min(1 << 24) as usize; // Cap single virtual /proc/self/mem transfer at 16 MiB
+    let off = at.unwrap_or_else(|| f.borrow().pos);
+    if n == 0 { return Some(0); }
+    let maps = &vm.proc().maps;
+    let stack = vm.proc().stack;
+    // Both target address (`off`) and caller buffer (`buf`) must reside strictly in guest memory.
+    let target_ok = guest_vma_range_ok(maps, stack, off, n, write)
+        && vm.ext.files.fs.mapped(off, n);
+    let buf_ok = guest_vma_range_ok(maps, stack, buf, n, !write)
+        && vm.ext.files.fs.mapped(buf, n);
+    if !target_ok || !buf_ok { return Some(-5); } // -EIO
+    unsafe {
+        if write {
+            std::ptr::copy(buf as usize as *const u8, off as usize as *mut u8, n);
+        } else {
+            std::ptr::copy(off as usize as *const u8, buf as usize as *mut u8, n);
+        }
+    }
+    if at.is_none() { f.borrow_mut().pos = off.saturating_add(n as u64); }
+    Some(n as i64)
+}
+
 fn syscall(vm: &mut Vm, c: &mut Ctx, nr: u64, mut a: [u64; 6]) -> NRes {
     let uid = vm.uid();
     if vm.trace & T_SVC != 0 && nr == 222 && a[1] >= 1 << 19 && a[2] != 0 { let r = report(vm, c, &Stop::Svc); let j = vm.stack(); vm.log(3, "mmap", &format!("{} KiB {r}{j}", a[1] >> 10)); }
@@ -1286,6 +1416,7 @@ fn syscall(vm: &mut Vm, c: &mut Ctx, nr: u64, mut a: [u64; 6]) -> NRes {
         98 => return futex(vm, c, &a),
         220 => return clone_thread(vm, c, &a),
         63 | 67 => {
+            if let Some(n) = guest_mem_access(vm, fd, a[1], a[2], if nr == 67 { Some(a[3]) } else { None }, false) { ok!(n); }
             // a timer looks at the clock of the files
             vm.ext.files.now = vm.host.now();
             let v = vm as *mut Vm;
@@ -1299,6 +1430,7 @@ fn syscall(vm: &mut Vm, c: &mut Ctx, nr: u64, mut a: [u64; 6]) -> NRes {
             }
         }
         64 | 68 => {
+            if let Some(n) = guest_mem_access(vm, fd, a[1], a[2], if nr == 68 { Some(a[3]) } else { None }, true) { ok!(n); }
             let f = match vm.ext.files.get(fd) { Ok(f) => f, Err(x) => ok!(-x) };
             let k = { let f = f.borrow(); match &f.kind { FKind::Log(p) => Some(Err(*p)), FKind::Net(h) => Some(Ok(*h)), _ => None } };
             match k {
@@ -1539,14 +1671,41 @@ fn syscall(vm: &mut Vm, c: &mut Ctx, nr: u64, mut a: [u64; 6]) -> NRes {
             if sig < 65 && super::signal::send(vm, c.tid, to, sig as u32) { ok!(0) }
             // (abort of a program that is alone says more, below)
             if super::child::lone(vm) && sig == 9 || super::child::others(vm) && matches!(sig, 6 | 9) { return super::child::exit(vm, c, Some(-(sig as i32))); }
-            if sig == 9 || sig == 15 { vm.proc().fell = sig as i32; return Err(Trap::Exit(128 + sig as i32)); }
+            if sig == 9 || sig == 15 {
+                let r = super::trap::catch(|| report(vm, c, &Stop::Svc)).unwrap_or_default();
+                if !r.is_empty() { vm.log(5, "native", &format!("fatal signal {sig} from thread '{}' (tid {}): {r}", c.name, c.tid)); }
+                vm.proc().fell = sig as i32;
+                return Err(Trap::Exit(128 + sig as i32));
+            }
             if sig == 6 { return Err(die(vm, c, "native code called abort()", &Stop::Svc)); }
             0
         }
         132 => { if a[1] != 0 { w64(a[1], c.altstack.0); w32(a[1] + 8, if c.altstack.1 == 0 { 2 } else { 0 }); w64(a[1] + 16, c.altstack.1); } if a[0] != 0 { c.altstack = (r64(a[0]), r64(a[0] + 16)); } 0 }
-        134 => { let (k, p) = (super::signal::key(vm, a[0] as u32), vm.proc()); let old = p.sigs.get(&k).copied().unwrap_or([0; 4]); // the linker sets up a handler that hands crashes to a daemon, which is not here
-            if a[1] != 0 && !(p.linker.0..p.linker.1).contains(&c.cpu.pc) { let h = r64(a[1]); p.sigs.insert(k, [h, r64(a[1] + 8), r64(a[1] + 16), r64(a[1] + 24)]); if h == 1 || h == 0 && matches!(a[0], 17 | 18 | 23 | 28) { super::signal::forget(vm, a[0] as u32); } } if a[2] != 0 { for k in 0..4 { w64(a[2] + k as u64 * 8, old[k]); } } 0 }
-        135 => { if a[2] != 0 { w64(a[2], c.sigmask); } if a[1] != 0 { let m = r64(a[1]); c.sigmask = match a[0] { 0 => c.sigmask | m, 1 => c.sigmask & !m, _ => m }; } 0 }
+        134 => {
+            let sig = a[0] as u32;
+            // Reject invalid signal numbers, uncatchable SIGKILL/SIGSTOP, and wrong sigsetsize.
+            if sig == 0 || sig > 64 || sig == 9 || sig == 19 || a[3] != 8 { ok!(-22); }
+            let (k, p) = (super::signal::key(vm, sig), vm.proc());
+            let old = p.sigs.get(&k).copied().unwrap_or([0; 4]); // the linker sets up a handler that hands crashes to a daemon, which is not here
+            if a[1] != 0 && !(p.linker.0..p.linker.1).contains(&c.cpu.pc) {
+                let h = r64(a[1]);
+                let unmaskable = (1u64 << (9 - 1)) | (1u64 << (19 - 1));
+                p.sigs.insert(k, [h, r64(a[1] + 8), r64(a[1] + 16), r64(a[1] + 24) & !unmaskable]);
+                if h == 1 || h == 0 && matches!(sig, 17 | 18 | 23 | 28) { super::signal::forget(vm, sig); }
+            }
+            if a[2] != 0 { for k in 0..4 { w64(a[2] + k as u64 * 8, old[k]); } }
+            0
+        }
+        135 => {
+            if a[3] != 8 { ok!(-22); }
+            let unmaskable = (1u64 << (9 - 1)) | (1u64 << (19 - 1));
+            if a[2] != 0 { w64(a[2], c.sigmask); }
+            if a[1] != 0 {
+                let m = r64(a[1]) & !unmaskable;
+                c.sigmask = match a[0] { 0 => c.sigmask | m, 1 => c.sigmask & !m, 2 => m, _ => ok!(-22) };
+            }
+            0
+        }
         136 => { w64(a[0], c.sigpend & c.sigmask); 0 }
         137 if a[0] != 0 && c.sigpend & r64(a[0]) != 0 => return super::signal::wait(vm, c, a[0], a[1], 0),
         102 => return super::timer::alarm(vm, a[0], 0, a[1]), 103 => return super::timer::alarm(vm, a[0], a[1], a[2]),
@@ -1562,7 +1721,37 @@ fn syscall(vm: &mut Vm, c: &mut Ctx, nr: u64, mut a: [u64; 6]) -> NRes {
         214 => 0,
         278 => { vm.host.random(sl(a[0], a[1])); a[1] as i64 }
         279 => { let r = vm.ext.files.memfd(&unsafe { cstr(a[0]) }, a[1] as u32); rr!(r) }
-        270 => { let mut n = 0u64; let (mut li, mut ri) = (0, 0); let (mut lo, mut ro) = (0u64, 0u64); while li < a[2] && ri < a[4] { let (lp, ll) = (r64(a[1] + li * 16), r64(a[1] + li * 16 + 8)); let (rp, rl) = (r64(a[3] + ri * 16), r64(a[3] + ri * 16 + 8)); let k = (ll - lo).min(rl - ro); if k > 0 { if !vm.ext.files.fs.mapped(rp + ro, k as usize) { if n == 0 { ok!(-14) } break; } unsafe { std::ptr::copy(rp.wrapping_add(ro) as usize as *const u8, (lp + lo) as usize as *mut u8, k as usize); } } lo += k; ro += k; n += k; if lo == ll { li += 1; lo = 0; } if ro == rl { ri += 1; ro = 0; } } n as i64 }
+        270 => {
+            // process_vm_readv: restrict strictly to the guest's own PID and validated guest VMAs.
+            let target_pid = a[0] as u32;
+            if target_pid != super::child::me(vm) && vm.realms.of(target_pid).is_none() { ok!(-1); }
+            let mut n = 0u64;
+            let (mut li, mut ri) = (0, 0);
+            let (mut lo, mut ro) = (0u64, 0u64);
+            while li < a[2] && ri < a[4] {
+                let (lp, ll) = (r64(a[1] + li * 16), r64(a[1] + li * 16 + 8));
+                let (rp, rl) = (r64(a[3] + ri * 16), r64(a[3] + ri * 16 + 8));
+                let k = (ll - lo).min(rl - ro);
+                if k > 0 {
+                    let (Some(src), Some(dst)) = (rp.checked_add(ro), lp.checked_add(lo)) else { if n == 0 { ok!(-14) } break; };
+                    let maps = &vm.proc().maps;
+                    let stack = vm.proc().stack;
+                    if !guest_vma_range_ok(maps, stack, src, k as usize, false)
+                        || !guest_vma_range_ok(maps, stack, dst, k as usize, true)
+                        || !vm.ext.files.fs.mapped(src, k as usize)
+                        || !vm.ext.files.fs.mapped(dst, k as usize)
+                    {
+                        if n == 0 { ok!(-14) }
+                        break;
+                    }
+                    unsafe { std::ptr::copy(src as usize as *const u8, dst as usize as *mut u8, k as usize); }
+                }
+                lo += k; ro += k; n += k;
+                if lo == ll { li += 1; lo = 0; }
+                if ro == rl { ri += 1; ro = 0; }
+            }
+            n as i64
+        }
         90 => { if a[1] != 0 { sl(a[1], 24).fill(0); } 0 }
         117 => 0,
         198 if a[0] == 1 => vm.ext.files.unix(a[1] as i32 & O_NONBLOCK | 2) as i64,
@@ -1647,7 +1836,57 @@ fn syscall(vm: &mut Vm, c: &mut Ctx, nr: u64, mut a: [u64; 6]) -> NRes {
         5..=7 => -95, 14..=16 => -61, 11..=13 => 0,
         super::signal::FALL..=1064 => { let sig = (nr - super::signal::FALL) as i32; if super::child::lone(vm) || super::child::others(vm) { return super::child::exit(vm, c, Some(-sig)); } vm.proc().fell = sig; return Err(Trap::Exit(128 + sig)); }
         221 if !vm.proc().exe.is_empty() => return super::child::turn(vm, c, &a),
-        260 => return super::child::wait4(vm, c, &a), 95 => return super::child::waitid(vm, c, &a), 37 => -1, 291 => ENOSYS, 281 | 221 => -13,
+        // membarrier(2): used by modern ART/Bionic/game engines for lock-free RCU/GC synchronization.
+        283 => {
+            const MEMBARRIER_CMD_QUERY: u64 = 0;
+            const SUPPORTED: u64 = 0x1 | 0x8 | 0x10; // GLOBAL | PRIVATE_EXPEDITED | REGISTER_PRIVATE_EXPEDITED
+            if a[1] != 0 {
+                -22
+            } else if a[0] == MEMBARRIER_CMD_QUERY {
+                SUPPORTED as i64
+            } else if (a[0] & SUPPORTED) == a[0] && a[0].is_power_of_two() {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                0
+            } else {
+                -22
+            }
+        }
+        // statx(dirfd, pathname, flags, mask, statxbuf)
+        291 => {
+            if a[4] == 0 { ok!(-14); }
+            let empty = a[2] & 0x1000 != 0 && a[1] != 0 && unsafe { *(a[1] as usize as *const u8) } == 0 && fd >= 0;
+            let res = if empty {
+                vm.ext.files.fstat(fd)
+            } else {
+                let p = path_at(vm, fd, a[1]);
+                stat_path(vm, &p, a[2] & 0x100 == 0)
+            };
+            match res {
+                Ok(s) => { statx_out(a[4], &s, uid); 0 }
+                Err(x) => -(x as i64),
+            }
+        }
+        // close_range(first, last, flags)
+        436 => {
+            let (first, last, flags) = (a[0] as u32, a[1] as u32, a[2] as u32);
+            if first > last || (flags & !0x6) != 0 { ok!(-22); }
+            let cap = vm.ext.files.fds.len().min((last as usize).saturating_add(1));
+            for f in (first as usize)..cap {
+                if flags & 0x4 != 0 {
+                    vm.proc().ends.insert(f as i32);
+                } else {
+                    let _ = close(vm, f as i32);
+                }
+            }
+            0
+        }
+        // faccessat2(dirfd, pathname, mode, flags)
+        439 => {
+            if (a[3] & !0x300) != 0 { ok!(-22); }
+            let p = path_at(vm, fd, a[1]);
+            e(may(vm, &p, a[2] as i32).map(|_| 0))
+        }
+        260 => return super::child::wait4(vm, c, &a), 95 => return super::child::waitid(vm, c, &a), 37 => -1, 281 | 221 => -13,
         45 => { let p = path_at(vm, -100, a[0]); match soon!(open_path(vm, &p, 1, 0)) { Ok(f) => { let r = syscall(vm, c, 46, [f as u64, a[1], 0, 0, 0, 0]); let _ = close(vm, f); return r; } Err(x) => -(x as i64) } } 157 => 4321, 241 => ENOSYS, 277 => -22, 434..=450 => ENOSYS,
         _ => { vm.log(5, "native", &format!("syscall {nr} is not implemented")); ENOSYS }
     };
@@ -1761,3 +2000,31 @@ fn connect(vm: &mut Vm, c: &mut Ctx, fd: i32, p: u64, _n: u64) -> NRes {
 /// Name -> bytes for the files that the native side needs under /system.
 pub fn stub_files(vm: &mut Vm, libs: Vec<(String, Vec<u8>)>) { for (n, b) in libs { vm.ext.files.synth.insert(n, std::rc::Rc::new(b)); } }
 pub fn exe(ready: &[u8]) -> Vec<u8> { elfw::build(None, &["libc.so", "libdl.so", "libm.so", "liblog.so", "libstdc++.so"], &[], ready, &[], Some("/system/bin/linker64")) }
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::*;
+
+    #[test]
+    fn guest_vma_bounds_and_permissions() {
+        let maps: Vec<Map> = vec![
+            (0x1000_0000, 0x1000_4000, "/system/lib64/libc.so".into(), 0, 5, 0), // r-x
+            (0x1000_4000, 0x1000_8000, "[heap]".into(), 0, 3, 0),               // rw-
+        ];
+        let stack = (0x2000_0000, 0x2001_0000);
+
+        // Reading guest r-x and rw- segments is allowed, including across contiguous readable segments.
+        assert!(guest_vma_range_ok(&maps, stack, 0x1000_0000, 0x4000, false));
+        assert!(guest_vma_range_ok(&maps, stack, 0x1000_3000, 0x2000, false));
+        // Writing to r-x libc segment is strictly rejected.
+        assert!(!guest_vma_range_ok(&maps, stack, 0x1000_0000, 16, true));
+        assert!(!guest_vma_range_ok(&maps, stack, 0x1000_3000, 0x2000, true));
+        // Writing to rw- heap and stack is allowed.
+        assert!(guest_vma_range_ok(&maps, stack, 0x1000_4000, 0x1000, true));
+        assert!(guest_vma_range_ok(&maps, stack, 0x2000_8000, 64, true));
+        // Host/unmapped addresses and integer overflow wraparound are strictly rejected.
+        assert!(!guest_vma_range_ok(&maps, stack, 0x7fff_0000_0000, 64, false));
+        assert!(!guest_vma_range_ok(&maps, stack, u64::MAX - 16, 64, false));
+        assert!(!guest_vma_range_ok(&maps, stack, 0, 16, false));
+    }
+}

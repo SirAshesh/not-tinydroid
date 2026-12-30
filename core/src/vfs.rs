@@ -643,6 +643,8 @@ pub enum FKind {
     /// An end of a terminal
     Pty(crate::pty::End),
     Mem(Rc<Mem>),
+    /// Virtual `/proc/self/mem`: strictly bounded to guest VMAs (never exposes host memory).
+    GuestMem,
 }
 /// Shared memory. It lies in a file without a name, `h`, and what may be done with it is said here. `dev`: it comes from /dev/ashmem and has rights, `prot`, that can only become
 /// fewer; else it comes from memfd_create and has seals.
@@ -1130,7 +1132,7 @@ impl Files {
         let f = self.get(fd)?;
         self.fds[fd as usize] = None;
         if !self.own.is_empty() { self.own.retain(|x| x.0 != fd); }
-        if !self.flocks.is_empty() || !matches!(f.borrow().kind, FKind::File(_) | FKind::Dir | FKind::Bytes(_) | FKind::Mem(_)) { self.stirred = true; }
+        if !self.flocks.is_empty() || !matches!(f.borrow().kind, FKind::File(_) | FKind::Dir | FKind::Bytes(_) | FKind::Mem(_) | FKind::GuestMem) { self.stirred = true; }
         self.end(f, false);
         if !self.gifts.is_empty() { self.stale(); }
         Ok(())
@@ -1331,6 +1333,7 @@ impl Files {
             FKind::Made(m) => Stat { mode: S_REG | 0o600, size: m.size.get(), mtime: 0, ino: Rc::as_ptr(m) as *const u8 as u64 >> 3, nlink: 1 },
             FKind::Net(_) | FKind::Unix(_) => Stat { mode: 0o140777, size: 0, mtime: 0, ino: 9, nlink: 1 },
             FKind::Mem(m) if !m.dev => Stat { mode: S_REG | 0o777, nlink: 0, ..self.fs.fstat(m.h)? },
+            FKind::GuestMem => Stat { mode: S_REG | 0o600, size: 0, mtime: 0, ino: (1u64 << 48) | 0x4d45, nlink: 1 },
             // (what is neither a file nor a device is of no kind)
             FKind::Event(_) | FKind::Epoll(_) | FKind::Timer(..) | FKind::Ear(_) => Stat { mode: 0o600, size: 0, mtime: 0, ino: 5, nlink: 1 },
             FKind::Pty(e) => Stat { mode: S_CHR | 0o666, size: 0, mtime: 0, ino: if e.master { 0x502 } else { 0x8800 + e.p.n as u64 }, nlink: 1 },

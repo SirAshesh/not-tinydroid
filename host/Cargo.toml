@@ -8,6 +8,8 @@ license = "PolyForm-Noncommercial-1.0.0"
 default = ["trace"]
 trace = ["tinydroid-core/trace"]
 lazy = ["tinydroid-core/lazy"]
+# Compiles and links the C++20 Linux isolation/sandbox library in `../sandbox/` via FFI.
+sandbox-ffi = []
 
 [dependencies]
 tinydroid-core = { path = "../core", default-features = false }
