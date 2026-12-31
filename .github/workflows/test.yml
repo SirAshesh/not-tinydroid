@@ -51,7 +51,7 @@ jobs:
           DISPLAY=:77 WINEPREFIX=$HOME/wine WINEDEBUG=-all WINEDLLOVERRIDES=mscoree=,mshtml= wineboot -i > /dev/null 2>&1
       - run: bash tests/all.sh ${{ matrix.groups }}
       - if: failure()
-        run: grep -a FAILED target/tests/*.log; tail -n 40 target/tests/*.log
+        run: grep -aE 'FAILED|fork-child|a child fell' target/tests/*.log; tail -n 40 target/tests/*.log
 
   windows:
     if: ${{ !github.event.repository.private }}

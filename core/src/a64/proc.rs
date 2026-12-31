@@ -2254,8 +2254,9 @@ fn syscall(vm: &mut Vm, c: &mut Ctx, nr: u64, mut a: [u64; 6]) -> NRes {
         132 => { if a[1] != 0 { w64(a[1], c.altstack.0); w32(a[1] + 8, if c.altstack.1 == 0 { 2 } else { 0 }); w64(a[1] + 16, c.altstack.1); } if a[0] != 0 { c.altstack = (r64(a[0]), r64(a[0] + 16)); } 0 }
         134 => {
             let sig = a[0] as u32;
-            // Reject invalid signal numbers, uncatchable SIGKILL/SIGSTOP, and wrong sigsetsize.
-            if sig == 0 || sig > 64 || sig == 9 || sig == 19 || a[3] != 8 { ok!(-22); }
+            // Reject invalid signal numbers, wrong sigsetsize, and setting handlers for uncatchable SIGKILL/SIGSTOP
+            // (querying oldact with act == NULL for SIGKILL/SIGSTOP is allowed by Linux and used by bionic posix_spawn).
+            if sig == 0 || sig > 64 || (a[1] != 0 && (sig == 9 || sig == 19)) || a[3] != 8 { ok!(-22); }
             let (k, p) = (super::signal::key(vm, sig), vm.proc());
             let old = p.sigs.get(&k).copied().unwrap_or([0; 4]); // the linker sets up a handler that hands crashes to a daemon, which is not here
             if a[1] != 0 && !(p.linker.0..p.linker.1).contains(&c.cpu.pc) {
