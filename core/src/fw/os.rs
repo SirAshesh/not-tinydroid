@@ -302,7 +302,16 @@ pub fn game(vm: &mut Vm, on: bool) {
 }
 /// Processors that apps see. They make as many threads, each with buffers and a stack of its own, but one thread runs them
 /// all: two are enough to share work, more would only cost memory. Games compute in several threads because they expect to.
-pub fn cores(vm: &Vm) -> u32 { if vm.ext.fw.game { 4 } else { prop(vm, "tinydroid.cores").and_then(|v| v.parse().ok()).unwrap_or(2).clamp(1, 7) } }
+pub fn cores(vm: &Vm) -> u32 {
+    if let Some(n) = prop(vm, "tinydroid.cores").and_then(|v| v.parse::<u32>().ok()) {
+        return n.clamp(1, 8);
+    }
+    if vm.ext.fw.game {
+        std::thread::available_parallelism().map_or(4, |n| (n.get() as u32).clamp(4, 8))
+    } else {
+        2
+    }
+}
 fn prop(vm: &Vm, k: &str) -> Option<String> { vm.props.iter().find(|p| p.0 == k).map(|p| p.1.clone()) }
 pub fn set_prop(vm: &mut Vm, k: &str, v: &str) { match vm.props.iter_mut().find(|p| p.0 == k) { Some(p) => p.1 = v.into(), None => vm.props.push((k.into(), v.into())) } }
 /// What somebody has set himself, for the processes that follow: "name=value", each with a zero after it.
@@ -349,6 +358,30 @@ fn vault(vm: &mut Vm, a: A) -> NRes {
     Ok(match r { Some(b) => vm.arr_bytes(&b) as u64, None => 0 })
 }
 
+/// Resolves a calling UID to its Realm PID when no explicit PID was recorded.
+fn pid_for_uid(vm: &Vm, uid: u32) -> u32 {
+    if let Some(r) = vm.realms.all.iter().find(|r| !r.over && r.uid == uid) {
+        r.pid
+    } else if uid == vm.ext.uid() {
+        crate::realm::APP
+    } else {
+        vm.pid()
+    }
+}
+
+/// Active Binder calling identity `(uid, pid)` for the current thread.
+fn calling_identity(vm: &Vm) -> (u32, u32) {
+    let t = vm.t().id;
+    match vm.ext.fw.callers.iter().find(|x| x.0 == t) {
+        Some(&(_, uid, pid)) => {
+            let uid = uid as u32;
+            let pid = if pid != 0 { pid as u32 } else { pid_for_uid(vm, uid) };
+            (uid, pid)
+        }
+        None => (vm.uid(), vm.pid()),
+    }
+}
+
 pub fn register(n: &mut Nats) {
     n.class("Ltinydroid/Accounts;");
     n.n("vault", vault);
@@ -356,7 +389,8 @@ pub fn register(n: &mut Nats) {
     n.n("implement", implement);
     n.n("id", |vm, a| { let w = vm.str_get(a.r(0)); let s = id(vm, &w); Ok(vm.str_new(&s) as u64) });
     n.n("screen", |vm, _| match super::view::grab(vm) { Some(p) => { let v: Vec<i32> = p.iter().map(|c| (c & 0xff00_ff00 | (c & 0xff) << 16 | c >> 16 & 0xff) as i32).collect(); Ok(vm.arr_ints(&v) as u64) } None => Ok(0) });
-    n.n("caller", |vm, a| { let t = vm.t().id; let l = &mut vm.ext.fw.callers; l.retain(|x| x.0 != t); if a.i(0) != 0 { l.push((t, a.i(0))); } Ok(0) });
+    n.n("caller(I)V", |vm, a| { let t = vm.t().id; let l = &mut vm.ext.fw.callers; l.retain(|x| x.0 != t); if a.i(0) != 0 { l.push((t, a.i(0), 0)); } Ok(0) });
+    n.n("caller(II)V", |vm, a| { let t = vm.t().id; let l = &mut vm.ext.fw.callers; l.retain(|x| x.0 != t); if a.i(0) != 0 || a.i(1) != 0 { l.push((t, a.i(0), a.i(1))); } Ok(0) });
     n.n("memory", |vm, _| { let (r, p) = vm.host.rss_kb(); let p = match vm.host.shown() { (0, _) => p, own => own.0 }; Ok(vm.arr_longs(&[r as i64, p as i64, (vm.heap.used_bytes() >> 10) as i64, vm.nloaded as i64]) as u64) });
     // a parcel that goes to a file: its live objects are taken out, each leaves its place in the list there
     n.n("seal", |vm, a| {
@@ -580,14 +614,35 @@ pub fn register(n: &mut Nats) {
 
     // ---- Binder ----
     n.class("Landroid/os/Binder;");
-    n.n("getCallingPid", |vm, _| Ok(vm.pid() as u64));
-    n.n("getCallingUid", |vm, _| { let t = vm.t().id; Ok(vm.ext.fw.callers.iter().find(|x| x.0 == t).map_or(vm.uid(), |x| x.1 as _) as u64) });
-    n.n("isHandlingTransaction", |_, _| Ok(0));
+    n.n("getCallingPid", |vm, _| Ok(calling_identity(vm).1 as u64));
+    n.n("getCallingUid", |vm, _| Ok(calling_identity(vm).0 as u64));
+    n.n("isHandlingTransaction", |vm, _| {
+        let t = vm.t().id;
+        Ok(vm.ext.fw.callers.iter().any(|x| x.0 == t) as u64)
+    });
     // (not null, and where it is at home)
     n.n("getNativeBBinderHolder", |vm, _| Ok(vm.t().realm as u64 + 1));
     n.n("getFinalizer", |_, _| Ok(0));
     n.n("getNativeFinalizer", |_, _| Ok(0));
-    for s in ["clearCallingIdentity", "restoreCallingIdentity", "clearCallingWorkSource", "restoreCallingWorkSource", "setCallingWorkSourceUid", "getThreadStrictModePolicy", "setThreadStrictModePolicy", "flushPendingCommands", "blockUntilThreadAvailable", "markVintfStability", "setExtension", "getExtension"] { n.n(s, |_, _| Ok(0)); }
+    n.n("clearCallingIdentity", |vm, _| {
+        let (uid, pid) = calling_identity(vm);
+        let t = vm.t().id;
+        vm.ext.fw.callers.retain(|x| x.0 != t);
+        Ok(((uid as u64) << 32) | (pid as u64))
+    });
+    n.n("restoreCallingIdentity", |vm, a| {
+        let token = a.j(0) as u64;
+        let uid = (token >> 32) as u32;
+        let pid = (token & 0xffff_ffff) as u32;
+        let (t, my_uid, my_pid) = (vm.t().id, vm.uid(), vm.pid());
+        let l = &mut vm.ext.fw.callers;
+        l.retain(|x| x.0 != t);
+        if uid != 0 && (uid != my_uid || pid != my_pid) {
+            l.push((t, uid as i32, pid as i32));
+        }
+        Ok(0)
+    });
+    for s in ["clearCallingWorkSource", "restoreCallingWorkSource", "setCallingWorkSourceUid", "getThreadStrictModePolicy", "setThreadStrictModePolicy", "flushPendingCommands", "blockUntilThreadAvailable", "markVintfStability", "setExtension", "getExtension"] { n.n(s, |_, _| Ok(0)); }
     n.n("getCallingWorkSourceUid", |_, _| Ok(u32::MAX as u64));
     n.class("Lcom/android/internal/os/BinderInternal;");
     for s in ["disableBackgroundScheduling", "setMaxThreads", "handleGc", "joinThreadPool", "nSetBinderProxyCountEnabled", "nSetBinderProxyCountWatermarks", "nGetBinderProxyCount", "getContextObject"] { n.n(s, |_, _| Ok(0)); }

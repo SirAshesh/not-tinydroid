@@ -42,8 +42,8 @@ pub fn goal(a: &mut Asm, far: u64) {
     a.jcc(NE, far);
     a.jmp_r(idx(RDX, RCX, 2, 8));
 }
-/// Bits of an address that say where it is in the table of the goals looked for last
-pub const NEAR: i32 = 0x1ffc;
+/// Bits of an address that say where it is in the table of the goals looked for last (8192 slots = 128 KiB)
+pub const NEAR: i32 = 0x7ffc;
 /// Code that is there once: where it starts.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Stubs { pub enter: u64, pub leave: u64, pub miss: u64, pub intp: u64, pub brk: u64, pub disp: u64, pub far: u64, pub fsave: u64, pub fsaver: u64, pub slow: u64, pub pool: u64 }
@@ -1397,14 +1397,14 @@ impl Gen {
                 self.vzero(0);
                 for k in 0..4 { self.trap(); self.vmovu_store(at(RCX, k * 16), 0); }
             } else if (op1, crn, crm, op2) == (3, 7, 5, 1) {
-                // IC IVAU: inline bloom check of CODE_CHUNKS; only exit via INTP if this 64 KiB chunk actually holds translated code
+                // IC IVAU: inline bloom check of CODE_CHUNKS (4 KiB pages, 524288 bits); only exit via INTP if this page actually holds translated code
                 self.clob();
                 let h = self.src(t, RAX);
                 self.a.mov(true, RAX, h);
-                self.a.shift_i(SHR, true, RAX, 16);
+                self.a.shift_i(SHR, true, RAX, 12);
                 self.a.movi(RDX, 0x9e37_79b9_7f4a_7c15);
                 self.a.imul(true, RAX, RDX);
-                self.a.shift_i(SHR, true, RAX, 50);
+                self.a.shift_i(SHR, true, RAX, 45);
                 self.a.mov(false, RCX, RAX);
                 self.a.shift_i(SHR, false, RAX, 6);
                 self.a.movi(RDX, super::code_chunks_ptr());

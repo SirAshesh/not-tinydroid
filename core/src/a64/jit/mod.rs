@@ -92,6 +92,8 @@ pub struct Jit {
     /// Instructions with numbers that raise the alarm of the processor (see `alarm`), and how often they did; when some were taken out last, and
     /// whether others wait for that
     odd: HashMap<u64, u32>, calm: Option<std::time::Instant>, more: bool,
+    /// Refcount of live translated regions per 4 KiB guest page for O(1) miss rejection in `forget()`.
+    live_pages: HashMap<u64, u32>,
 }
 /// So often an instruction may raise the alarm before the interpreter gets it for good
 const ALARMS: u32 = 4;
@@ -124,7 +126,7 @@ impl Tab {
     }
     /// `old`: gets the table that was too small. Others may be looking into it at this moment.
     fn enter(&mut self, pc: u64, at: u32, old: &mut Vec<Vec<u64>>) {
-        if self.t.is_empty() { self.t = Self::places(256, pc.saturating_sub(8 << 30) & !3); }
+        if self.t.is_empty() { self.t = Self::places(if unsafe { GAME } { 16384 } else { 256 }, pc.saturating_sub(8 << 30) & !3); }
         let d = pc.wrapping_sub(self.t[0]);
         if d >> 34 != 0 || d & 3 != 0 { self.more.insert(pc, at); return; }
         let key = (d >> 2) as u32;
@@ -188,31 +190,31 @@ pub const HANDS: usize = 10;
 pub fn many() -> bool { ALL.many.load(Relaxed) }
 /// What belongs to all of them and hardly ever changes. Two processors wait for each other when one writes into the 64 bytes that the other one reads or
 /// writes; so this stands by itself, and so does what each of them writes all the time (`Own`).
-/// Lockless 16,384-bit bloom filter of 64 KiB guest chunks that have ever held translated code.
-/// Cleared only on full `flush()`. Lets `invalidate()` skip `LOCK` + scanning tens of thousands of regions
-/// for data-page `mprotect()` calls (e.g. GC write barriers / guard pages).
-static CODE_CHUNKS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+/// Lockless 524,288-bit (64 KiB) bloom filter of 4 KiB guest pages that have ever held translated code.
+/// Cleared only on full `flush()`. Lets `invalidate()` and inline `IC IVAU` skip `LOCK` + region scans
+/// for data-page `mprotect()` and cache-clear loops on non-translated pages.
+static CODE_CHUNKS: [AtomicU64; 8192] = [const { AtomicU64::new(0) }; 8192];
 pub(super) fn code_chunks_ptr() -> u64 { CODE_CHUNKS.as_ptr() as u64 }
 #[inline(always)]
-fn chunk_bit(chunk: u64) -> (usize, u64) {
-    let h = (chunk.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 50) as usize;
+fn chunk_bit(page: u64) -> (usize, u64) {
+    let h = (page.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 45) as usize;
     (h >> 6, 1u64 << (h & 63))
 }
 #[inline(always)]
 fn mark_chunks(lo: u64, hi: u64) {
     if hi <= lo { return; }
-    for ch in (lo >> 16)..=((hi - 1) >> 16) {
-        let (w, b) = chunk_bit(ch);
+    for pg in (lo >> 12)..=((hi - 1) >> 12) {
+        let (w, b) = chunk_bit(pg);
         CODE_CHUNKS[w].fetch_or(b, Release);
     }
 }
 #[inline(always)]
 fn has_chunks(a: u64, n: u64) -> bool {
     if n == 0 { return false; }
-    if n > (4 << 20) { return true; }
+    if n > (1 << 20) { return true; }
     let end = a.saturating_add(n - 1);
-    for ch in (a >> 16)..=(end >> 16) {
-        let (w, b) = chunk_bit(ch);
+    for pg in (a >> 12)..=(end >> 12) {
+        let (w, b) = chunk_bit(pg);
         if CODE_CHUNKS[w].load(Acquire) & b != 0 { return true; }
     }
     false
@@ -324,7 +326,7 @@ pub fn has_aes() -> bool { std::arch::is_x86_feature_detected!("aes") && std::ar
 pub fn provide(s: Space, less: bool) {
     use std::arch::is_x86_feature_detected as f;
     let v3 = !less && f!("avx2") && f!("bmi1") && f!("bmi2") && f!("lzcnt");
-    let mut j = Box::new(Jit { s, all_of: s.len, top: 0, free: s.len, high: 0, st: Stubs::default(), tabs: [Tab::new(), Tab::new()], near: (0..HANDS).map(|_| [vec![], vec![]]).collect(), old: vec![], slots: COUNTS, regions: vec![], split: 0, turned: None, press: 0, notes: vec![], has: (v3, v3, v3 && f!("fma")), traps: s.traps, touched: 0, often: OFTEN, step: STEP, all: false, greedy: false, stats: Stats::default(), slow: Default::default(), odd: HashMap::new(), calm: None, more: false });
+    let mut j = Box::new(Jit { s, all_of: s.len, top: 0, free: s.len, high: 0, st: Stubs::default(), tabs: [Tab::new(), Tab::new()], near: (0..HANDS).map(|_| [vec![], vec![]]).collect(), old: vec![], slots: COUNTS, regions: vec![], split: 0, turned: None, press: 0, notes: vec![], has: (v3, v3, v3 && f!("fma")), traps: s.traps, touched: 0, often: OFTEN, step: STEP, all: false, greedy: false, stats: Stats::default(), slow: Default::default(), odd: HashMap::new(), calm: None, more: false, live_pages: HashMap::new() });
     j.stubs();
     if j.all_of > USUAL { j.room(unsafe { GAME }); }
     unsafe { J = Some(j); ON = 2; }
@@ -372,7 +374,7 @@ impl Jit {
         self.s.len = if game { self.all_of } else { usual.max(self.held() + LONGEST).min(self.all_of) };
         if self.split == 0 { self.free = self.s.len; }
         // big engines have a lot of code that runs a few times for each picture: none of it should wait for long, however much is there already
-        (self.often, self.step) = if game { (OFTEN / 5, usize::MAX) } else { (OFTEN, STEP) };
+        (self.often, self.step) = if game { (2, usize::MAX) } else { (OFTEN, STEP) };
         if game && self.slots < COUNTS << 4 { let _alone = Alone::new(); for o in &OWN { self.free(o); } self.slots = COUNTS << 4; }
         ALL.enough.store(self.enough(), Relaxed);
     }
@@ -535,12 +537,14 @@ impl Jit {
         w.store(old & !m | v, std::sync::atomic::Ordering::Release);
     }
     /// Something was written. What is in memory twice counts twice, so the side for writing goes away now and then.
-    fn touch(&mut self) { self.touched += 1; if self.touched >= 32 { self.touched = 0; (self.s.drop)(0, self.held(), false); } }
+    /// In Game Mode RAM is uncapped, so avoid repeated VirtualUnlock/madvise working-set flushes under LOCK.
+    fn touch(&mut self) { if unsafe { GAME } { return; } self.touched += 1; if self.touched >= 32 { self.touched = 0; (self.s.drop)(0, self.held(), false); } }
     /// Forget all code.
     pub fn flush(&mut self) {
         let _alone = Alone::new();
         self.regions = vec![];
         self.notes = vec![];
+        self.live_pages.clear();
         for w in &CODE_CHUNKS { w.store(0, Release); }
         (self.split, self.turned, self.press) = (0, None, 0);
         for o in &OWN { let t = o.counts.load(Relaxed); if !t.is_null() { for k in 0..self.slots { unsafe { (*t.add(k)).store(0, Relaxed); } } } }
@@ -645,6 +649,11 @@ impl Jit {
         self.stats.ins += u.ins as u64;
         self.stats.bytes += u.code.len() as u64;
         self.regions.push(Region { lo: u.lo, wide: (u.hi - u.lo) as u32, at: at as u32, len: u.code.len() as u32, note, notes, careful, lone: u.lone, dead: false });
+        if u.hi > u.lo {
+            for pg in (u.lo >> 12)..=((u.hi - 1) >> 12) {
+                *self.live_pages.entry(pg).or_default() += 1;
+            }
+        }
         mark_chunks(u.lo, u.hi);
         self.stats.ns += t.elapsed().as_nanos() as u64;
         self.touch();
@@ -660,6 +669,10 @@ impl Jit {
     }
     /// The code of the guest in [a, e) changes or goes away.
     pub fn forget(&mut self, a: u64, e: u64) {
+        if e <= a { return; }
+        if e - a <= (64 << 10) && !((a >> 12)..=((e - 1) >> 12)).any(|pg| self.live_pages.contains_key(&pg)) {
+            return;
+        }
         let mut any = false;
         for k in 0..self.regions.len() {
             let r = &mut self.regions[k];
@@ -697,6 +710,20 @@ impl Jit {
             }
         }
         // the places of dead units are used again when it is their turn; what was written down about them goes when there is much of it
+        for r in self.regions.iter().filter(|r| r.dead && r.wide > 0) {
+            for pg in (r.lo >> 12)..=((r.hi() - 1) >> 12) {
+                if let Some(cnt) = self.live_pages.get_mut(&pg) {
+                    if *cnt <= 1 { self.live_pages.remove(&pg); } else { *cnt -= 1; }
+                }
+            }
+        }
+        // Resync CODE_CHUNKS under Alone so invalidated pages stop causing stale IC IVAU JIT exits.
+        for w in &CODE_CHUNKS { w.store(0, Relaxed); }
+        for &pg in self.live_pages.keys() {
+            let (w, b) = chunk_bit(pg);
+            CODE_CHUNKS[w].fetch_or(b, Relaxed);
+        }
+        std::sync::atomic::fence(Release);
         self.split -= self.regions[..self.split].iter().filter(|r| r.dead).count();
         self.regions.retain(|r| !r.dead);
         let n = self.regions.iter().map(|r| r.notes as usize).sum::<usize>();
@@ -795,7 +822,7 @@ pub fn run(c: &mut Cpu, n: u32) -> (Stop, u32) {
     // a way out that leads to where we go on, and when that was
     let mut link: Option<(usize, u32)> = None;
     // tests count exactly
-    let (one, work) = if j.all { (1, 0) } else { (10, 1000) };
+    let (one, work) = if j.all { (1, 0) } else if unsafe { GAME } { (10, 150) } else { (10, 1000) };
     loop {
         if c.left <= 0 { return (Stop::Budget, used(c)); }
         // other ways to handle numbers than the usual one are for code that looks after them

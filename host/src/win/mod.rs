@@ -238,8 +238,13 @@ unsafe fn still(me: u32, off: &dyn Fn(usize) -> bool) -> [H; KNOWN] {
 }
 /// The others stop where they are, for good: what they use is about to go.
 pub fn stop() { unsafe { still(GetCurrentThreadId(), &|_| false); } }
+/// Whether Game Mode is currently active on Windows.
+static GAME_MODE: AtomicBool = AtomicBool::new(false);
+#[inline(always)]
+pub fn in_game() -> bool { GAME_MODE.load(Ordering::Relaxed) }
 /// A game runs: this process goes before others, waits are exact to a millisecond, and the monitor stays on. With the process all of that ends.
 pub fn game(on: bool) {
+    GAME_MODE.store(on, Ordering::Relaxed);
     unsafe {
         SetPriorityClass(GetCurrentProcess(), if on { 0x8000 } else { 0x20 });
         SetThreadExecutionState(0x8000_0000 | if on { 3 } else { 0 });

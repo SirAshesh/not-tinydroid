@@ -196,7 +196,22 @@ pub fn cut(l: &mut Vec<Map>, a: u64, n: u64) {
 pub(super) fn protect_maps(l: &mut Vec<Map>, a: u64, n: u64, prot: i32) {
     let a = a & !4095;
     let e = a.saturating_add((n.saturating_add(4095)) & !4095);
-    if a >= e || !l.iter().any(|m| m.0 < e && a < m.1) { return; }
+    if a >= e { return; }
+    let mut hits = 0usize;
+    let mut hit_idx = 0usize;
+    let mut changed = false;
+    for (i, m) in l.iter().enumerate() {
+        if m.0 < e && a < m.1 {
+            hits += 1;
+            hit_idx = i;
+            if m.4 != prot { changed = true; }
+        }
+    }
+    if !changed { return; }
+    if hits == 1 && l[hit_idx].0 == a && l[hit_idx].1 == e {
+        l[hit_idx].4 = prot;
+        return;
+    }
     let mut out = Vec::with_capacity(l.len() + 2);
     for (lo, hi, name, off, old_p, realm) in l.drain(..) {
         if hi <= a || lo >= e {
@@ -222,8 +237,21 @@ pub(super) fn protect_maps(l: &mut Vec<Map>, a: u64, n: u64, prot: i32) {
 fn name_maps(l: &mut Vec<Map>, a: u64, n: u64, label: &str) {
     let a = a & !4095;
     let e = a.saturating_add((n.saturating_add(4095)) & !4095);
-    if a >= e || !l.iter().any(|m| (m.2.is_empty() || m.2.starts_with("[anon:")) && m.0 < e && a < m.1) { return; }
+    if a >= e { return; }
+    let mut hits = 0usize;
+    let mut hit_idx = 0usize;
+    for (i, m) in l.iter().enumerate() {
+        if (m.2.is_empty() || m.2.starts_with("[anon:")) && m.0 < e && a < m.1 {
+            hits += 1;
+            hit_idx = i;
+        }
+    }
+    if hits == 0 { return; }
     let tag = if label.is_empty() { String::new() } else { format!("[anon:{label}]") };
+    if hits == 1 && l[hit_idx].0 == a && l[hit_idx].1 == e {
+        if l[hit_idx].2 != tag { l[hit_idx].2 = tag; }
+        return;
+    }
     let mut out = Vec::with_capacity(l.len() + 2);
     for (lo, hi, name, off, prot, realm) in l.drain(..) {
         if hi <= a || lo >= e || (!name.is_empty() && !name.starts_with("[anon:")) {
@@ -2068,7 +2096,7 @@ fn syscall(vm: &mut Vm, c: &mut Ctx, nr: u64, mut a: [u64; 6]) -> NRes {
             return Err(Trap::Block(Wait::Sleep));
         }
         124 => { if c.pend == Pend::None { c.pend = Pend::Until(0); vm.t().wake_at = 0; return Err(Trap::Block(Wait::Sleep)); } 0 }
-        123 => { let n = crate::fw::os::cores(vm); sl(a[2], a[1].min(8)).fill(0); sl(a[2], 1)[0] = (1u8 << n) - 1; 8 }
+        123 => { let n = crate::fw::os::cores(vm); sl(a[2], a[1].min(8)).fill(0); sl(a[2], 1)[0] = if n >= 8 { 0xff } else { (1u8 << n) - 1 }; 8 }
         120 => 0, 121 => { w32(a[1], 0); 0 } 125 | 126 => 0,
         // the numbers of setpriority and getpriority: how nice a thread is to others
         140 => { if a[0] == 0 { if let Some(t) = vm.by_tid(a[1] as i32) { t.nice = (a[2] as i32).clamp(-20, 19); } } 0 }

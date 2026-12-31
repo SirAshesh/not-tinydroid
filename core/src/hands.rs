@@ -481,12 +481,14 @@ fn turn(vm: &mut Vm, t: &'static mut Thread, k: u8, until: u64) {
     use crate::fw::ledger::{self, ticks};
     let mut calls = 0u32;
     let mut ystreak = 0u32;
-    let slice = if k == FIRST { 200_000 } else { 500_000 };
+    let game_worker = k != FIRST && vm.ext.fw.game;
+    let slice = if k == FIRST { 200_000 } else if game_worker { 2_000_000 } else { 500_000 };
+    let turn_limit = if game_worker { TURN * 2 } else { TURN };
     loop {
         if c.sigpend != 0 || vm.exit_code.is_some() || !may(vm, t, c) { home(vm, t); break; }
         // somebody who calls us all the time never gets to the end of what he may compute, and others wait for a hand, too
         calls += 1;
-        if calls & 15 == 0 { let now = vm.host.now(); if now - start > TURN || now >= until || k == FIRST && CALL.load(Relaxed) { break; } }
+        if calls & 15 == 0 { let now = vm.host.now(); if now - start > turn_limit || now >= until || k == FIRST && CALL.load(Relaxed) { break; } }
         c.cpu.yields = 0;
         let from = if told.on { ticks() } else { 0 };
         let mut vk_fast_calls = 0u64;
@@ -540,14 +542,14 @@ fn turn(vm: &mut Vm, t: &'static mut Thread, k: u8, until: u64) {
         c.insns += used as u64;
         p.count += used as u64;
         match s {
-            Stop::Budget => { ystreak = 0; let now = vm.host.now(); if now - start > TURN || now >= until || k == FIRST && CALL.load(Relaxed) { break; } }
+            Stop::Budget => { ystreak = 0; let now = vm.host.now(); if now - start > turn_limit || now >= until || k == FIRST && CALL.load(Relaxed) { break; } }
             Stop::Svc if c.cpu.x[8] == 124 => {
                 // sched_yield: avoid double BIG-lock trip and pace busy-spin yield loops (e.g. HttpManager)
                 c.pend = Pend::None;
                 c.cpu.w(0, 0);
                 let now = vm.host.now();
                 let other = k == FIRST || vm.threads.iter().flatten().any(|o| o.id != t.id && o.out && o.on == 0 && !o.dead && !o.held && (o.wait == Wait::None || o.wake_at <= now));
-                if other || now - start > TURN || now >= until { break; }
+                if other || now - start > turn_limit || now >= until { break; }
                 ystreak += 1;
                 if ystreak >= 4 {
                     t.wake_at = now + 200_000;
@@ -657,7 +659,7 @@ pub fn others(vm: &mut Vm) {
     if many() { free(vm, std::thread::yield_now); }
 }
 /// System calls that touch nothing but memory, files and the table of threads
-fn simple(nr: u64) -> bool { matches!(nr, 22 | 48 | 56 | 57 | 62 | 63 | 67 | 72 | 73 | 79 | 80 | 98 | 101 | 113..=115 | 124 | 135 | 169 | 172 | 178 | 215 | 216 | 222 | 226 | 233 | 278) }
+fn simple(nr: u64) -> bool { matches!(nr, 22 | 25 | 48 | 56 | 57 | 62 | 63 | 64 | 67 | 68 | 72 | 73 | 79 | 80 | 98 | 101 | 113..=115 | 123 | 124 | 135 | 140 | 141 | 160 | 163 | 167 | 169 | 172..=178 | 206 | 207 | 215 | 216 | 222 | 226 | 233 | 278) }
 /// Functions of ours that do so, by number
 fn easy(n: u16) -> bool {
     static T: std::sync::OnceLock<Vec<bool>> = std::sync::OnceLock::new();

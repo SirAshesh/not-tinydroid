@@ -131,6 +131,7 @@ public abstract class Pm extends IPackageManager.Stub {
                 PackageParser.Package p = parse(a.file);
                 if (a.system) p.applicationInfo.flags |= ApplicationInfo.FLAG_SYSTEM;
                 preparePkg(p, a.file, uidOf(n));
+                MicroG.ensureDefaults(n);
                 preparedPeers.add(n);
                 return p;
             } catch (Exception e) {

@@ -98,4 +98,24 @@ public final class MicroG {
     }
 
     static boolean hasGrantFile(String pkg) { return new File(Pm.GRANTS, pkg).exists(); }
+
+    /** Ensure microG Play Games profile auto-creation is enabled by default so accounts without a Play Games profile do not loop on sign-in consent. */
+    static void ensureDefaults(String pkg) {
+        if (!GMS.equals(pkg)) return;
+        File dir = new File("/data/user/0/" + pkg + "/shared_prefs");
+        File f = new File(dir, pkg + "_preferences.xml");
+        try {
+            if (!f.exists()) {
+                dir.mkdirs();
+                Apps.write(f, "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n    <boolean name=\"game_allow_create_player\" value=\"true\" />\n</map>\n".getBytes("UTF-8"));
+                return;
+            }
+            String xml = Apps.read(f);
+            if (xml.contains("game_allow_create_player")) return;
+            int end = xml.lastIndexOf("</map>");
+            if (end < 0) return;
+            String updated = xml.substring(0, end) + "    <boolean name=\"game_allow_create_player\" value=\"true\" />\n" + xml.substring(end);
+            Apps.write(f, updated.getBytes("UTF-8"));
+        } catch (Exception e) { }
+    }
 }

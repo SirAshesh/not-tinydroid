@@ -30,6 +30,7 @@ public final class Sys {
     static native String id(String of);
     /** Until this is said again with 0, this thread calls in the name of another user of the system: 1000 is the system itself. */
     static native void caller(int uid);
+    static native void caller(int uid, int pid);
     /** What has gone over the network: bytes received, packets received, bytes sent, packets sent */
     static native long[] traffic();
     /** Does another thread of the app have something to do right now? */

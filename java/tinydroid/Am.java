@@ -184,7 +184,7 @@ public abstract class Am extends IActivityManager.Stub {
     /** Something has changed among the apps. */
     void news(String what, String pkg, boolean again) {
         if (app == null) return;
-        Intent i = new Intent(what, android.net.Uri.fromParts("package", pkg, null)).putExtra(Intent.EXTRA_UID, Pm.UID + 1).putExtra(Intent.EXTRA_USER, 0).putExtra("android.intent.extra.user_handle", 0);
+        Intent i = new Intent(what, android.net.Uri.fromParts("package", pkg, null)).putExtra(Intent.EXTRA_UID, Pm.get().uidOf(pkg)).putExtra(Intent.EXTRA_USER, 0).putExtra("android.intent.extra.user_handle", 0);
         if (again) i.putExtra(Intent.EXTRA_REPLACING, true);
         tell(i);
     }
@@ -349,10 +349,10 @@ public abstract class Am extends IActivityManager.Stub {
     }
     /** The service wants to hear when somebody binds to it again; maybe somebody has done so meanwhile. */
     public void unbindFinished(IBinder t, Intent i, boolean again) { synchronized (svcs) { Svc s = (Svc) t; Bind b = s.bind(i); b.again = again; if (again && !b.conns.isEmpty() && svcs.get(s.n) == s) try { ask(s, b, true); } catch (RemoteException e) { } } }
-    public IBinder peekService(Intent i, String type, String pkg) { for (ResolveInfo r : Pm.get().services(i, type, 0)) synchronized (svcs) { Svc s = svcs.get(new ComponentName(r.serviceInfo.packageName, r.serviceInfo.name)); if (s != null) for (Bind b : s.binds) if (b.got && b.i.filterEquals(i)) return b.b; } return null; }
+    public IBinder peekService(Intent i, String type, String pkg) { for (ResolveInfo r : Pm.get().services(i, type, 0)) synchronized (svcs) { Svc s = svcs.get(new ComponentName(r.serviceInfo.packageName, r.serviceInfo.name)); if (s != null) for (Bind b : s.binds) if (b.got && b.i.filterEquals(i)) return Realm.see(b.b); } return null; }
     public List<ActivityManager.RunningServiceInfo> getServices(int max, int flags) {
         ArrayList<ActivityManager.RunningServiceInfo> l = new ArrayList<>();
-        synchronized (svcs) { for (Svc s : svcs.values()) { if (l.size() >= max) break; ActivityManager.RunningServiceInfo r = new ActivityManager.RunningServiceInfo(); r.service = s.n; r.foreground = s.note != 0; r.process = s.info.processName; r.pid = Realm.pid(s.in == null ? 0 : s.in.n); r.uid = Pm.UID; r.started = s.started; r.clientCount = s.conns(); l.add(r); } }
+        synchronized (svcs) { for (Svc s : svcs.values()) { if (l.size() >= max) break; ActivityManager.RunningServiceInfo r = new ActivityManager.RunningServiceInfo(); r.service = s.n; r.foreground = s.note != 0; r.process = s.info.processName; r.pid = Realm.pid(s.in == null ? 0 : s.in.n); r.uid = s.in == null ? Pm.UID : s.in.uid; r.started = s.started; r.clientCount = s.conns(); l.add(r); } }
         return l;
     }
 
@@ -393,6 +393,7 @@ public abstract class Am extends IActivityManager.Stub {
             synchronized (am.pend) { if (dead) return -96; if ((flags & PendingIntent.FLAG_ONE_SHOT) != 0) { dead = true; am.pend.remove(this); } }
             Intent i = new Intent(is[is.length - 1]);
             if (fill != null && (flags & PendingIntent.FLAG_IMMUTABLE) == 0) i.fillIn(fill, 0);
+            if (!Realm.others().isEmpty()) i = Realm.copy(i);
             switch (type) {
                 case ActivityManager.INTENT_SENDER_ACTIVITY: Atm.get().start(i, null, to, req, who, null); break;
                 case ActivityManager.INTENT_SENDER_BROADCAST: am.broadcastIntentWithFeature(am.app, null, i, i.getType(), null, rc, null, null, null, 0, null, false, false, 0); break;
@@ -417,7 +418,7 @@ public abstract class Am extends IActivityManager.Stub {
     public void cancelIntentSender(IIntentSender s) { synchronized (pend) { ((Pending) s).dead = true; pend.remove(s); } }
     public int sendIntentSender(IIntentSender s, IBinder wl, int code, Intent i, String type, IIntentReceiver done, String perm, Bundle opts) { int r = ((Pending) s).fire(code, i, null, 0, null, 0, 0, opts); if (done != null) try { done.performReceive(((Pending) s).is[0], code, null, null, false, false, 0); } catch (RemoteException e) { } return r; }
     public String getPackageForIntentSender(IIntentSender s) { return ((Pending) s).pkg; }
-    public int getUidForIntentSender(IIntentSender s) { return Pm.UID; }
+    public int getUidForIntentSender(IIntentSender s) { String p = ((Pending) s).pkg; return p != null ? Pm.get().uidOf(p) : Pm.UID; }
     public boolean isIntentSenderAnActivity(IIntentSender s) { return ((Pending) s).type == 2; }
 
     // ---- questions about the system ----
@@ -438,7 +439,7 @@ public abstract class Am extends IActivityManager.Stub {
         Sys.host("home");
         return true;
     }
-    public void getMyMemoryState(ActivityManager.RunningAppProcessInfo i) { i.pid = android.os.Process.myPid(); i.uid = Pm.UID; i.importance = 100; i.lastTrimLevel = 0; }
+    public void getMyMemoryState(ActivityManager.RunningAppProcessInfo i) { i.pid = android.os.Process.myPid(); i.uid = android.os.Process.myUid(); i.importance = 100; i.lastTrimLevel = 0; }
     public Debug.MemoryInfo[] getProcessMemoryInfo(int[] pids) { Debug.MemoryInfo[] r = new Debug.MemoryInfo[pids.length]; for (int i = 0; i < r.length; i++) { r[i] = new Debug.MemoryInfo(); Debug.getMemoryInfo(r[i]); } return r; }
     public List<ActivityManager.RunningTaskInfo> getTasks(int max) { return Atm.get().getTasks(max); }
     public int getUidProcessState(int uid, String pkg) { return PROC_TOP; }

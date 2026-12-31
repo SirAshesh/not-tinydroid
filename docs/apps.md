@@ -15,6 +15,7 @@ Apps tested on this experimental fork.
 | Supreme Duelist Stickman | - | Playable | works |
 | Block Blast Lite | - | Playable | works |
 | Soul Knight | - | Playable | works |
+| Hill Climb Racing | 1.75.1 | Playable | works |
 | Citampi Story | - | blocked by google play security | not working |
 | Roblox | - | blocked by security | not working |
 | Brown Dust II | - | Blank screen | not working |

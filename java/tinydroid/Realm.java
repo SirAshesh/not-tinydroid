@@ -100,11 +100,12 @@ final class Realm {
     }
     /** Run `r` on the current thread while presenting UID 1000 (system) across Realm Binder calls. */
     static void asSystem(Runnable r) {
-        Integer prevOv = overrideUid.get(), prevCall = callerUid.get();
+        Integer prevOv = overrideUid.get(), prevCall = callerUid.get(), prevPid = callerPid.get();
         overrideUid.set(1000);
         callerUid.set(1000);
-        Sys.caller(1000);
-        try { r.run(); } finally { overrideUid.set(prevOv); callerUid.set(prevCall); Sys.caller(prevCall != null ? prevCall : 0); }
+        callerPid.set(0);
+        Sys.caller(1000, 0);
+        try { r.run(); } finally { overrideUid.set(prevOv); callerUid.set(prevCall); callerPid.set(prevPid); Sys.caller(prevCall != null ? prevCall : 0, prevPid != null ? prevPid : 0); }
     }
     static boolean hasPackage(String pkg) { if (pkg == null) return false; if (Pm.get().app != null && pkg.equals(Pm.get().app.packageName)) return true; return findByPkg(pkg) != null; }
     static String pkgNow() { int n = now(); synchronized (all) { if (n > 0 && n < all.size() && all.get(n) != null) return all.get(n).pkg; } return Pm.get().app == null ? "android" : Pm.get().app.packageName; }
@@ -282,19 +283,23 @@ final class Realm {
             if (at.over) throw new DeadObjectException();
             if ((flags & FLAG_ONEWAY) == 0) return new Call(this, code, data, reply, flags).ask();
             Integer ov = overrideUid.get();
-            final int fromUid = ov != null ? ov : uidOf(now());
+            final int fromRealm = now();
+            final int fromUid = ov != null ? ov : uidOf(fromRealm);
+            final int fromPid = ov != null ? 0 : pid(fromRealm);
             Parcel d = Parcel.obtain();
             d.appendFrom(data, 0, data.dataSize());
             synchronized (line) {
                 line.add(() -> {
-                    Integer prevUid = callerUid.get();
+                    Integer prevUid = callerUid.get(), prevPid = callerPid.get();
                     callerUid.set(fromUid);
-                    Sys.caller(fromUid);
+                    callerPid.set(fromPid);
+                    Sys.caller(fromUid, fromPid);
                     Parcel r = Parcel.obtain();
                     try { answer(code, d, r, flags); }
                     finally {
                         callerUid.set(prevUid);
-                        Sys.caller(prevUid != null ? prevUid : 0);
+                        callerPid.set(prevPid);
+                        Sys.caller(prevUid != null ? prevUid : 0, prevPid != null ? prevPid : 0);
                         d.recycle(); r.recycle();
                     }
                 });
@@ -331,27 +336,31 @@ final class Realm {
     /** What the current thread does for somebody who waits */
     private static final ThreadLocal<Call> doing = new ThreadLocal<>();
     private static final ThreadLocal<Integer> callerUid = new ThreadLocal<>();
+    private static final ThreadLocal<Integer> callerPid = new ThreadLocal<>();
     private static final ThreadLocal<Integer> overrideUid = new ThreadLocal<>();
     /** A thread waits for an answer. What it is asked itself meanwhile, by those who work for it, it does itself, as on a phone: it may have a lock that this takes. */
     private static final class Call implements Runnable {
-        private final Far to; private final int code, flags, from = now(), fromUid; private final Parcel data, reply; private final Call above = doing.get();
+        private final Far to; private final int code, flags, from = now(), fromUid, fromPid; private final Parcel data, reply; private final Call above = doing.get();
         private boolean done, ok; private Call back;
         Call(Far to, int code, Parcel data, Parcel reply, int flags) {
             this.to = to; this.code = code; this.data = data; this.reply = reply; this.flags = flags;
             Integer ov = overrideUid.get();
             this.fromUid = ov != null ? ov : uidOf(from);
+            this.fromPid = ov != null ? 0 : pid(from);
         }
         public void run() {
             Call was = doing.get();
-            Integer prevUid = callerUid.get();
+            Integer prevUid = callerUid.get(), prevPid = callerPid.get();
             doing.set(this);
             callerUid.set(fromUid);
-            Sys.caller(fromUid);
+            callerPid.set(fromPid);
+            Sys.caller(fromUid, fromPid);
             boolean y = false;
             try { y = to.answer(code, data, reply, flags); } finally {
                 doing.set(was);
                 callerUid.set(prevUid);
-                Sys.caller(prevUid != null ? prevUid : 0);
+                callerPid.set(prevPid);
+                Sys.caller(prevUid != null ? prevUid : 0, prevPid != null ? prevPid : 0);
                 synchronized (this) { ok = y; done = true; notifyAll(); }
             }
         }

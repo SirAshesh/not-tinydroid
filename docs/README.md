@@ -3,6 +3,7 @@
 ## Using Tinydroid
 
 - [Usage](usage.md): Windows, Linux and the browser, installing apps, adb, options, keys, limitations, and [what to do when something goes wrong](usage.md#when-something-goes-wrong)
+- [Troubleshooting](troubleshoot.md): step-by-step fixes for build, ADB, microG/Play Games, crashes, graphics, and network issues
 - [Apps that have been tried](apps.md): what works and what does not
 - [Privacy](privacy.md): what the statistics send, and how to turn them off
 

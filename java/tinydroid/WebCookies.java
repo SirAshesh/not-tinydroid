@@ -142,9 +142,7 @@ public abstract class WebCookies extends CookieManager {
         Cookie c = new Cookie();
         c.name = e < 0 ? "" : f[0].substring(0, e).trim(); c.value = f[0].substring(e + 1).trim();
         c.domain = u.getHost().toLowerCase(Locale.ROOT);
-        String p = u.getEncodedPath();
-        int s = p == null ? -1 : p.lastIndexOf('/');
-        c.path = s <= 0 ? "/" : p.substring(0, s);
+        c.path = "/";
         boolean age = false;
         for (int i = 1; i < f.length; i++) {
             int k = f[i].indexOf('=');
@@ -161,6 +159,16 @@ public abstract class WebCookies extends CookieManager {
         }
         // one for another place than its own
         if (c.domain.startsWith(".") && !u.getHost().equalsIgnoreCase(c.domain.substring(1)) && !u.getHost().toLowerCase(Locale.ROOT).endsWith(c.domain)) return false;
+        boolean https = "https".equalsIgnoreCase(u.getScheme());
+        if (c.name.startsWith("__Host-")) {
+            if (!https) return false;
+            c.secure = true;
+            c.path = "/";
+            c.domain = u.getHost().toLowerCase(Locale.ROOT);
+        } else if (c.name.startsWith("__Secure-")) {
+            if (!https) return false;
+            c.secure = true;
+        }
         if (c.value.indexOf('\t') >= 0 || c.value.indexOf('\n') >= 0) return false;
         int g = page();
         Cookie old = all().get(c.key());

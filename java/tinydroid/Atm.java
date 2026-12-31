@@ -302,7 +302,7 @@ public abstract class Atm extends IActivityTaskManager.Stub {
         if (kill && other && !done) { t.dead = true; for (Act a : new ArrayList<>(t.stack)) if (Pm.main(a.info.processName)) t.stack.remove(a); return false; }
         if (kill && other && !t.dead) return false;
         ArrayList<Act> l = new ArrayList<>();
-        for (Act a : t.stack) if (!a.finishing && (a.state == NEW || a.icicle != null || other || !Pm.main(a.info.processName))) l.add(a);
+        for (Act a : t.stack) if (!a.finishing && a.in == null && (a.state == NEW || a.icicle != null || other || !Pm.main(a.info.processName))) l.add(a);
         long now = System.currentTimeMillis();
         if (now - t.since > 60_000) { t.since = now; t.again = 0; }
         if (l.isEmpty() || ++t.again > 3) return true;
@@ -312,7 +312,7 @@ public abstract class Atm extends IActivityTaskManager.Stub {
     }
     private void save(java.io.File f) {
         ArrayList<Act> l = new ArrayList<>();
-        for (Act a : stack) if (!a.finishing) l.add(a);
+        for (Act a : stack) if (!a.finishing && a.in == null) l.add(a);
         again = 0;
         save(f, l);
     }
@@ -463,7 +463,7 @@ public abstract class Atm extends IActivityTaskManager.Stub {
             if (!replace) {
                 ClientTransaction x = tx(old);
                 x.addCallback(NewIntentItem.obtain(Collections.singletonList(new ReferrerIntent(i, info.packageName)), old == resumed));
-                old.intent = old.in == null ? i : Realm.copy(i);
+                old.intent = old.in != null || Realm.now() != 0 ? Realm.copy(i) : i;
                 send(old, x);
                 if (old != resumed) next();
                 return 3; /* START_DELIVERED_TO_TOP */
@@ -475,6 +475,8 @@ public abstract class Atm extends IActivityTaskManager.Stub {
         if (!Store.ours(info.name) && Realm.foreign(info.packageName)) {
             a.in = Realm.of(info.packageName, info.processName != null ? info.processName : info.packageName);
             if (a.in == null) return -91;
+            a.intent = Realm.copy(i);
+        } else if (Realm.now() != 0) {
             a.intent = Realm.copy(i);
         }
         if (req >= 0) { a.to = of(to); a.req = req; a.who = who; }
@@ -514,7 +516,7 @@ public abstract class Atm extends IActivityTaskManager.Stub {
         if (a != null) result(a, req, -1, Ask.answer(n), who == null ? "@android:requestPermissions:" : who);
     }
     private synchronized void result(Act a, int req, int code, Intent data, String who) {
-        Intent d = data == null ? null : a.in == null ? data : Realm.copy(data);
+        Intent d = data == null ? null : (a.in != null || Realm.now() != 0) ? Realm.copy(data) : data;
         ResultInfo r = new ResultInfo(who, req, code, d);
         if (a.state == RESUMED || a.state == PAUSED || a.state == STOPPED) { ClientTransaction t = tx(a); t.addCallback(ActivityResultItem.obtain(new ArrayList<>(Arrays.asList(r)))); send(a, t); }
         else { if (a.results == null) a.results = new ArrayList<>(); a.results.add(r); }
@@ -657,7 +659,7 @@ public abstract class Atm extends IActivityTaskManager.Stub {
         Act a = of(t);
         if (a == null || a.finishing) return a != null;
         a.finishing = true;
-        if (a.to != null) result(a.to, a.req, code, data, a.who);
+        if (a.to != null) result(a.to, a.req, code, a.in != a.to.in && data != null ? Realm.copy(data) : data, a.who);
         // a page of ours only brings an answer from another process
         if (a.back && a == resumed && !Store.ours(a.info.name) && anew()) return true;
         if (a == resumed || a == pausing) next(); else destroy(a);

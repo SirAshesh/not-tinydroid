@@ -303,6 +303,8 @@ pub fn mprotect(a: u64, n: usize, p: i32) {
     let (a, e) = (a as usize, a as usize + up(n));
     let mut t = maps();
     if !t.covers(a, e) { drop(t); eprintln!("mprotect of memory that is not the guest's: {a:x} {n:x}"); return; }
+    // Skip no-op mprotect calls (frequent during ELF relocation and GC guard updates).
+    if t.m.range(..=a).next_back().into_iter().chain(t.m.range(a + 1..e)).filter(|(_, m)| m.end > a).all(|(_, m)| m.prot == p) { return; }
     if p & 2 != 0 { while let Some(k) = t.m.range(..e).rev().find(|(_, m)| m.view && !m.shared && m.end > a).map(|x| *x.0) { if !t.devolve(k) { return; } } }
     if p & 3 != 0 { enter(&t, a, e); }
     crate::cold::whole(a, e - a);
@@ -407,7 +409,8 @@ pub fn fault(a: usize, write: bool) -> bool {
     match m.src {
         Src::Zero => {
             // asking for more than the one page saves time; a page takes memory when it is written
-            let e = (p + GRAIN - p % GRAIN).min(m.end).min(old.base + old.size);
+            let chunk = if super::in_game() && m.end - s >= (512 << 10) { 256 << 10 } else { GRAIN };
+            let e = (p + chunk - p % chunk).min(m.end).min(old.base + old.size);
             // to Windows a page that is packed looks like one that was never used
             let e = if kept(p) { crate::cold::unpacked(p, e) } else { e };
             // others have used it since, and it was packed: ask again
@@ -415,28 +418,51 @@ pub fn fault(a: usize, write: bool) -> bool {
             unsafe { VirtualAlloc(p, e - p, COMMIT, prot(m.prot)) != 0 }
         }
         Src::File(f, o) => {
+            // Batch file-backed page faults (up to 1 MiB for >=2 MiB mappings in Game Mode,
+            // 256 KiB for >=512 KiB mappings in Game Mode, 64 KiB otherwise) so loading large
+            // MAP_FIXED ELF libraries (e.g. libil2cpp.so) avoids thousands of VEH + ReadFile +
+            // stop-the-world quiet() round-trips.
+            const FILE_CHUNK: usize = 1 << 20;
+            let chunk = if super::in_game() && m.end - s >= (2 << 20) {
+                FILE_CHUNK
+            } else if super::in_game() && m.end - s >= (512 << 10) {
+                256 << 10
+            } else {
+                GRAIN
+            };
+            let e = (p + chunk - p % chunk).min(m.end).min(old.base + old.size);
+            let e = if kept(p) { crate::cold::unpacked(p, e) } else { e };
+            if e == p { return true; }
+            let len = e - p;
             let (h, at) = (t.files[f as usize].0, o + (p - s) as u64);
             // What it holds is read before the others have to stop for it: the disk may take its time. (Whoever has the table has this, too, and it is no
             // place that cold.rs knows about, which `read_at` would ask.)
-            static mut ROOM: [u8; PAGE] = [0; PAGE];
+            static mut ROOM: [u8; FILE_CHUNK] = [0; FILE_CHUNK];
             let b = std::ptr::addr_of_mut!(ROOM) as *mut u8;
             let mut n = 0;
             super::calm(|| unsafe {
-                while n < PAGE {
+                while n < len {
                     let x = at + n as u64;
                     let (mut k, mut ov) = (0, Overlapped { lo: x as u32, hi: (x >> 32) as u32, ..Default::default() });
-                    if ReadFile(h, b.add(n), (PAGE - n) as u32, &mut k, &mut ov) == 0 || k == 0 { break; }
+                    if ReadFile(h, b.add(n), (len - n) as u32, &mut k, &mut ov) == 0 || k == 0 { break; }
                     n += k as usize;
                 }
             });
             let there = super::quiet(|| unsafe {
-                if VirtualAlloc(p, PAGE, COMMIT, 4) == 0 { return false; }
-                std::ptr::copy_nonoverlapping(b, p as *mut u8, n);
+                if VirtualAlloc(p, len, COMMIT, 4) == 0 { return false; }
+                if n > 0 { std::ptr::copy_nonoverlapping(b, p as *mut u8, n); }
                 let mut x = 0;
-                if m.prot & 2 == 0 { VirtualProtect(p, PAGE, prot(m.prot), &mut x); }
+                if m.prot & 2 == 0 { VirtualProtect(p, len, prot(m.prot), &mut x); }
                 true
             });
-            if there && m.clean { FILLED.fetch_add(1, Ordering::Relaxed); let r = p & !(GRAIN - 1); if t.got.last() != Some(&r) && t.got.len() < t.got.capacity() { t.got.push(r); } }
+            if there && m.clean {
+                FILLED.fetch_add(len / PAGE, Ordering::Relaxed);
+                let mut r = p & !(GRAIN - 1);
+                while r < e {
+                    if t.got.last() != Some(&r) && t.got.len() < t.got.capacity() { t.got.push(r); }
+                    r += GRAIN;
+                }
+            }
             there
         }
     }

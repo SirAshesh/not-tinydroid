@@ -538,7 +538,18 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
     if !o.apk.is_empty() { guest = lend(&mut fs, &o.apk, "base"); }
     for a in &o.apps { let p = std::path::Path::new(a); let mut n = p.file_stem().map_or("app".into(), |x| x.to_string_lossy().into_owned()); if n == "base" { n = p.parent().and_then(|x| x.file_name()).map_or(n, |x| x.to_string_lossy().into_owned()); } lend(&mut fs, a, &n); }
     if !lent.is_empty() { o.cfg.props.push(("tinydroid.lent".into(), lent.join("/"))); }
-    if let Some(g) = &o.open { guest = g.clone(); }
+    if let Some(g) = &o.open {
+        // Normalize split-APK bundle path `/data/app/<pkg>/base.apk` -> `/data/app/<pkg>` so `Apps.arrive()` never misclassifies it as a standalone APK.
+        guest = if let Some(dir) = g.strip_suffix("/base.apk") {
+            if dir.starts_with("/data/app/") && std::path::Path::new(&format!("{}{dir}/base.apk", o.data)).exists() {
+                dir.to_string()
+            } else {
+                g.clone()
+            }
+        } else {
+            g.clone()
+        };
+    }
     // (only the home screen gets to know the key, and sees what waits to be sent)
     if let (Some(s), true) = (tally::begin(&o.data), guest.is_empty()) { o.cfg.props.push(("tinydroid.stats".into(), s)); vault::HOME.store(true, std::sync::atomic::Ordering::Relaxed); }
     card::of(&o.data, apk(&guest));

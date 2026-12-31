@@ -157,6 +157,86 @@ impl Web {
         if !p.target.is_empty() { self.own(0, 1, "Target.closeTarget", &format!("{{\"targetId\":\"{}\"}}", p.target)); }
     }
 }
+/// Enforce RFC 6265bis cookie prefix rules (`__Host-` and `__Secure-`) on CDP `setCookies` payloads
+/// so Chromium/WebView2 does not reject the entire batch with `Invalid cookie fields`.
+pub(crate) fn sanitize_set_cookies(m: &str) -> std::borrow::Cow<'_, str> {
+    if !(m.contains("\"Network.setCookies\"") || m.contains("\"Storage.setCookies\""))
+        || !(m.contains("\"__Host-") || m.contains("\"__Secure-"))
+    {
+        return std::borrow::Cow::Borrowed(m);
+    }
+    let Some(arr_key) = m.find("\"cookies\":[") else { return std::borrow::Cow::Borrowed(m) };
+    let arr_start = arr_key + "\"cookies\":[".len();
+    let bytes = m.as_bytes();
+    let mut out = String::with_capacity(m.len());
+    out.push_str(&m[..arr_start]);
+    let mut i = arr_start;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut depth = 0usize;
+    let mut obj_start = None;
+    let mut arr_end = m.len();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc { esc = false; }
+            else if b == b'\\' { esc = true; }
+            else if b == b'"' { in_str = false; }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'{' => { if depth == 0 { obj_start = Some(i); } depth += 1; }
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        if let Some(s) = obj_start.take() {
+                            let obj = &m[s..=i];
+                            out.push_str(&fix_cookie_obj(obj));
+                        }
+                    }
+                }
+                b']' if depth == 0 => { arr_end = i; break; }
+                _ if depth == 0 => out.push(b as char),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&m[arr_end..]);
+    std::borrow::Cow::Owned(out)
+}
+
+fn fix_cookie_obj(obj: &str) -> String {
+    let is_host = obj.contains("\"name\":\"__Host-");
+    let is_secure = is_host || obj.contains("\"name\":\"__Secure-");
+    let is_google_oauth_path = obj.contains("\"domain\":\"accounts.google.com\"")
+        && obj.contains("\"path\":\"\\/o\\/oauth2\\/v2\"");
+    if !is_secure && !is_google_oauth_path { return obj.to_string(); }
+    let mut s = if is_secure { obj.replace("\"secure\":false", "\"secure\":true") } else { obj.to_string() };
+    if is_host || is_google_oauth_path {
+        if let Some(p) = s.find("\"path\":\"") {
+            let vstart = p + "\"path\":\"".len();
+            let bs = s.as_bytes();
+            let mut j = vstart;
+            let mut esc = false;
+            while j < bs.len() {
+                if esc { esc = false; }
+                else if bs[j] == b'\\' { esc = true; }
+                else if bs[j] == b'"' { break; }
+                j += 1;
+            }
+            if j < bs.len() { s.replace_range(vstart..j, "/"); }
+        }
+        if is_host {
+            if let Some(d) = s.find("\"domain\":\".") {
+                let dot = d + "\"domain\":\"".len();
+                s.remove(dot);
+            }
+        }
+    }
+    s
+}
+
 /// Do what tinydroid.WebEngine wants: open SCALE FOLDER, page N, send N MESSAGE, place N .., shut N, quit; "there": is there a browser at all?
 pub fn tell(c: &str) -> bool {
     #[cfg(windows)]
@@ -171,7 +251,10 @@ pub fn tell(c: &str) -> bool {
         ("open", _) => { let d = format!("{}{m}", t.data); match start(&std::path::absolute(&d).map_or(d.clone(), |p| p.to_string_lossy().into_owned()), v.split(' ').next().unwrap_or("1")) { Ok(w) => t.web = Some(w), Err(e) => { eprintln!("web: {e}"); return false; } } }
         ("page", Some(w)) => w.add(n),
         // the engine knows the files of the device by the names they have on this computer
-        ("send", Some(w)) => if m.contains("\"tinydroid:\\/") { let d = std::path::absolute(&t.data).map_or(t.data.clone(), |p| p.to_string_lossy().into_owned()); w.send(n, &m.replace("\"tinydroid:\\/", &format!("\"{}/", d.replace('\\', "\\\\").replace('"', "\\\"")))); } else { w.send(n, m) },
+        ("send", Some(w)) => {
+            let m = sanitize_set_cookies(m);
+            if m.contains("\"tinydroid:\\/") { let d = std::path::absolute(&t.data).map_or(t.data.clone(), |p| p.to_string_lossy().into_owned()); w.send(n, &m.replace("\"tinydroid:\\/", &format!("\"{}/", d.replace('\\', "\\\\").replace('"', "\\\"")))); } else { w.send(n, &m) }
+        }
         ("shut", Some(w)) => w.shut(n),
         // it saves what pages have stored, and nobody has to wait for that
         ("quit", _) => { if let Some(mut w) = t.web.take() { w.own(0, 1, "Browser.close", "{}"); if let Some(mut p) = w.proc.take() { p.hang_up(); t.old = Some(p); } } }
@@ -218,4 +301,25 @@ pub fn kb() -> u64 {
     #[cfg(windows)]
     if edge() { return crate::os::web::kb(); }
     s().web.as_ref().and_then(|w| w.proc.as_ref()).map_or(0, |p| browser::kb(p.id()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_set_cookies;
+
+    #[test]
+    fn sanitizes_host_and_secure_cookie_prefixes() {
+        let input = r#"{"id":2,"method":"Network.setCookies","params":{"cookies":[{"name":"SID","value":"a","domain":"accounts.google.com","path":"\/o\/oauth2\/v2","secure":false},{"name":"OTHER","value":"x","domain":"example.com","path":"\/sub","secure":false},{"name":"__Secure-1PSID","value":"b","domain":".google.com","path":"\/o\/oauth2\/v2","secure":false},{"name":"__Host-1PLSID","value":"c{1}","domain":".accounts.google.com","path":"\/o\/oauth2\/v2","secure":false}]}}"#;
+        let out = sanitize_set_cookies(input);
+        assert!(out.contains(r#"{"name":"SID","value":"a","domain":"accounts.google.com","path":"/","secure":false}"#));
+        assert!(out.contains(r#"{"name":"OTHER","value":"x","domain":"example.com","path":"\/sub","secure":false}"#));
+        assert!(out.contains(r#"{"name":"__Secure-1PSID","value":"b","domain":".google.com","path":"\/o\/oauth2\/v2","secure":true}"#));
+        assert!(out.contains(r#"{"name":"__Host-1PLSID","value":"c{1}","domain":"accounts.google.com","path":"/","secure":true}"#));
+    }
+
+    #[test]
+    fn leaves_other_methods_untouched() {
+        let input = r#"{"id":1,"method":"Page.navigate","params":{"url":"https://example.com"}}"#;
+        assert!(matches!(sanitize_set_cookies(input), std::borrow::Cow::Borrowed(_)));
+    }
 }
