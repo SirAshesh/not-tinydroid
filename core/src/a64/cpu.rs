@@ -360,6 +360,8 @@ fn system(c: &mut Cpu, i: u32) {
             (3, x) if x == r(3, 14, 0, 0) => 24_000_000,  // CNTFRQ_EL0
             (3, x) if x == r(3, 14, 0, 2) || x == r(3, 14, 0, 1) => { c.now = (c.now + 1).max(unsafe { CLOCK }.map_or(0, |f| f() / 1000 * 24)); c.now }
             (3, x) if x == r(0, 0, 0, 0) => crate::profile::midr_el1(), // MIDR_EL1 consistent with /proc/cpuinfo
+            (3, x) if x == r(0, 0, 4, 0) => 0x0000_0000_0000_1111,      // ID_AA64PFR0_EL1: AArch64 EL0-3, FP & AdvSIMD implemented
+            (3, x) if x == r(0, 0, 6, 0) => 0x0000_0000_0001_1120,      // ID_AA64ISAR0_EL1: AES+PMULL, SHA1, SHA2, CRC32 (matches GUEST_HWCAP=0xfb)
             (3, x) if x >> 11 == 0 => 0,                  // ID registers: nothing optional
             _ => 0,
         };

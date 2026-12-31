@@ -17,6 +17,33 @@ pub fn die(s: &str) -> ! { super::last_line(format_args!("{}, at {}\n", s.trim_e
 pub fn grab(n: usize) -> usize { unsafe { VirtualAlloc(0, n, RESERVE | COMMIT, READWRITE) } }
 pub fn reserve(n: usize) -> usize { unsafe { VirtualAlloc(0, n, RESERVE, NOACCESS) } }
 pub fn commit(a: usize, n: usize) -> bool { unsafe { VirtualAlloc(a, n, COMMIT, READWRITE) != 0 } }
+/// Protect only committed writable/readonly pages in `[a, a + n)` (skipping NOACCESS/decommitted holes).
+pub fn cow_protect(a: usize, n: usize, p: i32) -> bool {
+    let want = if p == 3 { READWRITE } else if p == 1 { READONLY } else { NOACCESS };
+    let e = a.saturating_add(n);
+    let mut cur = a;
+    let mut any = false;
+    while cur < e {
+        let mut m = Mbi::default();
+        if unsafe { VirtualQuery(cur, &mut m, std::mem::size_of::<Mbi>()) } == 0 { break; }
+        let next = (m.base + m.size).min(e);
+        if next <= cur { break; }
+        if m.state == COMMIT && (m.prot == READWRITE || m.prot == READONLY) {
+            let mut old = 0;
+            if unsafe { VirtualProtect(cur, next - cur, want, &mut old) } != 0 { any = true; }
+        }
+        cur = next;
+    }
+    any
+}
+/// Upgrade a single committed `READONLY` 4 KiB page to `READWRITE` for fork COW; false if not committed+RO.
+pub fn cow_ro_to_rw(page: usize) -> bool {
+    let mut m = Mbi::default();
+    if unsafe { VirtualQuery(page, &mut m, std::mem::size_of::<Mbi>()) } == 0 { return false; }
+    if m.state != COMMIT || m.prot != READONLY { return false; }
+    let mut old = 0;
+    unsafe { VirtualProtect(page, PAGE, READWRITE, &mut old) != 0 }
+}
 /// 0 nobody may use it, 1 read, 3 read and write
 pub fn protect(a: usize, n: usize, p: i32) -> bool { let mut o = 0; unsafe { VirtualProtect(a, n, if p == 3 { READWRITE } else if p == 1 { READONLY } else { NOACCESS }, &mut o) != 0 } }
 /// Which of n pages take memory? Bit 0 of a byte for each.
@@ -113,6 +140,7 @@ static TOP: AtomicUsize = AtomicUsize::new(0);
 pub fn ghosts() -> (usize, usize) { let l = GHOST.load(Ordering::Relaxed); (l, TOP.load(Ordering::Relaxed).saturating_sub(l) / PAGE) }
 /// The same for its other blocks (a64/blocks.rs in the core)
 fn blocks() {
+    tinydroid_core::a64::child::set_cow_protect(cow_protect, cow_ro_to_rw);
     const LEN: usize = 1 << 30;
     // on Windows it starts at 64 KiB anyway
     let lo = reserve(LEN);

@@ -14,6 +14,7 @@ pub mod link;
 pub mod mem;
 pub mod one;
 pub mod page;
+pub mod real;
 pub mod sock;
 pub mod sound;
 pub mod vk;
@@ -49,7 +50,14 @@ unsafe extern "system" fn fault(p: *mut Ptrs) -> i32 {
     }
     if r.code != 0xc000_0005 { return 0; }
     // ghost.rs needs the lock of the device to find out, so it is asked last. 8: somebody jumped there, and no page that comes back helps with that
-    if r.info[0] != 8 && (crate::cold::fault(a) || heap::fault(a) || mem::fault(a, r.info[0] == 1) || tinydroid_core::ghost::fault(a) || tinydroid_core::ghost::there(a)) { return -1; }
+    if r.info[0] != 8 {
+        let is_write = r.info[0] == 1;
+        if is_write && tinydroid_core::a64::child::cow_fault(a) { return -1; }
+        if crate::cold::fault(a) || heap::fault(a) || mem::fault(a, is_write) || tinydroid_core::ghost::fault(a) || tinydroid_core::ghost::there(a) {
+            tinydroid_core::a64::child::cow_after_unpack(a, is_write);
+            return -1;
+        }
+    }
     // whoever is in the middle of the heap or of a table cannot be sent away: nobody else would ever get at it, and everything would stand still
     if heap::mine() || crate::cold::mine() || mem::mine() { last_words(p); }
     // code of an app that touched what is not there

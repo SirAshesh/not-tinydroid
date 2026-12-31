@@ -49,6 +49,8 @@ pub type Map = (u64, u64, String, u64, i32, u16);
 pub struct Proc {
     /// Path.mNativePath, once native code has asked for that field: what it points to is made when somebody reads it
     pub path: u64,
+    /// Executable.artMethod, once native code has asked for that field: what it points to is a readable method record
+    pub art_method: u64,
     pub ctx: HashMap<u32, Box<Ctx>>, // by VM thread
     pub ready: bool,
     pub scs: bool, /* where a thread's shadow stack got less room than it asked for */ short: std::collections::HashSet<u64>, pub tls: (u8, u32), /* the JNIEnv of the main thread, the table of functions that all begin with, and those of threads that are over */ pub env: u64, pub table: u64, pub envs: Vec<u64>, pub jvm: u64, pub ret: u64, pub park: u64,
@@ -80,7 +82,7 @@ pub struct Proc {
     /// how long whoever reads a socket waits, in ns, if somebody has said so (SO_RCVTIMEO), by number
     pub waits: HashMap<i32, u64>,
     /// the program that this process is, if it is not an app; who of it is here, what that has mapped, and the others (child.rs)
-    pub exe: String, /* with what it was started */ line: Vec<String>, pub who: super::child::Who, /* who has started the program */ pub from: u32, pub areas: super::child::Areas, pub aside: Vec<Box<super::child::Task>>, /* how the program itself has ended, by which signal if it was one, and whether nobody is left */ pub code: Option<i32>, pub fell: i32, pub empty: bool, /* the open files of its jobs (adb/exec.rs) */ pub spare: Vec<Option<crate::vfs::Fd>>, /* which of its descriptors end with execve */ pub ends: std::collections::BTreeSet<i32>,
+    pub exe: String, /* with what it was started */ line: Vec<String>, pub who: super::child::Who, /* who has started the program */ pub from: u32, pub areas: super::child::Areas, pub aside: Vec<Box<super::child::Task>>, pub app_children: Vec<Box<super::child::AppChild>>, pub traced_tids: HashMap<u32, u32>, pub auxv: Vec<(u64, u64)>, /* how the program itself has ended, by which signal if it was one, and whether nobody is left */ pub code: Option<i32>, pub fell: i32, pub empty: bool, /* the open files of its jobs (adb/exec.rs) */ pub spare: Vec<Option<crate::vfs::Fd>>, /* which of its descriptors end with execve */ pub ends: std::collections::BTreeSet<i32>,
     pub count: u64,
     pub hle_calls: u64,
     /// how often each of our functions was called the long way, by number
@@ -338,7 +340,9 @@ fn image(vm: &mut Vm, path: &str, args: &[String], envs: &[String], at: Option<u
     v.extend(&envs);
     v.push(0);
     // AT_HWCAP: floating point, SIMD, and the optional parts every phone has: AES, PMULL, SHA, CRC32
-    for (k, x) in [(3u64, ph), (4, 56), (5, phn), (6, 4096), (7, ib), (8, 0), (9, at.filter(|_| !alone).unwrap_or(entry)), (11, 10085), (12, 10085), (13, 10085), (14, 10085), (15, plat), (16, GUEST_HWCAP), (17, 100), (23, 0), (25, rnd), (26, 0), (31, exe), (0, 0)] { v.push(k); v.push(x); }
+    let auxv_pairs: [(u64, u64); 19] = [(3, ph), (4, 56), (5, phn), (6, 4096), (7, ib), (8, 0), (9, at.filter(|_| !alone).unwrap_or(entry)), (11, 10085), (12, 10085), (13, 10085), (14, 10085), (15, plat), (16, GUEST_HWCAP), (17, 100), (23, 0), (25, rnd), (26, 0), (31, exe), (0, 0)];
+    vm.proc().auxv = auxv_pairs.to_vec();
+    for (k, x) in auxv_pairs { v.push(k); v.push(x); }
     let sp = (top - v.len() as u64 * 8) & !15;
     for (i, x) in v.iter().enumerate() { w64(sp + i as u64 * 8, *x); }
     let mut cpu = Cpu::default();
@@ -682,6 +686,10 @@ fn go(vm: &mut Vm, budget: u32, nudged: bool) -> NRes {
                 }
             }
             s => {
+                if let Some(handled) = super::child::ptrace_stop(vm, c, &s) {
+                    if handled { continue; }
+                    return Err(Trap::Yield);
+                }
                 if let Some(again) = super::signal::fault(vm, c, &s) { if again { return Err(Trap::Yield); } continue; }
                 if fell(vm, c, &s) { return Err(Trap::Yield); }
                 return Err(die(vm, c, "", &s));
@@ -985,7 +993,16 @@ pub(super) fn new_native(vm: &mut Vm) -> u32 {
 }
 fn clone_thread(vm: &mut Vm, c: &mut Ctx, a: &[u64; 6]) -> NRes {
     let (flags, stack, ptid, tls, ctid) = (a[0], a[1], a[2], a[3], a[4]);
-    if flags & 0x10000 == 0 { return if flags & 0x100 == 0 && super::child::lone(vm) { super::child::split(vm, c, a) } else { super::child::fork(vm, c, a) }; }
+    if super::trace::enabled() {
+        trace_event(vm, c, "clone", format!("flags=0x{flags:x}, stack=0x{stack:x}, ptid=0x{ptid:x}, tls=0x{tls:x}, ctid=0x{ctid:x}"), 0);
+    }
+    if flags & 0x10000 == 0 {
+        let r = if flags & 0x100 == 0 && super::child::lone(vm) { super::child::split(vm, c, a) } else { super::child::fork(vm, c, a) };
+        if super::trace::enabled() {
+            if let Ok(v) = r { trace_event(vm, c, "fork_ret", format!("flags=0x{flags:x}"), v as i64); }
+        }
+        return r;
+    }
     let me = vm.t().id;
     let owner = vm.proc().bridge.remove(&me);
     let id = match owner { Some(t) => t as u32, None => new_native(vm) };
@@ -1005,14 +1022,16 @@ fn clone_thread(vm: &mut Vm, c: &mut Ctx, a: &[u64; 6]) -> NRes {
 }
 /// Consistent ARM64 AT_HWCAP advertised across auxv, /proc/self/auxv, and /proc/cpuinfo:
 /// FP | ASIMD | AES | PMULL | SHA1 | SHA2 | CRC32 (matches interpreter/JIT support).
-const GUEST_HWCAP: u64 = 0xfb;
+pub(super) const GUEST_HWCAP: u64 = 0xfb;
 
 fn stat_out(p: u64, s: &Stat, uid: u32) {
     let b = sl(p, 128);
     b.fill(0);
     let (sec, ns) = ((s.mtime / 1000) as u64, (s.mtime % 1000) as u64 * 1_000_000);
-    // st_dev = 0xfd00 (major 0xfd, minor 0) matches "fd:00" advertised in /proc/self/maps.
-    w64(p, 0xfd00); w64(p + 8, s.ino); w32(p + 16, s.mode); w32(p + 20, s.nlink); w32(p + 24, uid); w32(p + 28, uid); w64(p + 32, s.dev()); w64(p + 48, s.size); w32(p + 56, 4096); w64(p + 64, (s.size + 511) / 512);
+    // Real files on /system & /data report st_dev = 0xfd00 (fd:00) matching /proc/self/maps;
+    // virtual /proc/ entries (ino tagged with 1 << 48) report a virtual procfs device (0:5).
+    let st_dev = if s.ino >> 48 == 1 { 5u64 } else { 0xfd00u64 };
+    w64(p, st_dev); w64(p + 8, s.ino); w32(p + 16, s.mode); w32(p + 20, s.nlink); w32(p + 24, uid); w32(p + 28, uid); w64(p + 32, s.dev()); w64(p + 48, s.size); w32(p + 56, 4096); w64(p + 64, (s.size + 511) / 512);
     for k in 0..3 { w64(p + 72 + k * 16, sec); w64(p + 80 + k * 16, ns); }
 }
 
@@ -1037,8 +1056,9 @@ fn statx_out(p: u64, s: &Stat, uid: u32) {
     }
     w32(p + 128, ((dev >> 8) & 0xfff) as u32);
     w32(p + 132, (dev & 0xff) as u32);
-    w32(p + 136, 0xfd);
-    w32(p + 140, 0);
+    let (dev_maj, dev_min) = if s.ino >> 48 == 1 { (0u32, 5u32) } else { (0xfd, 0) };
+    w32(p + 136, dev_maj);
+    w32(p + 140, dev_min);
 }
 fn path_at(vm: &mut Vm, dir: i32, p: u64) -> String {
     let s = unsafe { cstr(p) };
@@ -1057,14 +1077,20 @@ const MADE: &[&str] = &["/dev/ashmem", "/dev/fd", "/dev/null", "/dev/ptmx", "/de
 const CPUS: &str = "/sys/devices/system/cpu";
 fn folder(vm: &mut Vm, p: &str) -> Option<Vec<String>> {
     let me = super::child::me(vm);
+    let par = super::child::first();
     match p {
-        "/proc/self/task" => return Some(vm.threads.iter().flatten().filter(|t| !t.held).map(|t| if t.id == vm.main_tid { me } else { t.id }.to_string()).collect()),
-        "/proc/self/fd" => return Some(vm.ext.files.fds.iter().enumerate().filter(|f| f.1.is_some()).map(|f| f.0.to_string()).collect()),
+        "/proc/self/task" => {
+            if me != par && vm.proc().exe.is_empty() { return Some(vec![me.to_string()]); }
+            return Some(vm.threads.iter().flatten().filter(|t| !t.held).map(|t| if t.id == vm.main_tid { me } else { t.id }.to_string()).collect());
+        }
+        "/proc/parent/task" => return Some(vm.threads.iter().flatten().filter(|t| !t.held).map(|t| if t.id == vm.main_tid { par } else { t.id }.to_string()).collect()),
+        "/proc/self/fd" | "/proc/parent/fd" => return Some(vm.ext.files.fds.iter().enumerate().filter(|f| f.1.is_some()).map(|f| f.0.to_string()).collect()),
         "/dev/pts" => return Some(vm.ext.files.terminals()),
         _ => {}
     }
-    let part = p.strip_prefix("/proc/self/task/").map(|t| t.parse().is_ok_and(|t: usize| t as u32 == me || vm.threads.get(t).is_some_and(|t| t.is_some())));
-    let q = if part == Some(true) { "/proc/self".into() } else { first(vm, p) };
+    let part = p.strip_prefix("/proc/self/task/").or_else(|| p.strip_prefix("/proc/parent/task/"))
+        .map(|t| t.parse().is_ok_and(|t: usize| t as u32 == me || t as u32 == par || vm.threads.get(t).is_some_and(|t| t.is_some())));
+    let q = if part == Some(true) || p == "/proc/parent" { "/proc/self".into() } else { first(vm, p) };
     let mut v: Vec<String> = vec![];
     for n in MADE.iter().filter_map(|m| m.strip_prefix(&*q)?.strip_prefix('/')?.split('/').next()) { if !v.iter().any(|x| x == n) { v.push(n.into()); } }
     if v.is_empty() { return None; }
@@ -1086,8 +1112,8 @@ fn first(vm: &Vm, p: &str) -> String {
 /// What lies in a folder, also in one that no storage has
 pub fn list(vm: &mut Vm, p: &str) -> Result<Vec<String>, i32> {
     let q = own(vm, &norm(p));
-    if q == "/proc/self/root" { return vm.ext.files.list("/"); }
-    if q == "/proc/self/map_files" { return Err(EACCES); }
+    if q == "/proc/self/root" || q == "/proc/parent/root" { return vm.ext.files.list("/"); }
+    if q == "/proc/self/map_files" || q == "/proc/parent/map_files" { return Err(EACCES); }
     if made(&q) { return match folder(vm, &q) { Some(v) => Ok(v), None => stat_path(vm, &q, true).and(Err(20)) }; }
     let mut v = match vm.ext.files.list(p) {
         Err(ENOENT) if matches!(q.as_str(), "/system/lib64/hw" | "/vendor/lib64/hw") => vec![],
@@ -1232,7 +1258,7 @@ pub(super) fn dump_trace(vm: &mut Vm, c: &Ctx, reason: &str) {
         let s = String::from_utf8_lossy(&maps);
         let all: Vec<&str> = s.lines().collect();
         vm.log(5, "syscall-dump", &format!("=== snapshot /proc/self/maps ({} lines, key entries) ===", all.len()));
-        for l in all.iter().filter(|l| l.contains("libc.so") || l.contains("linker64") || l.contains("libanogs") || l.contains("libanort") || l.contains("libEGL") || l.contains("liblog") || l.contains("[stack]") || l.contains("rwxp") || l.contains("r-xp 00000000 00:00 0")) {
+        for l in all.iter().filter(|l| l.contains("libc.so") || l.contains("linker64") || l.contains("libanogs") || l.contains("libanort") || l.contains("libsupercell") || l.contains("libEGL") || l.contains("liblog") || l.contains("[stack]") || l.contains("rwxp") || l.contains("r-xp 00000000 00:00 0")) {
             vm.log(5, "syscall-dump", l);
         }
     }
@@ -1269,14 +1295,17 @@ fn own(vm: &mut Vm, r: &str) -> String {
     if let Some(x) = r.strip_prefix("/proc/self/net/") { return format!("/proc/net/{x}"); }
     if let Some(x) = r.strip_prefix("/proc/self/root/") { return own(vm, &format!("/{x}")); }
     let me = r[6..].split('/').next().unwrap();
-    if me.parse().is_ok_and(|p| p == super::child::me(vm) || vm.realms.of(p).is_some()) { return own(vm, &format!("/proc/self{}", &r[6 + me.len()..])); }
-    if let Some(x) = r.strip_prefix("/proc/self/task/") {
+    let cur_pid = super::child::me(vm);
+    let par_pid = super::child::first();
+    if me.parse().is_ok_and(|p| p == cur_pid || vm.realms.of(p).is_some()) { return own(vm, &format!("/proc/self{}", &r[6 + me.len()..])); }
+    if cur_pid != par_pid && me.parse::<u32>().is_ok_and(|p| p == par_pid) { return own(vm, &format!("/proc/parent{}", &r[6 + me.len()..])); }
+    if let Some((pfx, x)) = r.strip_prefix("/proc/self/task/").map(|x| ("/proc/self", x)).or_else(|| r.strip_prefix("/proc/parent/task/").map(|x| ("/proc/parent", x))) {
         if let Some((tid_s, t)) = x.split_once('/') {
             // Preserve per-thread status/comm/stat so each thread sees its own Tid & Name.
             if matches!(t, "status" | "comm" | "stat") && tid_s.parse::<u32>().is_ok() {
-                return format!("/proc/self/task/{tid_s}/{t}");
+                return format!("{pfx}/task/{tid_s}/{t}");
             }
-            return format!("/proc/self/{t}");
+            return format!("{pfx}/{t}");
         }
     }
     r.to_string()
@@ -1285,9 +1314,9 @@ fn own(vm: &mut Vm, r: &str) -> String {
 pub fn proc_link(vm: &mut Vm, p: &str) -> Option<String> {
     if !made(p) { return None; }
     let p = own(vm, &norm(p));
-    if p == "/proc/self/exe" { let e = &vm.ext.native.exe; return Some(if e.is_empty() { hle::APP.into() } else { e.clone() }); }
-    if p == "/proc/self/root" { return Some("/".into()); }
-    if p == "/proc/self/cwd" { let c = vm.proc().cwd.clone(); return Some(if c.is_empty() { "/".into() } else { c }); }
+    if p == "/proc/self/exe" || p == "/proc/parent/exe" { let e = &vm.ext.native.exe; return Some(if e.is_empty() { hle::APP.into() } else { e.clone() }); }
+    if p == "/proc/self/root" || p == "/proc/parent/root" { return Some("/".into()); }
+    if p == "/proc/self/cwd" || p == "/proc/parent/cwd" { let c = vm.proc().cwd.clone(); return Some(if c.is_empty() { "/".into() } else { c }); }
     if let Some(l) = vm.ext.files.behind(&p) {
         if l.starts_with('/') { return Some(l); }
     }
@@ -1322,9 +1351,9 @@ pub fn stat_path(vm: &mut Vm, path: &str, follow: bool) -> Result<Stat, i32> {
         if let Some(l) = proc_link(vm, &p) {
             if !follow { return Ok(Stat { mode: S_LNK | 0o777, size: l.len() as u64, mtime: 0, ino: 1 << 48 | 2, nlink: 1 }); }
             // the same file as the one that it leads to: realpath compares them (.NET)
-            if p == "/proc/self/exe" { let e = running(vm); return vm.ext.files.stat(&e, true); }
-            if p == "/proc/self/root" { return Ok(Stat { mode: S_DIR | 0o755, size: 4096, mtime: 0, ino: 2, nlink: 2 }); }
-            if p == "/proc/self/cwd" { let c = vm.proc().cwd.clone(); return vm.ext.files.stat(if c.is_empty() { "/" } else { &c }, true); }
+            if p == "/proc/self/exe" || p == "/proc/parent/exe" { let e = running(vm); return vm.ext.files.stat(&e, true); }
+            if p == "/proc/self/root" || p == "/proc/parent/root" { return Ok(Stat { mode: S_DIR | 0o755, size: 4096, mtime: 0, ino: 2, nlink: 2 }); }
+            if p == "/proc/self/cwd" || p == "/proc/parent/cwd" { let c = vm.proc().cwd.clone(); return vm.ext.files.stat(if c.is_empty() { "/" } else { &c }, true); }
         }
         if let Some(f) = numbered(&p) {
             let proc_p = vm.ext.files.get(f).ok().and_then(|o| {
@@ -1340,9 +1369,9 @@ pub fn stat_path(vm: &mut Vm, path: &str, follow: bool) -> Result<Stat, i32> {
         if vm.ext.files.behind(&p).is_some() { return vm.ext.files.stat(&p, follow); }
         // numbers no real file can have: the linker tells libraries apart by them
         let ino = p.bytes().fold(1u64 << 48, |h, c| h.wrapping_mul(31).wrapping_add(c as u64) & 0xffff_ffff | 1 << 48);
-        if p == "/proc/self/map_files" { return Ok(Stat { mode: S_DIR | 0o500, size: 0, mtime: 0, ino, nlink: 2 }); }
+        if p == "/proc/self/map_files" || p == "/proc/parent/map_files" { return Ok(Stat { mode: S_DIR | 0o500, size: 0, mtime: 0, ino, nlink: 2 }); }
         if folder(vm, &p).is_some() { return Ok(Stat { mode: S_DIR | 0o555, size: 0, mtime: 0, ino, nlink: 2 }); }
-        if p == "/proc/self/mem" { return Ok(Stat { mode: S_REG | 0o600, size: 0, mtime: 0, ino, nlink: 1 }); }
+        if p == "/proc/self/mem" || p == "/proc/parent/mem" { return Ok(Stat { mode: S_REG | 0o600, size: 0, mtime: 0, ino, nlink: 1 }); }
         if p.starts_with("/dev/") { return vm.ext.files.stat(&p, follow); }
         return proc_file(vm, &p).map(|_| Stat { mode: S_REG | 0o444, size: 0, mtime: 0, ino, nlink: 1 }).ok_or(2);
     }
@@ -1378,14 +1407,19 @@ const MOUNTS: [(&str, &str, &str, &str); 6] = [("/dev/block/dm-0", "/", "ext4", 
 /// Files under /proc that are made on demand.
 fn proc_file(vm: &mut Vm, p: &str) -> Option<Vec<u8>> {
     if !p.starts_with("/proc") && !p.starts_with("/sys") { return None; }
-    let (task_tid, canonical) = if let Some(rest) = p.strip_prefix("/proc/self/task/") {
+    let (for_parent, p_norm) = if let Some(rest) = p.strip_prefix("/proc/parent/") {
+        (true, format!("/proc/self/{rest}"))
+    } else {
+        (false, p.to_string())
+    };
+    let (task_tid, canonical) = if let Some(rest) = p_norm.strip_prefix("/proc/self/task/") {
         let (tid_s, leaf) = rest.split_once('/')?;
         let tid = tid_s.parse::<u32>().ok()?;
-        let exists = tid == super::child::me(vm) || vm.threads.get(tid as usize).is_some_and(|t| t.is_some());
+        let exists = tid == super::child::me(vm) || tid == super::child::first() || vm.threads.get(tid as usize).is_some_and(|t| t.is_some());
         if !exists { return None; }
         (Some(tid), format!("/proc/self/{leaf}"))
     } else {
-        (None, p.to_string())
+        (None, p_norm)
     };
     let p = canonical.as_str();
     let uid = vm.uid();
@@ -1402,7 +1436,13 @@ fn proc_file(vm: &mut Vm, p: &str) -> Option<Vec<u8>> {
         } else {
             "app_process64".to_string()
         };
-        (pr.who.pid, pr.who.of, pr.who.group, c)
+        if for_parent {
+            let par = super::child::first();
+            (par, 512, par, c)
+        } else {
+            let ppid = if pr.exe.is_empty() && pr.who.pid == super::child::first() && pr.from == 0 { 512 } else { pr.who.of };
+            (pr.who.pid, ppid, pr.who.group, c)
+        }
     };
     let (pid_field, comm, sigblk) = if let Some(tid) = task_tid {
         let lookup_tid = if tid == me { vm.main_tid } else { tid };
@@ -1476,19 +1516,23 @@ fn proc_file(vm: &mut Vm, p: &str) -> Option<Vec<u8>> {
         "/proc/self/wchan" => b"0".to_vec(),
         "/proc/self/environ" => b"ANDROID_ROOT=/system\0ANDROID_DATA=/data\0ANDROID_STORAGE=/storage\0EXTERNAL_STORAGE=/sdcard\0PATH=/system/bin:/system/xbin\0".to_vec(),
         "/proc/self/auxv" => {
-            let uid = vm.uid() as u64;
-            let pairs: [(u64, u64); 10] = [
-                (6, 4096),        // AT_PAGESZ
-                (11, uid),        // AT_UID
-                (12, uid),        // AT_EUID
-                (13, uid),        // AT_GID
-                (14, uid),        // AT_EGID
-                (16, GUEST_HWCAP),// AT_HWCAP
-                (17, 100),        // AT_CLKTCK
-                (23, 0),          // AT_SECURE
-                (26, 0),          // AT_HWCAP2
-                (0, 0),           // AT_NULL
-            ];
+            let pairs = if !vm.proc().auxv.is_empty() {
+                vm.proc().auxv.clone()
+            } else {
+                let uid = vm.uid() as u64;
+                vec![
+                    (6, 4096),        // AT_PAGESZ
+                    (11, uid),        // AT_UID
+                    (12, uid),        // AT_EUID
+                    (13, uid),        // AT_GID
+                    (14, uid),        // AT_EGID
+                    (16, GUEST_HWCAP),// AT_HWCAP
+                    (17, 100),        // AT_CLKTCK
+                    (23, 0),          // AT_SECURE
+                    (26, 0),          // AT_HWCAP2
+                    (0, 0),           // AT_NULL
+                ]
+            };
             let mut out = Vec::with_capacity(pairs.len() * 16);
             for (k, v) in pairs {
                 out.extend_from_slice(&k.to_le_bytes());
@@ -1501,8 +1545,9 @@ fn proc_file(vm: &mut Vm, p: &str) -> Option<Vec<u8>> {
             let fdsize = vm.ext.files.fds.len().next_power_of_two().max(256);
             let sigign = super::signal::deaf(vm);
             let sigcgt = vm.proc().sigs.iter().filter(|(_, h)| h[0] > 1).fold(0u64, |m, (k, _)| { let s = *k & 0xff; if (1..=64).contains(&s) { m | (1u64 << (s - 1)) } else { m } });
+            let tracer = vm.proc().traced_tids.get(&pid_field).copied().unwrap_or(0);
             format!(
-                "Name:\t{comm}\nState:\tR (running)\nTgid:\t{me}\nNgid:\t0\nPid:\t{pid_field}\nPPid:\t{of}\nTracerPid:\t0\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{uid}\t{uid}\t{uid}\t{uid}\nFDSize:\t{fdsize}\nGroups:\t3003 9997 20085 50085\nVmPeak:\t{0} kB\nVmSize:\t{0} kB\nVmHWM:\t{1} kB\nVmRSS:\t{1} kB\nThreads:\t{threads}\nSigQ:\t0/30000\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\nSigBlk:\t{sigblk:016x}\nSigIgn:\t{sigign:016x}\nSigCgt:\t{sigcgt:016x}\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\nSeccomp:\t0\n",
+                "Name:\t{comm}\nState:\tR (running)\nTgid:\t{me}\nNgid:\t0\nPid:\t{pid_field}\nPPid:\t{of}\nTracerPid:\t{tracer}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{uid}\t{uid}\t{uid}\t{uid}\nFDSize:\t{fdsize}\nGroups:\t3003 9997 20085 50085\nVmPeak:\t{0} kB\nVmSize:\t{0} kB\nVmHWM:\t{1} kB\nVmRSS:\t{1} kB\nThreads:\t{threads}\nSigQ:\t0/30000\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\nSigBlk:\t{sigblk:016x}\nSigIgn:\t{sigign:016x}\nSigCgt:\t{sigcgt:016x}\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\nSeccomp:\t0\n",
                 rss * 4, rss
             ).into_bytes()
         }
@@ -1606,11 +1651,11 @@ fn open_at(vm: &mut Vm, path: &str, flags: i32, mode: u32) -> Result<i32, i32> {
         if vm.ext.files.behind(path).is_some() { return vm.ext.files.open(path, flags, mode); }
         // a pipe has no path: the same one once more, which is how a shell hands over what another program says (`<(…)`)
         if let Some(f) = numbered(path) { let f = vm.ext.files.get(f).map_err(|_| 2)?; return Ok(vm.ext.files.add_fd(f)); }
-        if path == "/proc/self/exe" { let e = running(vm); return vm.ext.files.open(&e, flags, mode); }
-        if path == "/proc/self/root" { return if flags & 3 != 0 { Err(21) } else { Ok(vm.ext.files.add(OpenFile { kind: FKind::Dir, pos: 0, flags, path: "/".into() })) }; }
-        if path == "/proc/self/cwd" { let c = vm.proc().cwd.clone(); return if flags & 3 != 0 { Err(21) } else { Ok(vm.ext.files.add(OpenFile { kind: FKind::Dir, pos: 0, flags, path: if c.is_empty() { "/".into() } else { c } })) }; }
-        if path == "/proc/self/map_files" { return Err(13); } // EACCES for non-root untrusted_app
-        if path == "/proc/self/mem" { return Ok(vm.ext.files.add(OpenFile { kind: FKind::GuestMem, pos: 0, flags, path: path.into() })); }
+        if path == "/proc/self/exe" || path == "/proc/parent/exe" { let e = running(vm); return vm.ext.files.open(&e, flags, mode); }
+        if path == "/proc/self/root" || path == "/proc/parent/root" { return if flags & 3 != 0 { Err(21) } else { Ok(vm.ext.files.add(OpenFile { kind: FKind::Dir, pos: 0, flags, path: "/".into() })) }; }
+        if path == "/proc/self/cwd" || path == "/proc/parent/cwd" { let c = vm.proc().cwd.clone(); return if flags & 3 != 0 { Err(21) } else { Ok(vm.ext.files.add(OpenFile { kind: FKind::Dir, pos: 0, flags, path: if c.is_empty() { "/".into() } else { c } })) }; }
+        if path == "/proc/self/map_files" || path == "/proc/parent/map_files" { return Err(13); } // EACCES for non-root untrusted_app
+        if path == "/proc/self/mem" || path == "/proc/parent/mem" { return Ok(vm.ext.files.add(OpenFile { kind: FKind::GuestMem, pos: 0, flags, path: path.into() })); }
         if folder(vm, path).is_some() { return if flags & 3 != 0 { Err(21) } else { Ok(vm.ext.files.add(OpenFile { kind: FKind::Dir, pos: 0, flags, path: path.into() })) }; }
         // (since Android 10: those who ask the library do not notice)
         if path == "/dev/ashmem" && vm.ext.fw.target > 28 { return Err(13); }
@@ -1998,7 +2043,7 @@ fn syscall(vm: &mut Vm, c: &mut Ctx, nr: u64, mut a: [u64; 6]) -> NRes {
         233 => { if a[2] == 4 { super::jit::invalidate(a[0], a[1]); } vm.ext.files.fs.madvise(a[0], a[1] as usize, a[2] as i32); 0 }
         227 => { vm.ext.files.fs.msync(a[0], a[1] as usize); 0 }
         82 | 83 => match crate::fw::proxy::sync(vm, fd, c.pend == Pend::None) { Ok(Some(_)) => 0, Ok(None) => return block_fd(vm, c, u64::MAX, &[fd]), Err(x) => -(x as i64) },
-        228 | 229 | 230 | 231 | 223 | 81 | 54 | 55 | 99 | 118 | 119 | 122 | 164 | 283 | 91 | 143..=147 | 149 | 159 | 213 | 267 => 0,
+        228 | 229 | 230 | 231 | 223 | 81 | 54 | 55 | 99 | 118 | 119 | 122 | 164 | 91 | 143..=147 | 149 | 159 | 213 | 267 => 0,
         148 | 150 => { for p in &a[..3] { w32(*p, uid); } 0 }
         88 => {
             // (no name: the file is open)
@@ -2029,13 +2074,13 @@ fn syscall(vm: &mut Vm, c: &mut Ctx, nr: u64, mut a: [u64; 6]) -> NRes {
         140 => { if a[0] == 0 { if let Some(t) = vm.by_tid(a[1] as i32) { t.nice = (a[2] as i32).clamp(-20, 19); } } 0 }
         141 => 20 - if a[0] == 0 { vm.by_tid(a[1] as i32).map_or(0, |t| t.nice) as i64 } else { 0 },
         168 => { if a[0] != 0 { w32(a[0], 0); } if a[1] != 0 { w32(a[1], 0); } 0 }
-        172 if vm.t().realm != 0 => vm.pid() as i64, 172 => super::child::me(vm) as i64, 157 if !vm.proc().exe.is_empty() => { let p = vm.proc(); p.who.group = p.who.pid; p.who.pid as i64 } 173 => { let p = vm.proc(); if p.who.pid == super::child::first() { p.from.max(1) as i64 } else { p.who.of as i64 } } 154 => { super::child::regroup(vm, a[0] as u32, a[1] as u32); 0 } 155 | 156 => super::child::group(vm, if nr == 155 { a[0] as u32 } else { 0 }) as i64, 174..=177 => uid as i64, 178 => if c.tid == vm.main_tid { super::child::me(vm) as i64 } else { c.tid as i64 },
+        172 if vm.t().realm != 0 => vm.pid() as i64, 172 => super::child::me(vm) as i64, 157 if !vm.proc().exe.is_empty() => { let p = vm.proc(); p.who.group = p.who.pid; p.who.pid as i64 } 173 => { let p = vm.proc(); if p.who.pid == super::child::first() { if p.from != 0 { p.from as i64 } else if p.exe.is_empty() { 512 } else { 1 } } else { p.who.of as i64 } } 154 => { super::child::regroup(vm, a[0] as u32, a[1] as u32); 0 } 155 | 156 => super::child::group(vm, if nr == 155 { a[0] as u32 } else { 0 }) as i64, 174..=177 => uid as i64, 178 => if c.tid == vm.main_tid { super::child::me(vm) as i64 } else { c.tid as i64 },
         96 => { c.clear_tid = a[0]; if c.tid == vm.main_tid { super::child::me(vm) as i64 } else { c.tid as i64 } }
         93 | 94 => {
             if super::child::lone(vm) || nr == 94 && super::child::others(vm) { return super::child::exit(vm, c, Some(a[0] as i32 & 255)); }
             // (the first thread of a program has ended with pthread_exit: the program goes on until the last one has)
             if nr == 93 && c.tid == vm.main_tid && !vm.proc().exe.is_empty() { vm.t().wake_at = vm.host.now() + 20_000_000; return Err(Trap::Block(Wait::Sleep)); }
-            if nr == 94 { vm.log(6, "native", &format!("exit_group({}) from {}", a[0], "native code")); let r = report(vm, c, &Stop::Svc); vm.log(6, "native", &r); if a[0] as i32 != 0 && vm.t().realm == 0 { let at = upper(vm, c); crate::fall::closed(vm, a[0] as i32, at); vm.ext.fw.cmds.push(format!("crash it closed itself, code {}", a[0] as i32)); } return Err(Trap::Exit(a[0] as i32)); }
+            if nr == 94 { vm.log(6, "native", &format!("exit_group({}) from {}", a[0], "native code")); let r = report(vm, c, &Stop::Svc); vm.log(6, "native", &r); if a[0] as i32 != 0 { dump_trace(vm, c, &format!("exit_group({})", a[0] as i32)); } if a[0] as i32 != 0 && vm.t().realm == 0 { let at = upper(vm, c); crate::fall::closed(vm, a[0] as i32, at); vm.ext.fw.cmds.push(format!("crash it closed itself, code {}", a[0] as i32)); } return Err(Trap::Exit(a[0] as i32)); }
             // (whoever waits for its end looks at once at what it has written)
             if !c.late.is_empty() { super::jni::settle(vm, c); }
             if c.clear_tid != 0 { let p = c.clear_tid; w32(p, 0); wake_futex(vm, p, 1); }
@@ -2087,6 +2132,10 @@ fn syscall(vm: &mut Vm, c: &mut Ctx, nr: u64, mut a: [u64; 6]) -> NRes {
             if sig == 6 {
                 dump_trace(vm, c, &format!("abort signal 6 (nr={nr}, target={who})"));
                 return Err(die(vm, c, "native code called abort()", &Stop::Svc));
+            }
+            if matches!(sig, 4 | 5 | 7 | 8 | 11) {
+                dump_trace(vm, c, &format!("fatal signal {sig} (nr={nr}, target={who})"));
+                return Err(die(vm, c, &format!("native code raised signal {sig}"), &Stop::Svc));
             }
             0
         }
@@ -2141,7 +2190,7 @@ fn syscall(vm: &mut Vm, c: &mut Ctx, nr: u64, mut a: [u64; 6]) -> NRes {
             let rv = match a[0] {
                 15 => { let n = unsafe { cstr(a[1]) }; vm.t().name = n.clone(); c.name = n; 0 }
                 16 => { let n = c.name.clone(); let b = sl(a[1], 16); b.fill(0); let k = n.len().min(15); b[..k].copy_from_slice(&n.as_bytes()[..k]); 0 }
-                3 => 1,
+                3 => if vm.proc().exe.is_empty() { 0 } else { 1 },
                 21 => 0,
                 // PR_SET_VMA (0x53564d41), PR_SET_VMA_ANON_NAME (0): label anonymous VMAs in /proc/self/maps
                 0x5356_4d41 if a[1] == 0 => {

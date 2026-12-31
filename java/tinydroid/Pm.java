@@ -191,55 +191,37 @@ public abstract class Pm extends IPackageManager.Stub {
     /** The libraries that it brings, in its archives */
     private String[] made() { if (made == null) { ApplicationInfo a = app.applicationInfo; made = Sys.libs(a.splitSourceDirs == null ? a.sourceDir : a.sourceDir + ":" + String.join(":", a.splitSourceDirs)); } return made; }
     private boolean has(String lib) { for (String n : made()) if (n.equals(lib)) return true; return false; }
+    /** Some see all others: stores and the like, which ask for that, and those that are so old that nobody had to ask. */
+    private boolean all() { return app != null && (app.applicationInfo.targetSdkVersion < 30 || app.requestedPermissions.contains("android.permission.QUERY_ALL_PACKAGES") || home()); }
     /** Others see it if they are stores and the like, which ask for that, or so old that nobody had to ask. */
-    boolean sees() { return app != null && (app.applicationInfo.targetSdkVersion < 30 || app.requestedPermissions.contains("android.permission.QUERY_ALL_PACKAGES") || home()); }
-    private boolean queriesLoaded;
-    private final ArraySet<String> queriesPkgs = new ArraySet<>(), queriesAuths = new ArraySet<>();
-    private final ArrayList<IntentFilter> queriesIntents = new ArrayList<>();
-    private synchronized void loadQueries() {
-        if (queriesLoaded || app == null) return;
-        queriesLoaded = true;
-        String path = app.baseCodePath;
-        if (path == null) return;
-        try (android.content.res.AssetManager am = new android.content.res.AssetManager.Builder().addApkAssets(android.content.res.ApkAssets.loadFromPath(path)).build();
-             android.content.res.XmlResourceParser x = am.openXmlResourceParser("AndroidManifest.xml")) {
-            final String NS = "http://schemas.android.com/apk/res/android";
-            int ev, qDepth = -1;
-            IntentFilter cur = null;
-            while ((ev = x.next()) != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
-                if (ev == org.xmlpull.v1.XmlPullParser.START_TAG) {
-                    String tag = x.getName();
-                    if ("queries".equals(tag) && qDepth < 0) qDepth = x.getDepth();
-                    else if (qDepth >= 0 && x.getDepth() == qDepth + 1) {
-                        if ("package".equals(tag)) { String n = x.getAttributeValue(NS, "name"); if (n != null) queriesPkgs.add(n); }
-                        else if ("provider".equals(tag)) { String a = x.getAttributeValue(NS, "authorities"); if (a != null) for (String s : a.split(";")) if (!s.isEmpty()) queriesAuths.add(s); }
-                        else if ("intent".equals(tag)) cur = new IntentFilter();
-                    } else if (cur != null) {
-                        if ("action".equals(tag)) { String n = x.getAttributeValue(NS, "name"); if (n != null) cur.addAction(n); }
-                        else if ("category".equals(tag)) { String n = x.getAttributeValue(NS, "name"); if (n != null) cur.addCategory(n); }
-                        else if ("data".equals(tag)) {
-                            String s = x.getAttributeValue(NS, "scheme"); if (s != null) cur.addDataScheme(s);
-                            String h = x.getAttributeValue(NS, "host"); if (h != null) cur.addDataAuthority(h, x.getAttributeValue(NS, "port"));
-                            String m = x.getAttributeValue(NS, "mimeType"); if (m != null) try { cur.addDataType(m); } catch (IntentFilter.MalformedMimeTypeException e) { }
-                        }
-                    }
-                } else if (ev == org.xmlpull.v1.XmlPullParser.END_TAG) {
-                    if (cur != null && "intent".equals(x.getName())) { queriesIntents.add(cur); cur = null; }
-                    if (qDepth >= 0 && x.getDepth() == qDepth) qDepth = -1;
-                }
-            }
-        } catch (Throwable e) { android.util.Log.w("tinydroid", "queries of " + app.packageName, e); }
-    }
+    boolean sees() { return all(); }
+    private volatile Queries queries;
+    /** (two that ask at the same time may both read them, and find the same) */
+    private Queries queries() { Queries q = queries; if (q == null) queries = q = new Queries(app); return q; }
+    /** Does the app that runs see this one? Whoever tells it something about others asks here. */
+    boolean sees(Apps.App a) { return app != null && a != null && (a.pkg.equals(app.packageName) || all() || Realm.now() != 0 || Realm.hasPackage(a.pkg) || MicroG.isPeer(a.pkg) || queries().sees(a)); }
     boolean sees(String n) {
         if (n == null) return false;
         if ("android".equals(n) || app != null && app.packageName.equals(n)) return true;
-        if (sees() || Realm.now() != 0 || Realm.hasPackage(n)) return true;
+        if (all() || Realm.now() != 0 || Realm.hasPackage(n)) return true;
         if (MicroG.isPeer(n) && Apps.find(n) != null) return true;
-        if (MicroG.hasAny() || app != null && app.applicationInfo.targetSdkVersion >= 30) {
-            loadQueries();
-            if (queriesPkgs.contains(n)) return true;
+        return seen(n) != null;
+    }
+    /** The app of this name, if it is there and the one that runs sees it */
+    private Apps.App seen(String n) { if (app == null || !n.equals(app.packageName) && !all() && Realm.now() == 0 && !Realm.hasPackage(n) && !MicroG.isPeer(n) && queries().nobody()) return null; Apps.App a = Apps.find(n); return a != null && sees(a) ? a : null; }
+    /** All others that it sees */
+    private List<Apps.App> seen() {
+        List<Apps.App> l = new ArrayList<>();
+        if (app == null) return l;
+        ArraySet<String> added = new ArraySet<>();
+        added.add(app.packageName);
+        if (all()) {
+            for (Apps.App a : Apps.list()) if (added.add(a.pkg)) l.add(a);
+        } else {
+            for (Apps.App a : MicroG.installed()) if (added.add(a.pkg)) l.add(a);
+            if (!queries().nobody() || Realm.now() != 0) for (Apps.App a : Apps.list()) if (added.add(a.pkg) && sees(a)) l.add(a);
         }
-        return false;
+        return l;
     }
     /** Something happened to this app. */
     void changed(String n) {
@@ -415,33 +397,15 @@ public abstract class Pm extends IPackageManager.Stub {
     }
     public ParceledListSlice getInstalledPackages(int flags, int user) {
         ArrayList<PackageInfo> l = new ArrayList<>();
-        ArraySet<String> seen = new ArraySet<>();
-        if (app != null) { l.add(getPackageInfo(app.packageName, flags, 0)); seen.add(app.packageName); }
-        if (sees()) {
-            for (Apps.App a : Apps.list()) if (seen.add(a.pkg)) l.add(brief(a, flags));
-        } else {
-            for (Apps.App a : MicroG.installed()) if (seen.add(a.pkg)) l.add(brief(a, flags));
-            if (MicroG.hasAny() || app != null && app.applicationInfo.targetSdkVersion >= 30) {
-                loadQueries();
-                for (String q : queriesPkgs) if (seen.add(q)) { Apps.App a = Apps.find(q); if (a != null) l.add(brief(a, flags)); }
-            }
-        }
+        if (app != null) l.add(getPackageInfo(app.packageName, flags, 0));
+        for (Apps.App a : seen()) l.add(brief(a, flags));
         l.add(getPackageInfo("android", flags, 0));
         return new ParceledListSlice<>(l);
     }
     public ParceledListSlice getInstalledApplications(int flags, int user) {
         ArrayList<ApplicationInfo> l = new ArrayList<>();
-        ArraySet<String> seen = new ArraySet<>();
-        if (app != null) { l.add(getApplicationInfo(app.packageName, flags, 0)); seen.add(app.packageName); }
-        if (sees()) {
-            for (Apps.App a : Apps.list()) if (seen.add(a.pkg)) l.add(Apps.info(a).applicationInfo);
-        } else {
-            for (Apps.App a : MicroG.installed()) if (seen.add(a.pkg)) l.add(Apps.info(a).applicationInfo);
-            if (MicroG.hasAny() || app != null && app.applicationInfo.targetSdkVersion >= 30) {
-                loadQueries();
-                for (String q : queriesPkgs) if (seen.add(q)) { Apps.App a = Apps.find(q); if (a != null) l.add(Apps.info(a).applicationInfo); }
-            }
-        }
+        if (app != null) l.add(getApplicationInfo(app.packageName, flags, 0));
+        for (Apps.App a : seen()) l.add(Apps.info(a).applicationInfo);
         l.add(getApplicationInfo("android", flags, 0));
         return new ParceledListSlice<>(l);
     }
@@ -481,12 +445,13 @@ public abstract class Pm extends IPackageManager.Stub {
     public boolean hasSigningCertificate(String n, byte[] cert, int type) { return signed(pkg(n), cert, type); }
     public boolean hasUidSigningCertificate(int uid, byte[] cert, int type) { String[] n = getPackagesForUid(uid); return n != null && signed(pkg(n[0]), cert, type); }
     /** Does the app that asks know this package? */
-    private boolean there(String n) { return sees(n) && ("android".equals(n) || app != null && app.packageName.equals(n) || Apps.find(n) != null); }
+    boolean there(String n) { return "android".equals(n) || app != null && app.packageName.equals(n) || n != null && seen(n) != null; }
     public String getInstallerPackageName(String n) {
         // (stores ask about one app after the other, and to look for one takes a file for each that is installed: once is enough)
-        Apps.App a = sees() || app != null && app.packageName.equals(n) ? Apps.find(n) : null;
+        Apps.App a = n == null ? null : seen(n);
         if (a == null && !there(n)) throw new IllegalArgumentException("Unknown package: " + n);
-        return a == null ? null : Apps.from(a);
+        String f = a == null ? null : Apps.from(a);
+        return f == null || all() || there(f) ? f : null;
     }
     public InstallSourceInfo getInstallSourceInfo(String n) { try { String f = getInstallerPackageName(n); return new InstallSourceInfo(f, null, null, f); } catch (IllegalArgumentException e) { return null; } }
     public IPackageInstaller getPackageInstaller() { return Installer.get(); }
@@ -640,7 +605,7 @@ public abstract class Pm extends IPackageManager.Stub {
         if (l.isEmpty() && i.hasCategory(Intent.CATEGORY_HOME) && Intent.ACTION_MAIN.equals(i.getAction()) && i.getComponent() == null && i.getPackage() == null) { Apps.App a = new Apps.App(); a.pkg = "id.tinydroid.home"; a.main = a.pkg + ".Home"; a.label = "Tinydroid"; a.file = "/system/app/home.apk"; a.system = true; a.target = 30; ResolveInfo r = new ResolveInfo(); r.activityInfo = Apps.info(a); r.match = 0x108000; r.isDefault = r.system = true; l.add(r); }
         // pages of the Play Store, for apps that ask first whether anybody shows them
         if (l.isEmpty() && Install.play(i) != null) { ResolveInfo r = new ResolveInfo(); r.activityInfo = Store.screen("tinydroid.Install"); r.match = 0x108000; r.isDefault = r.system = true; l.add(r); }
-        if (l.isEmpty() || Intent.ACTION_MAIN.equals(i.getAction())) if (sees()) others(i, l);
+        if (l.isEmpty() || Intent.ACTION_MAIN.equals(i.getAction())) others(i, l);
         // pages are for the browser of the computer: whoever looks for one before he opens a page finds it
         if (l.isEmpty() && Intent.ACTION_VIEW.equals(i.getAction()) && i.getComponent() == null && (i.getPackage() == null || i.getPackage().equals("android")) && ("https".equals(i.getScheme()) || "http".equals(i.getScheme()))) {
             ResolveInfo r = new ResolveInfo(); r.activityInfo = Store.screen(WEB); r.activityInfo.nonLocalizedLabel = tr("Browser on the computer"); r.match = 0x208000; r.isDefault = r.system = true;
@@ -673,10 +638,10 @@ public abstract class Pm extends IPackageManager.Stub {
     private void others(Intent i, List<ResolveInfo> l) {
         ComponentName c = i.getComponent();
         boolean main = Intent.ACTION_MAIN.equals(i.getAction()) && (i.hasCategory(Intent.CATEGORY_LAUNCHER) || i.getPackage() != null) && !i.hasCategory(Intent.CATEGORY_HOME);
-        if (c == null && !main) return;
-        for (Apps.App a : Apps.list()) {
-            if (a.pkg.equals(app.packageName) || a.main.isEmpty() || a.home) continue;
-            if (c != null ? !c.getPackageName().equals(a.pkg) || !c.getClassName().equals(a.main) : i.getPackage() != null && !i.getPackage().equals(a.pkg)) continue;
+        String n = c != null ? c.getPackageName() : i.getPackage();
+        if (c == null && !main || app == null || app.packageName.equals(n)) return;
+        for (Apps.App a : n == null ? seen() : Collections.singletonList(seen(n))) {
+            if (a == null || a.main.isEmpty() || a.home || c != null && !c.getClassName().equals(a.main)) continue;
             ResolveInfo r = new ResolveInfo();
             r.activityInfo = Apps.info(a); r.match = 0x108000; r.nonLocalizedLabel = a.label; r.isDefault = true;
             l.add(r);

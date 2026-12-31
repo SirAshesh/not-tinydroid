@@ -336,7 +336,8 @@ impl Machine {
             /* what an installer writes goes straight into the file */ ("fw.revocable_fd", "true"),
             ("dalvik.vm.heapsize", "256m"), ("dalvik.vm.heapgrowthlimit", "128m"),
             ("persist.sys.timezone", &zone), ("persist.sys.locale", locale),
-            ("tinydroid.locales", &locales), ("tinydroid.hours", match c.hours { Some(true) => "24", Some(false) => "12", None => "" }),
+            ("tinydroid.locales", &locales), ("tinydroid.budget", &c.budget_mb.to_string()),
+            ("tinydroid.hours", match c.hours { Some(true) => "24", Some(false) => "12", None => "" }),
             ("ro.product.locale", locale), ("sys.boot_completed", "1"), ("dev.bootcomplete", "1"),
             ("init.svc.bootanim", "stopped"), ("debug.force_rtl", "false"),
             ("persist.debug.new_insets", "2"), ("persist.sys.strictmode.disable", "true"),
@@ -402,7 +403,7 @@ impl Machine {
         // Windows takes its time to put a journal on the disk: that can wait for a pause, but not for long
         if t >= self.keep.owed || !self.vm.ext.fw.pulse.busy(t) || self.vm.pause(t) > 4 * MS { self.vm.ext.files.fs.turn(t); self.keep.owed = t + 100 * MS; }
         if self.vm.ext.files.watch.eager.get() && self.vm.ext.files.watch.rings(t) { self.tell("Ltinydroid/Media;", "stirred(Ljava/lang/String;)V", ""); }
-        let jobs = crate::adb::exec::tick(self).min(crate::a64::timer::ring(&mut self.vm)).min(crate::keymap::step(&mut self.vm));
+        let jobs = crate::adb::exec::tick(self).min(crate::a64::timer::ring(&mut self.vm)).min(crate::keymap::step(&mut self.vm)).min(crate::a64::child::tick(&mut self.vm));
         let sound = crate::fw::audio::tick(&mut self.vm);
         let now = self.vm.host.now();
         let calm = if r.is_some() { self.vm.calm } else { 0 };

@@ -143,6 +143,7 @@ static TOP: AtomicUsize = AtomicUsize::new(0);
 pub fn ghosts() -> (usize, usize) { let l = GHOST.load(Ordering::Relaxed); (l, TOP.load(Ordering::Relaxed).saturating_sub(l) / PAGE) }
 /// The same for its other blocks (a64/blocks.rs in the core)
 fn blocks() {
+    tinydroid_core::a64::child::set_cow_protect(protect, |page| protect(page, PAGE, 3));
     const LEN: usize = 1 << 30;
     const SPAN: usize = 64 << 10;
     let p = unsafe { libc::mmap(std::ptr::null_mut(), LEN + SPAN, 0, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0) };
@@ -198,7 +199,15 @@ extern "C" fn segv(_: i32, i: *mut libc::siginfo_t, _ctx: *mut libc::c_void) {
         #[cfg(all(feature = "trace", target_arch = "x86_64"))]
         let _by = crate::prof::by(_ctx);
         // ghost.rs needs the lock of the device to find out, so it is asked last
-        if fault(a) || tinydroid_core::ghost::fault(a) || tinydroid_core::ghost::there(a) { return; }
+        #[cfg(target_arch = "x86_64")]
+        let is_write = ((*( _ctx as *const libc::ucontext_t)).uc_mcontext.gregs[libc::REG_ERR as usize] & 2) != 0;
+        #[cfg(not(target_arch = "x86_64"))]
+        let is_write = true;
+        if fault(a) || tinydroid_core::ghost::fault(a) || tinydroid_core::ghost::there(a) {
+            tinydroid_core::a64::child::cow_after_unpack(a, is_write);
+            return;
+        }
+        if is_write && tinydroid_core::a64::child::cow_fault(a) { return; }
         // code of an app that touched what is not there
         #[cfg(target_arch = "x86_64")]
         if super::code::resume(_ctx, a) { return; }

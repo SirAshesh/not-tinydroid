@@ -7,7 +7,304 @@ use super::proc::*;
 use crate::adb::exec;
 use crate::vfs::Fd;
 use crate::vm::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+// ---- Copy-on-Write (COW) memory isolation for forked AppChild processes ----
+// While a forked child executes (all worker hands stopped via `hands::still()`),
+// parent heap (`blocks`) and writable private VMAs are write-protected at 4 KiB granularity.
+// First write traps in host VEH/SIGSEGV (`cow_fault`), snapshots the original 4 KiB page
+// into a pre-allocated slab (zero heap allocations inside the signal/VEH handler!), and
+// upgrades the page to RW. On child yield/exit, original parent bytes are restored cleanly.
+const COW_CAP: usize = 2048;
+static COW_ACTIVE: AtomicBool = AtomicBool::new(false);
+static mut COW_RANGE_PROT: Option<fn(usize, usize, i32) -> bool> = None;
+static mut COW_RO_TO_RW: Option<fn(usize) -> bool> = None;
+
+struct CowState {
+    ranges: Vec<(u64, u64)>,
+    pages: Vec<u64>,
+    data: Vec<[u8; 4096]>,
+    len: usize,
+}
+static mut COW_STATE: Option<CowState> = None;
+
+pub fn set_cow_protect(range_prot: fn(usize, usize, i32) -> bool, ro_to_rw: fn(usize) -> bool) {
+    unsafe {
+        COW_RANGE_PROT = Some(range_prot);
+        COW_RO_TO_RW = Some(ro_to_rw);
+    }
+}
+
+#[inline(always)]
+fn cow_in_ranges(ranges: &[(u64, u64)], page: u64) -> bool {
+    let idx = ranges.partition_point(|r| r.1 <= page);
+    idx < ranges.len() && page >= ranges[idx].0 && page < ranges[idx].1
+}
+
+/// Called from host VEH / SIGSEGV handler on write faults. Lock-free and allocation-free.
+#[allow(static_mut_refs)]
+pub fn cow_fault(addr: usize) -> bool {
+    if !COW_ACTIVE.load(Ordering::Acquire) { return false; }
+    let page = (addr as u64) & !4095;
+    unsafe {
+        let Some(st) = COW_STATE.as_mut() else { return false };
+        if !cow_in_ranges(&st.ranges, page) { return false; }
+        let Some(ro_to_rw) = COW_RO_TO_RW else { return false };
+        if !ro_to_rw(page as usize) { return false; }
+        if !st.pages[..st.len].contains(&page) {
+            if st.len >= st.data.len() { return true; }
+            std::ptr::copy_nonoverlapping(page as usize as *const u8, st.data[st.len].as_mut_ptr(), 4096);
+            st.pages[st.len] = page;
+            st.len += 1;
+        }
+        true
+    }
+}
+
+/// Called from host VEH / SIGSEGV handler immediately after `cold`/`mem`/`ghost` unpacks a page.
+#[allow(static_mut_refs)]
+pub fn cow_after_unpack(addr: usize, is_write: bool) {
+    if !COW_ACTIVE.load(Ordering::Acquire) { return; }
+    let page = (addr as u64) & !4095;
+    unsafe {
+        let Some(st) = COW_STATE.as_mut() else { return };
+        if !cow_in_ranges(&st.ranges, page) { return; }
+        if st.pages[..st.len].contains(&page) { return; }
+        if is_write {
+            if st.len < st.data.len() {
+                std::ptr::copy_nonoverlapping(page as usize as *const u8, st.data[st.len].as_mut_ptr(), 4096);
+                st.pages[st.len] = page;
+                st.len += 1;
+            }
+        } else if let Some(range_prot) = COW_RANGE_PROT {
+            range_prot(page as usize, 4096, 1);
+        }
+    }
+}
+
+#[allow(static_mut_refs)]
+fn cow_peek_parent(addr: u64) -> Option<u64> {
+    if !COW_ACTIVE.load(Ordering::Acquire) { return None; }
+    let page = addr & !4095;
+    let off = (addr & 4095) as usize;
+    if off + 8 > 4096 { return None; }
+    unsafe {
+        let st = COW_STATE.as_ref()?;
+        let idx = st.pages[..st.len].iter().position(|&p| p == page)?;
+        Some(u64::from_le_bytes(st.data[idx][off..off + 8].try_into().unwrap()))
+    }
+}
+
+#[allow(static_mut_refs)]
+fn cow_poke_parent(addr: u64, val: u64) -> bool {
+    if !COW_ACTIVE.load(Ordering::Acquire) { return false; }
+    let page = addr & !4095;
+    let off = (addr & 4095) as usize;
+    unsafe {
+        if let Some(st) = COW_STATE.as_mut() {
+            if off + 8 <= 4096 {
+                if let Some(idx) = st.pages[..st.len].iter().position(|&p| p == page) {
+                    st.data[idx][off..off + 8].copy_from_slice(&val.to_le_bytes());
+                } else if cow_in_ranges(&st.ranges, page) {
+                    if let Some(ro_to_rw) = COW_RO_TO_RW { let _ = ro_to_rw(page as usize); }
+                }
+            }
+        }
+    }
+    super::jit::invalidate(addr, 8);
+    super::trap::catch(|| w64(addr, val)).is_some()
+}
+
+#[allow(static_mut_refs)]
+fn cow_snapshot_mprotect(vm: &mut Vm, addr: u64, len: u64, mprot_orig: &mut HashMap<u64, i32>) {
+    if !COW_ACTIVE.load(Ordering::Acquire) || len == 0 { return; }
+    let start = addr & !4095;
+    let end = addr.saturating_add(len).saturating_add(4095) & !4095;
+    let mut p = start;
+    while p < end {
+        let orig_prot = vm.proc().maps.iter().find(|m| m.0 <= p && p < m.1).map_or(5, |m| m.4);
+        mprot_orig.entry(p).or_insert(orig_prot);
+        unsafe {
+            if let Some(st) = COW_STATE.as_mut() {
+                if !st.pages[..st.len].contains(&p) && st.len < st.data.len() {
+                    let dst = st.data[st.len].as_mut_ptr();
+                    if super::trap::catch(|| std::ptr::copy_nonoverlapping(p as usize as *const u8, dst, 4096)).is_some() {
+                        st.pages[st.len] = p;
+                        st.len += 1;
+                    }
+                }
+            }
+        }
+        p = p.saturating_add(4096);
+    }
+}
+
+#[allow(static_mut_refs)]
+fn cow_arm(vm: &mut Vm, excl_lo: u64, excl_hi: u64, child_pages: &HashMap<u64, Vec<u8>>) -> bool {
+    let Some(range_prot) = (unsafe { COW_RANGE_PROT }) else { return false };
+    let mut raw: Vec<(u64, u64)> = Vec::new();
+    for (a, n) in super::blocks::active_ranges() {
+        if n > 0 { raw.push((a as u64, (a + n) as u64)); }
+    }
+    let stubs_lo = vm.proc().stubs & !4095;
+    let stubs_hi = stubs_lo.saturating_add(0x4000);
+    for m in &vm.proc().maps {
+        if m.4 & 2 != 0 && m.1 > m.0 {
+            let lo = m.0 & !4095;
+            let hi = (m.1 + 4095) & !4095;
+            if hi <= stubs_lo || lo >= stubs_hi {
+                raw.push((lo, hi));
+            }
+        }
+    }
+    // Subtract caller stack slice (saved/restored directly) from COW ranges.
+    let (elo, ehi) = (excl_lo & !4095, (excl_hi + 4095) & !4095);
+    let mut split: Vec<(u64, u64)> = Vec::with_capacity(raw.len() + 2);
+    for (lo, hi) in raw {
+        if ehi <= lo || elo >= hi {
+            split.push((lo, hi));
+        } else {
+            if lo < elo { split.push((lo, elo)); }
+            if ehi < hi { split.push((ehi, hi)); }
+        }
+    }
+    split.sort_unstable_by_key(|r| r.0);
+    let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(split.len());
+    for (lo, hi) in split {
+        if let Some(last) = ranges.last_mut() {
+            if lo <= last.1 { last.1 = last.1.max(hi); continue; }
+        }
+        ranges.push((lo, hi));
+    }
+    unsafe {
+        let st = COW_STATE.get_or_insert_with(|| CowState {
+            ranges: Vec::new(),
+            pages: vec![0u64; COW_CAP],
+            data: vec![[0u8; 4096]; COW_CAP],
+            len: 0,
+        });
+        st.ranges = ranges;
+        st.len = 0;
+        // Apply any previously saved child private pages before arming RO.
+        for (&page, bytes) in child_pages {
+            if bytes.len() == 4096 && st.len < st.data.len() {
+                let dst = st.data[st.len].as_mut_ptr();
+                if super::trap::catch(|| std::ptr::copy_nonoverlapping(page as usize as *const u8, dst, 4096)).is_some() {
+                    st.pages[st.len] = page;
+                    st.len += 1;
+                    let _ = range_prot(page as usize, 4096, 3);
+                    let _ = super::trap::catch(|| std::ptr::copy_nonoverlapping(bytes.as_ptr(), page as usize as *mut u8, 4096));
+                }
+            }
+        }
+        for &(lo, hi) in &st.ranges {
+            range_prot(lo as usize, (hi - lo) as usize, 1);
+        }
+        // Keep already-applied child private pages writable.
+        for &page in &st.pages[..st.len] {
+            range_prot(page as usize, 4096, 3);
+        }
+    }
+    COW_ACTIVE.store(true, Ordering::Release);
+    true
+}
+
+#[allow(static_mut_refs)]
+fn cow_disarm(vm: &mut Vm, mut save_child: Option<&mut HashMap<u64, Vec<u8>>>, mprot_orig: &HashMap<u64, i32>) {
+    COW_ACTIVE.store(false, Ordering::Release);
+    let Some(range_prot) = (unsafe { COW_RANGE_PROT }) else { return };
+    unsafe {
+        let Some(st) = COW_STATE.as_mut() else { return };
+        for &(lo, hi) in &st.ranges {
+            range_prot(lo as usize, (hi - lo) as usize, 3);
+        }
+        for &page in mprot_orig.keys() {
+            range_prot(page as usize, 4096, 3);
+        }
+        for i in 0..st.len {
+            let page = st.pages[i];
+            if let Some(ref mut cp) = save_child {
+                let mut cur = vec![0u8; 4096];
+                if super::trap::catch(|| std::ptr::copy_nonoverlapping(page as usize as *const u8, cur.as_mut_ptr(), 4096)).is_some() {
+                    cp.insert(page, cur);
+                }
+            }
+            let _ = super::trap::catch(|| std::ptr::copy_nonoverlapping(st.data[i].as_ptr(), page as usize as *mut u8, 4096));
+        }
+        st.len = 0;
+        st.ranges.clear();
+    }
+    for (&page, &orig_prot) in mprot_orig {
+        let host_prot = if orig_prot & 4 != 0 { orig_prot & !4 | 1 } else { orig_prot };
+        vm.ext.files.fs.mprotect(page, 4096, host_prot);
+        protect_maps(&mut vm.proc().maps, page, 4096, orig_prot);
+        super::jit::invalidate(page, 4096);
+    }
+}
+
+/// Child-private heap allocator backed by host `std::alloc`, completely outside `blocks`
+/// so forked children never touch parent allocator state or trigger COW faults on their own allocations.
+#[derive(Default)]
+struct ChildAllocs {
+    live: HashMap<u64, (usize, usize)>,
+}
+impl ChildAllocs {
+    fn alloc(&mut self, size: u64, align: u64, zero: bool) -> u64 {
+        if size > (1 << 30) || align > (1 << 20) { return 0; }
+        let al = (align as usize).max(16).next_power_of_two();
+        let sz = (size as usize).max(1);
+        let Ok(layout) = std::alloc::Layout::from_size_align(sz, al) else { return 0 };
+        let ptr = unsafe { if zero { std::alloc::alloc_zeroed(layout) } else { std::alloc::alloc(layout) } };
+        if ptr.is_null() { return 0; }
+        let u = ptr as usize as u64;
+        self.live.insert(u, (sz, al));
+        u
+    }
+    fn free(&mut self, p: u64) {
+        if let Some((sz, al)) = self.live.remove(&p) {
+            if let Ok(layout) = std::alloc::Layout::from_size_align(sz, al) {
+                unsafe { std::alloc::dealloc(p as usize as *mut u8, layout); }
+            }
+        }
+    }
+    fn realloc(&mut self, p: u64, new_size: u64) -> u64 {
+        if p == 0 { return self.alloc(new_size, 16, false); }
+        if new_size == 0 { self.free(p); return 0; }
+        if let Some(&(old_sz, al)) = self.live.get(&p) {
+            let q = self.alloc(new_size, al as u64, false);
+            if q != 0 {
+                let k = old_sz.min(new_size as usize);
+                unsafe { std::ptr::copy_nonoverlapping(p as usize as *const u8, q as usize as *mut u8, k); }
+                self.free(p);
+            }
+            return q;
+        }
+        // Parent pointer: copy into child-private allocation without touching or freeing parent block.
+        let q = self.alloc(new_size, 16, false);
+        if q != 0 {
+            let old_n = super::hle::g_size(p).map_or(0, |s| s.0).min(new_size) as usize;
+            if old_n > 0 {
+                let _ = super::trap::catch(|| unsafe { std::ptr::copy_nonoverlapping(p as usize as *const u8, q as usize as *mut u8, old_n); });
+            }
+        }
+        q
+    }
+    fn usable_size(&self, p: u64) -> u64 {
+        if p == 0 { return 0; }
+        if let Some(&(sz, _)) = self.live.get(&p) { return sz as u64; }
+        super::hle::g_size(p).map_or(0, |s| s.0)
+    }
+}
+impl Drop for ChildAllocs {
+    fn drop(&mut self) {
+        for (p, (sz, al)) in self.live.drain() {
+            if let Ok(layout) = std::alloc::Layout::from_size_align(sz, al) {
+                unsafe { std::alloc::dealloc(p as usize as *mut u8, layout); }
+            }
+        }
+    }
+}
 
 const EAGAIN: u64 = -11i64 as u64;
 /// ns that a child may have, and all others wait
@@ -17,9 +314,20 @@ const STACK: u64 = 256 << 10;
 /// Where bionic keeps the numbers of a thread: the child writes its own there
 const SELF: u64 = 64;
 
-/// What a child may do on the way to its program. None of these waits for somebody.
+/// What a child may do on the way to its program (or while running cooperatively as an `AppChild`).
 fn harmless(nr: u64) -> bool {
-    matches!(nr, 17 | 23..=25 | 29 | 33..=38 | 43..=46 | 48..=50 | 52..=56 | 57 | 61..=64 | 66..=68 | 78..=80 | 88 | 98 | 99 | 113 | 132 | 134 | 135 | 140 | 141 | 144..=149 | 154..=156 | 159 | 160 | 163..=166 | 173 | 174..=177 | 214..=216 | 222 | 226 | 233 | 261 | 276 | 278 | 293 | 436)
+    matches!(nr, 17 | 19..=25 | 29 | 33..=38 | 43..=46 | 48..=50 | 52..=57 | 59 | 61..=70 | 72 | 73 | 78..=80 | 85 | 86 | 88 | 98 | 99 | 101 | 113..=115 | 117 | 124 | 132 | 134 | 135 | 139..=141 | 144..=149 | 154..=156 | 159 | 160 | 163..=166 | 173..=177 | 198..=212 | 214..=216 | 222 | 226 | 233 | 242 | 260 | 261 | 270 | 276 | 278 | 279 | 283 | 291 | 293 | 436 | 439)
+}
+fn diff_restore(vars: &[(u64, Vec<u8>)]) {
+    for (at, want) in vars {
+        let now = copy(*at, want.len() as u64);
+        for (i, (a, b)) in want.chunks(8).zip(now.chunks(8)).enumerate() {
+            if a != b { back(*at + i as u64 * 8, a); }
+        }
+    }
+}
+fn snapshot_vars(vars: &[(u64, Vec<u8>)]) -> Vec<(u64, Vec<u8>)> {
+    vars.iter().map(|(at, b)| (*at, copy(*at, b.len() as u64))).collect()
 }
 fn copy(p: u64, n: u64) -> Vec<u8> { let mut v = vec![0u8; n as usize]; if super::trap::catch(|| unsafe { std::ptr::copy_nonoverlapping(p as usize as *const u8, v.as_mut_ptr(), n as usize) }).is_none() { v.clear(); } v }
 fn back(p: u64, v: &[u8]) { unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), p as usize as *mut u8, v.len()); } }
@@ -52,6 +360,104 @@ fn open(vm: &mut Vm) -> exec::Has {
 }
 
 pub enum End { Program(Vec<String>, Vec<String>, String, exec::Has), Over(i32) }
+enum Step { Done(End), Blocked(u64, bool), Abort }
+
+/// Per-child Linux `ptrace` tracee state (supports multi-thread attach, register access, and signal stops).
+#[derive(Clone, Default)]
+struct TraceState {
+    /// Pending stop signal per attached tid (`Some(sig)` = unconsumed stop for wait4; `None` = running/consumed).
+    traced: HashMap<u32, Option<u32>>,
+    /// Last stop signal & fault/pc address per tid (for `PTRACE_GETSIGINFO`).
+    last_sig: HashMap<u32, u32>,
+    stop_addr: HashMap<u32, u64>,
+    /// Signal passed to `PTRACE_CONT` / `PTRACE_DETACH` for the currently stopped tracee.
+    resumed_sig: Option<u32>,
+}
+
+struct ActiveTracee<'a> {
+    tid: u32,
+    cpu: &'a mut super::cpu::Cpu,
+    stack_lo: u64,
+    p_stack: &'a mut [u8],
+    p_vars: &'a mut [(u64, Vec<u8>)],
+}
+
+fn peek_tracee(addr: u64, active: Option<&ActiveTracee<'_>>) -> Option<u64> {
+    if let Some(t) = active {
+        if addr >= t.stack_lo && addr.saturating_add(8) <= t.stack_lo.saturating_add(t.p_stack.len() as u64) {
+            let off = (addr - t.stack_lo) as usize;
+            return Some(u64::from_le_bytes(t.p_stack[off..off + 8].try_into().unwrap()));
+        }
+        for (base, bytes) in t.p_vars.iter() {
+            if addr >= *base && addr.saturating_add(8) <= base.saturating_add(bytes.len() as u64) {
+                let off = (addr - *base) as usize;
+                return Some(u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap()));
+            }
+        }
+    }
+    if let Some(v) = cow_peek_parent(addr) { return Some(v); }
+    super::trap::catch(|| r64(addr))
+}
+
+fn poke_tracee(addr: u64, val: u64, active: Option<&mut ActiveTracee<'_>>) -> bool {
+    if let Some(t) = active {
+        if addr >= t.stack_lo && addr.saturating_add(8) <= t.stack_lo.saturating_add(t.p_stack.len() as u64) {
+            let off = (addr - t.stack_lo) as usize;
+            t.p_stack[off..off + 8].copy_from_slice(&val.to_le_bytes());
+            return true;
+        }
+        for (base, bytes) in t.p_vars.iter_mut() {
+            if addr >= *base && addr.saturating_add(8) <= base.saturating_add(bytes.len() as u64) {
+                let off = (addr - *base) as usize;
+                bytes[off..off + 8].copy_from_slice(&val.to_le_bytes());
+                return true;
+            }
+        }
+    }
+    if COW_ACTIVE.load(Ordering::Acquire) { return cow_poke_parent(addr, val); }
+    super::jit::invalidate(addr, 8);
+    super::trap::catch(|| w64(addr, val)).is_some()
+}
+
+fn clear_tracer(vm: &mut Vm, tracer_pid: u32) {
+    vm.proc().traced_tids.retain(|_, v| *v != tracer_pid);
+}
+
+fn is_parent_tid(vm: &Vm, ppid: u32, target: u32) -> bool {
+    target == ppid || vm.threads.get(target as usize).and_then(|t| t.as_ref()).is_some_and(|t| !t.held)
+}
+
+/// A forked child process of an Android app that blocked (e.g. pipe IPC or sleep)
+/// and runs cooperatively alongside the parent via stack/TLS/globals/FD context switching.
+pub struct AppChild {
+    pub pid: u32,
+    pub ppid: u32,
+    cpu: super::cpu::Cpu,
+    pend: Pend,
+    sigmask: u64,
+    sigpend: u64,
+    altstack: (u64, u64),
+    cwd: String,
+    sigs: HashMap<u32, [u64; 4]>,
+    ends: BTreeSet<i32>,
+    fds: Vec<Option<Fd>>,
+    own_addr: u64,
+    own_bytes: Vec<u8>,
+    stack_lo: u64,
+    stack_bytes: Vec<u8>,
+    vars: Vec<(u64, Vec<u8>)>,
+    ctid_addr: u64,
+    ctid_val: u32,
+    wake_at: u64,
+    wait_io: bool,
+    seen_news: u64,
+    over: Option<i32>,
+    trace: TraceState,
+    allocs: ChildAllocs,
+    cow_pages: HashMap<u64, Vec<u8>>,
+    mmaps: HashSet<u64>,
+}
+
 pub fn fork(vm: &mut Vm, c: &mut Ctx, a: &[u64; 6]) -> NRes {
     // a program without a linker has a libc of its own, which keeps them elsewhere: with its variables, or on the stack
     let bionic = vm.proc().linker.0 != 0;
@@ -63,100 +469,701 @@ pub fn fork(vm: &mut Vm, c: &mut Ctx, a: &[u64; 6]) -> NRes {
         numbers = copy(own, SELF);
         if numbers.is_empty() { return Ok(EAGAIN); }
     }
-    // up to where the stack of this thread ends
+    // up to where the stack of this thread ends (keep up to 64 KiB headroom below sp for cooperative children)
     let (lo, hi) = if c.tid == vm.main_tid { vm.proc().stack } else if bionic { let (b, n) = (r64(own + 32), r64(own + 40)); (b, b.wrapping_add(n)) } else { (0, 0) };
     let sp = c.cpu.sp;
-    let stack = copy(sp, if sp >= lo && sp < hi { (hi - sp).min(STACK) } else { 4096 });
+    let mut stack_lo = if sp >= lo && sp < hi {
+        let want = sp.saturating_sub(65536).max(lo.saturating_add(4096)) & !4095;
+        if want < sp && hi.saturating_sub(want) <= STACK { want } else { sp }
+    } else {
+        sp
+    };
+    let stack = if sp >= lo && sp < hi {
+        let s = copy(stack_lo, (hi - stack_lo).min(STACK));
+        if s.is_empty() { stack_lo = sp; copy(sp, (hi - sp).min(STACK)) } else { s }
+    } else {
+        copy(sp, 4096)
+    };
     if stack.is_empty() { return Ok(EAGAIN); }
-    // What the child writes into its variables is not for the parent: Rust gives each child an environment that way. While others compute on other processors
-    // only those of libc are safe to be put back, so they stand still if they can
-    let still = crate::hands::still();
+    // Halt all worker hands before snapshotting and running a forked child so no other thread
+    // races on library `.data`/`.bss` or heap state while the child executes.
+    if !crate::hands::still() { return Err(Trap::Yield); }
     // (a child of vfork has the memory of its parent, and what it does there stays: what it took from the heap and left there must fit what the C library knows of the heap)
     let apart = a[0] & 0x100 == 0;
-    let mut vars = if apart { variables(vm, c.cpu.pc) } else { vec![] };
+    let allow_coop = apart && vm.proc().exe.is_empty();
+    let mut vars = if apart && !allow_coop { variables(vm, c.cpu.pc) } else { vec![] };
     let mut fp = c.cpu.x[29];
-    for _ in 0..if still && apart { 4 } else { 0 } {
-        if fp < sp || fp + 16 > sp + stack.len() as u64 { break; }
-        let l = variables(vm, r64(fp + 8));
-        // (fork calls clone, so the first ones are libc as well)
-        if l.first().is_some_and(|x| vars.first().is_none_or(|y| x.0 != y.0)) { vars.extend(l); break; }
-        fp = r64(fp);
+    for _ in 0..if apart && !allow_coop { 8 } else { 0 } {
+        if fp < stack_lo || fp + 16 > stack_lo + stack.len() as u64 { break; }
+        for entry in variables(vm, r64(fp + 8)) {
+            if !vars.iter().any(|x| x.0 == entry.0) { vars.push(entry); }
+        }
+        let next = r64(fp);
+        if next <= fp { break; }
+        fp = next;
     }
     let (cpu, mask, late, alt) = (c.cpu.clone(), c.sigmask, c.sigpend, c.altstack);
+    let (old_wait, old_wake) = (vm.t().wait, vm.t().wake_at);
+    let parent_who = vm.proc().who;
     let (cwd, sigs, ends, fds) = (vm.proc().cwd.clone(), vm.proc().sigs.clone(), vm.proc().ends.clone(), vm.ext.files.fds.clone());
     let pid = exec::number(vm);
-    let word = if a[0] & 0x100_0000 != 0 && a[4] != 0 { let w = r32(a[4]); w32(a[4], pid); Some(w) } else { None };
+    let ctid_addr = if a[0] & 0x100_0000 != 0 { a[4] } else { 0 };
+    let word = if ctid_addr != 0 { let w = r32(ctid_addr); w32(ctid_addr, pid); Some(w) } else { None };
     if a[1] != 0 { c.cpu.sp = a[1]; }
     c.cpu.w(0, 0);
+    vm.proc().who = Who { pid, of: parent_who.pid, group: parent_who.group, turned: 0, since: vm.host.now() };
     let mut over = None;
-    let end = child(vm, c, pid, &mut over).or(over.map(End::Over));
+    let mut trace = TraceState::default();
+    let mut allocs = ChildAllocs::default();
+    let mut cow_pages: HashMap<u64, Vec<u8>> = HashMap::new();
+    let mut mmaps: HashSet<u64> = HashSet::new();
+    let mut mprot_orig: HashMap<u64, i32> = HashMap::new();
+    let cow_on = if allow_coop { cow_arm(vm, stack_lo, stack_lo + stack.len() as u64, &cow_pages) } else { false };
+    let step = child_run(vm, c, pid, parent_who.pid, &mut over, &mut trace, &mut allocs, &mut mmaps, &mut mprot_orig, allow_coop, LONG, None);
+    let step = match step { Step::Abort if over.is_some() => Step::Done(End::Over(over.unwrap())), s => s };
+    if let Step::Blocked(wake_at, wait_io) = step {
+        if allow_coop {
+            if cow_on { cow_disarm(vm, Some(&mut cow_pages), &mprot_orig); }
+            let child_own = if bionic { copy(own, SELF) } else { vec![] };
+            let child_stack = copy(stack_lo, stack.len() as u64);
+            let child_vars = snapshot_vars(&vars);
+            let child_ctid_val = if ctid_addr != 0 { r32(ctid_addr) } else { 0 };
+            let child_fds = std::mem::replace(&mut vm.ext.files.fds, fds);
+            let child_cwd = std::mem::replace(&mut vm.proc().cwd, cwd);
+            let child_sigs = std::mem::replace(&mut vm.proc().sigs, sigs);
+            let child_ends = std::mem::replace(&mut vm.proc().ends, ends);
+            let child_cpu = c.cpu.clone();
+            let (child_pend, child_mask, child_late, child_alt) = (c.pend, c.sigmask, c.sigpend, c.altstack);
+            let seen_news = vm.ext.files.news;
+            vm.proc().who = parent_who;
+            (c.cpu, c.sigmask, c.sigpend, c.altstack, c.pend) = (cpu, mask, late, alt, Pend::None);
+            (vm.t().wait, vm.t().wake_at) = (old_wait, old_wake);
+            if let Some(w) = word { w32(ctid_addr, w); }
+            diff_restore(&vars);
+            if bionic { back(own, &numbers); }
+            back(stack_lo, &stack);
+            if a[0] & 0x10_0000 != 0 && a[2] != 0 { w32(a[2], pid); }
+            vm.proc().app_children.push(Box::new(AppChild {
+                pid, ppid: parent_who.pid, cpu: child_cpu, pend: child_pend,
+                sigmask: child_mask, sigpend: child_late, altstack: child_alt,
+                cwd: child_cwd, sigs: child_sigs, ends: child_ends, fds: child_fds,
+                own_addr: if bionic { own } else { 0 }, own_bytes: child_own,
+                stack_lo, stack_bytes: child_stack, vars: child_vars,
+                ctid_addr, ctid_val: child_ctid_val, wake_at, wait_io, seen_news, over, trace, allocs, cow_pages, mmaps,
+            }));
+            return Ok(pid as u64);
+        }
+    }
+    if cow_on { cow_disarm(vm, None, &mprot_orig); }
+    clear_tracer(vm, pid);
     // whatever it had open and nobody else has ends with it
     for f in std::mem::replace(&mut vm.ext.files.fds, fds).into_iter().flatten() { vm.ext.files.end(f, false); }
     vm.ext.files.stirred = true;
+    vm.proc().who = parent_who;
     (vm.proc().cwd, vm.proc().sigs, vm.proc().ends) = (cwd, sigs, ends);
     (c.cpu, c.sigmask, c.sigpend, c.altstack, c.pend) = (cpu, mask, late, alt, Pend::None);
-    if let Some(w) = word { w32(a[4], w); }
-    for (at, was) in vars { let now = copy(at, was.len() as u64); for (i, (a, b)) in was.chunks(8).zip(now.chunks(8)).enumerate() { if a != b { back(at + i as u64 * 8, a); } } }
-    if apart { back(own, &numbers); back(sp, &stack); }
-    let r = match end { None => return Ok(EAGAIN), Some(End::Program(argv, env, dir, f)) => { let me = vm.proc().who; exec::launch(vm, Who { pid, of: me.pid, ..me }, argv, env, dir, f) } Some(End::Over(k)) => { let of = me(vm); exec::over(vm, pid, of, k); Ok(()) } };
+    (vm.t().wait, vm.t().wake_at) = (old_wait, old_wake);
+    if let Some(w) = word { w32(ctid_addr, w); }
+    diff_restore(&vars);
+    if apart { if bionic { back(own, &numbers); } back(stack_lo, &stack); }
+    let r = match step {
+        Step::Done(End::Program(argv, env, dir, f)) => { let me = vm.proc().who; exec::launch(vm, Who { pid, of: me.pid, ..me }, argv, env, dir, f) }
+        Step::Done(End::Over(k)) => { let of = me(vm); exec::over(vm, pid, of, k); Ok(()) }
+        Step::Blocked(_, _) | Step::Abort => return Ok(EAGAIN),
+    };
     if a[0] & 0x10_0000 != 0 && a[2] != 0 { w32(a[2], pid); }
     Ok(r.map_or(EAGAIN, |_| pid as u64))
 }
-/// Goes on until there is a program, or the child ends. None: it does something that only a process of its own could do.
+
+/// Step any ready cooperative forked children of an Android app.
+/// Returns ns until the next child wakes up (0 if work/IO happened and parent should run now).
+pub fn tick(vm: &mut Vm) -> u64 {
+    if vm.proc().app_children.is_empty() { return u64::MAX; }
+    let now = vm.host.now();
+    let news = vm.ext.files.news;
+    let ready = vm.proc().app_children.iter().position(|q| {
+        q.wake_at == 0 || q.wake_at <= now || (q.wait_io && q.seen_news != news) || (q.sigpend & !q.sigmask != 0)
+    });
+    let Some(idx) = ready else {
+        return vm.proc().app_children.iter()
+            .map(|q| if q.wake_at == u64::MAX { u64::MAX } else { q.wake_at.saturating_sub(now) })
+            .min().unwrap_or(u64::MAX);
+    };
+    if !crate::hands::still() { return 1_000_000; }
+    let mut q = vm.proc().app_children.remove(idx);
+    let old_cur = vm.cur;
+    vm.cur = vm.thread(vm.main_tid) as *mut Thread;
+    let (old_wait, old_wake) = (vm.t().wait, vm.t().wake_at);
+    let p_who = vm.proc().who;
+    let p_cwd = std::mem::replace(&mut vm.proc().cwd, std::mem::take(&mut q.cwd));
+    let p_sigs = std::mem::replace(&mut vm.proc().sigs, std::mem::take(&mut q.sigs));
+    let p_ends = std::mem::replace(&mut vm.proc().ends, std::mem::take(&mut q.ends));
+    let p_fds = std::mem::replace(&mut vm.ext.files.fds, std::mem::take(&mut q.fds));
+    let p_own = if q.own_addr != 0 { copy(q.own_addr, SELF) } else { vec![] };
+    let mut p_stack = copy(q.stack_lo, q.stack_bytes.len() as u64);
+    let mut p_vars = snapshot_vars(&q.vars);
+    let p_ctid = if q.ctid_addr != 0 { Some(r32(q.ctid_addr)) } else { None };
+    vm.proc().who = Who { pid: q.pid, of: q.ppid, group: p_who.group, turned: 0, since: now };
+    diff_restore(&q.vars);
+    if q.own_addr != 0 && !q.own_bytes.is_empty() { back(q.own_addr, &q.own_bytes); }
+    if !q.stack_bytes.is_empty() { back(q.stack_lo, &q.stack_bytes); }
+    if q.ctid_addr != 0 { w32(q.ctid_addr, q.ctid_val); }
+    let mut c = Ctx::new(q.cpu.clone(), vm.main_tid);
+    c.pend = q.pend;
+    c.sigmask = q.sigmask;
+    c.sigpend = q.sigpend;
+    c.altstack = q.altstack;
+    let mut mprot_orig: HashMap<u64, i32> = HashMap::new();
+    let cow_on = cow_arm(vm, q.stack_lo, q.stack_lo + q.stack_bytes.len() as u64, &q.cow_pages);
+    let step = child_run(vm, &mut c, q.pid, q.ppid, &mut q.over, &mut q.trace, &mut q.allocs, &mut q.mmaps, &mut mprot_orig, true, 50_000_000, None);
+    let _ = (&mut p_stack, &mut p_vars);
+    let step = match step { Step::Abort if q.over.is_some() => Step::Done(End::Over(q.over.unwrap())), s => s };
+    if cow_on {
+        if matches!(step, Step::Blocked(_, _)) { cow_disarm(vm, Some(&mut q.cow_pages), &mprot_orig); } else { cow_disarm(vm, None, &mprot_orig); }
+    }
+    let news_after = vm.ext.files.news;
+    let res = match step {
+        Step::Blocked(wake_at, wait_io) => {
+            q.own_bytes = if q.own_addr != 0 { copy(q.own_addr, SELF) } else { vec![] };
+            q.stack_bytes = copy(q.stack_lo, q.stack_bytes.len() as u64);
+            q.vars = snapshot_vars(&q.vars);
+            q.ctid_val = if q.ctid_addr != 0 { r32(q.ctid_addr) } else { 0 };
+            q.fds = std::mem::replace(&mut vm.ext.files.fds, p_fds);
+            q.cwd = std::mem::replace(&mut vm.proc().cwd, p_cwd);
+            q.sigs = std::mem::replace(&mut vm.proc().sigs, p_sigs);
+            q.ends = std::mem::replace(&mut vm.proc().ends, p_ends);
+            q.cpu = c.cpu;
+            q.pend = c.pend;
+            q.sigmask = c.sigmask;
+            q.sigpend = c.sigpend;
+            q.altstack = c.altstack;
+            q.seen_news = news_after;
+            q.wake_at = wake_at;
+            q.wait_io = wait_io;
+            vm.proc().who = p_who;
+            diff_restore(&p_vars);
+            if q.own_addr != 0 && !p_own.is_empty() { back(q.own_addr, &p_own); }
+            if !p_stack.is_empty() { back(q.stack_lo, &p_stack); }
+            if let Some(w) = p_ctid { w32(q.ctid_addr, w); }
+            (vm.t().wait, vm.t().wake_at) = (old_wait, old_wake);
+            vm.cur = old_cur;
+            // Child writes/closes call `wake_io` while `old_wait` is saved; re-stir so parent wakes!
+            if news_after != news { vm.ext.files.stirred = true; }
+            vm.proc().app_children.push(q);
+            if wake_at == 0 || news_after != news || vm.ext.files.stirred { 0 } else if wake_at == u64::MAX { u64::MAX } else { wake_at.saturating_sub(vm.host.now()).max(1_000_000) }
+        }
+        Step::Done(End::Program(argv, env, dir, has)) => {
+            clear_tracer(vm, q.pid);
+            for f in std::mem::replace(&mut vm.ext.files.fds, p_fds).into_iter().flatten() { vm.ext.files.end(f, false); }
+            vm.ext.files.stirred = true;
+            vm.proc().who = p_who;
+            (vm.proc().cwd, vm.proc().sigs, vm.proc().ends) = (p_cwd, p_sigs, p_ends);
+            diff_restore(&p_vars);
+            if q.own_addr != 0 && !p_own.is_empty() { back(q.own_addr, &p_own); }
+            if !p_stack.is_empty() { back(q.stack_lo, &p_stack); }
+            if let Some(w) = p_ctid { w32(q.ctid_addr, w); }
+            (vm.t().wait, vm.t().wake_at) = (old_wait, old_wake);
+            vm.cur = old_cur;
+            let _ = exec::launch(vm, Who { pid: q.pid, of: q.ppid, ..p_who }, argv, env, dir, has);
+            0
+        }
+        Step::Done(End::Over(code)) => {
+            clear_tracer(vm, q.pid);
+            for f in std::mem::replace(&mut vm.ext.files.fds, p_fds).into_iter().flatten() { vm.ext.files.end(f, false); }
+            vm.ext.files.stirred = true;
+            vm.proc().who = p_who;
+            (vm.proc().cwd, vm.proc().sigs, vm.proc().ends) = (p_cwd, p_sigs, p_ends);
+            diff_restore(&p_vars);
+            if q.own_addr != 0 && !p_own.is_empty() { back(q.own_addr, &p_own); }
+            if !p_stack.is_empty() { back(q.stack_lo, &p_stack); }
+            if let Some(w) = p_ctid { w32(q.ctid_addr, w); }
+            (vm.t().wait, vm.t().wake_at) = (old_wait, old_wake);
+            vm.cur = old_cur;
+            exec::over(vm, q.pid, q.ppid, code);
+            0
+        }
+        Step::Abort => {
+            clear_tracer(vm, q.pid);
+            for f in std::mem::replace(&mut vm.ext.files.fds, p_fds).into_iter().flatten() { vm.ext.files.end(f, false); }
+            vm.ext.files.stirred = true;
+            vm.proc().who = p_who;
+            (vm.proc().cwd, vm.proc().sigs, vm.proc().ends) = (p_cwd, p_sigs, p_ends);
+            diff_restore(&p_vars);
+            if q.own_addr != 0 && !p_own.is_empty() { back(q.own_addr, &p_own); }
+            if !p_stack.is_empty() { back(q.stack_lo, &p_stack); }
+            if let Some(w) = p_ctid { w32(q.ctid_addr, w); }
+            (vm.t().wait, vm.t().wake_at) = (old_wait, old_wake);
+            vm.cur = old_cur;
+            exec::over(vm, q.pid, q.ppid, -9);
+            0
+        }
+    };
+    res
+}
+
+/// Deliver a Linux `ptrace` signal-delivery stop to an attached `AppChild` tracer.
+/// Returns:
+/// - `None`: tracee is not traced, or tracer re-injected a non-zero signal (deliver normally via `signal::fault`).
+/// - `Some(true)`: tracer intercepted the stop and resumed tracee with signal 0 (continue with updated `c.cpu`).
+/// - `Some(false)`: other worker threads are active; caller should `Trap::Yield` and retry on next turn.
+pub fn ptrace_stop(vm: &mut Vm, c: &mut Ctx, s: &Stop) -> Option<bool> {
+    let (sig, addr) = match s {
+        Stop::Brk(_) => (5u32, c.cpu.pc),
+        Stop::Fault(a) => (11u32, *a),
+        Stop::Undef(_) => (4u32, c.cpu.pc),
+        _ => return None,
+    };
+    let tracee_tid = if c.tid == vm.main_tid { first() } else { c.tid };
+    let tracer_pid = vm.proc().traced_tids.get(&tracee_tid).copied()?;
+    let idx = vm.proc().app_children.iter().position(|q| q.pid == tracer_pid)?;
+    if !crate::hands::still() { return Some(false); }
+    let mut q = vm.proc().app_children.remove(idx);
+    let now = vm.host.now();
+    let news = vm.ext.files.news;
+    let old_cur = vm.cur;
+    vm.cur = vm.thread(vm.main_tid) as *mut Thread;
+    let (old_wait, old_wake) = (vm.t().wait, vm.t().wake_at);
+    let p_who = vm.proc().who;
+    let p_cwd = std::mem::replace(&mut vm.proc().cwd, std::mem::take(&mut q.cwd));
+    let p_sigs = std::mem::replace(&mut vm.proc().sigs, std::mem::take(&mut q.sigs));
+    let p_ends = std::mem::replace(&mut vm.proc().ends, std::mem::take(&mut q.ends));
+    let p_fds = std::mem::replace(&mut vm.ext.files.fds, std::mem::take(&mut q.fds));
+    let p_own = if q.own_addr != 0 { copy(q.own_addr, SELF) } else { vec![] };
+    let mut p_stack = copy(q.stack_lo, q.stack_bytes.len() as u64);
+    let mut p_vars = snapshot_vars(&q.vars);
+    let p_ctid = if q.ctid_addr != 0 { Some(r32(q.ctid_addr)) } else { None };
+    vm.proc().who = Who { pid: q.pid, of: q.ppid, group: p_who.group, turned: 0, since: now };
+    diff_restore(&q.vars);
+    if q.own_addr != 0 && !q.own_bytes.is_empty() { back(q.own_addr, &q.own_bytes); }
+    if !q.stack_bytes.is_empty() { back(q.stack_lo, &q.stack_bytes); }
+    if q.ctid_addr != 0 { w32(q.ctid_addr, q.ctid_val); }
+    q.trace.traced.insert(tracee_tid, Some(sig));
+    q.trace.last_sig.insert(tracee_tid, sig);
+    q.trace.stop_addr.insert(tracee_tid, addr);
+    q.trace.resumed_sig = None;
+    let mut child_ctx = Ctx::new(q.cpu.clone(), vm.main_tid);
+    child_ctx.pend = q.pend;
+    child_ctx.sigmask = q.sigmask;
+    child_ctx.sigpend = q.sigpend;
+    child_ctx.altstack = q.altstack;
+    let mut mprot_orig: HashMap<u64, i32> = HashMap::new();
+    let cow_on = cow_arm(vm, q.stack_lo, q.stack_lo + q.stack_bytes.len() as u64, &q.cow_pages);
+    let step = {
+        let mut active = ActiveTracee { tid: tracee_tid, cpu: &mut c.cpu, stack_lo: q.stack_lo, p_stack: &mut p_stack, p_vars: &mut p_vars };
+        child_run(vm, &mut child_ctx, q.pid, q.ppid, &mut q.over, &mut q.trace, &mut q.allocs, &mut q.mmaps, &mut mprot_orig, true, 50_000_000, Some(&mut active))
+    };
+    let step = match step { Step::Abort if q.over.is_some() => Step::Done(End::Over(q.over.unwrap())), s => s };
+    if cow_on {
+        if matches!(step, Step::Blocked(_, _)) { cow_disarm(vm, Some(&mut q.cow_pages), &mprot_orig); } else { cow_disarm(vm, None, &mprot_orig); }
+    }
+    let resumed_sig = q.trace.resumed_sig;
+    let news_after = vm.ext.files.news;
+    match step {
+        Step::Blocked(wake_at, wait_io) => {
+            q.own_bytes = if q.own_addr != 0 { copy(q.own_addr, SELF) } else { vec![] };
+            q.stack_bytes = copy(q.stack_lo, q.stack_bytes.len() as u64);
+            q.vars = snapshot_vars(&q.vars);
+            q.ctid_val = if q.ctid_addr != 0 { r32(q.ctid_addr) } else { 0 };
+            q.fds = std::mem::replace(&mut vm.ext.files.fds, p_fds);
+            q.cwd = std::mem::replace(&mut vm.proc().cwd, p_cwd);
+            q.sigs = std::mem::replace(&mut vm.proc().sigs, p_sigs);
+            q.ends = std::mem::replace(&mut vm.proc().ends, p_ends);
+            q.cpu = child_ctx.cpu;
+            q.pend = child_ctx.pend;
+            q.sigmask = child_ctx.sigmask;
+            q.sigpend = child_ctx.sigpend;
+            q.altstack = child_ctx.altstack;
+            q.seen_news = news_after;
+            q.wake_at = wake_at;
+            q.wait_io = wait_io;
+            vm.proc().who = p_who;
+            diff_restore(&p_vars);
+            if q.own_addr != 0 && !p_own.is_empty() { back(q.own_addr, &p_own); }
+            if !p_stack.is_empty() { back(q.stack_lo, &p_stack); }
+            if let Some(w) = p_ctid { w32(q.ctid_addr, w); }
+            (vm.t().wait, vm.t().wake_at) = (old_wait, old_wake);
+            vm.cur = old_cur;
+            if news_after != news { vm.ext.files.stirred = true; }
+            vm.proc().app_children.push(q);
+        }
+        Step::Done(End::Program(argv, env, dir, has)) => {
+            clear_tracer(vm, q.pid);
+            for f in std::mem::replace(&mut vm.ext.files.fds, p_fds).into_iter().flatten() { vm.ext.files.end(f, false); }
+            vm.ext.files.stirred = true;
+            vm.proc().who = p_who;
+            (vm.proc().cwd, vm.proc().sigs, vm.proc().ends) = (p_cwd, p_sigs, p_ends);
+            diff_restore(&p_vars);
+            if q.own_addr != 0 && !p_own.is_empty() { back(q.own_addr, &p_own); }
+            if !p_stack.is_empty() { back(q.stack_lo, &p_stack); }
+            if let Some(w) = p_ctid { w32(q.ctid_addr, w); }
+            (vm.t().wait, vm.t().wake_at) = (old_wait, old_wake);
+            vm.cur = old_cur;
+            let _ = exec::launch(vm, Who { pid: q.pid, of: q.ppid, ..p_who }, argv, env, dir, has);
+        }
+        Step::Done(End::Over(code)) => {
+            clear_tracer(vm, q.pid);
+            for f in std::mem::replace(&mut vm.ext.files.fds, p_fds).into_iter().flatten() { vm.ext.files.end(f, false); }
+            vm.ext.files.stirred = true;
+            vm.proc().who = p_who;
+            (vm.proc().cwd, vm.proc().sigs, vm.proc().ends) = (p_cwd, p_sigs, p_ends);
+            diff_restore(&p_vars);
+            if q.own_addr != 0 && !p_own.is_empty() { back(q.own_addr, &p_own); }
+            if !p_stack.is_empty() { back(q.stack_lo, &p_stack); }
+            if let Some(w) = p_ctid { w32(q.ctid_addr, w); }
+            (vm.t().wait, vm.t().wake_at) = (old_wait, old_wake);
+            vm.cur = old_cur;
+            exec::over(vm, q.pid, q.ppid, code);
+        }
+        Step::Abort => {
+            clear_tracer(vm, q.pid);
+            for f in std::mem::replace(&mut vm.ext.files.fds, p_fds).into_iter().flatten() { vm.ext.files.end(f, false); }
+            vm.ext.files.stirred = true;
+            vm.proc().who = p_who;
+            (vm.proc().cwd, vm.proc().sigs, vm.proc().ends) = (p_cwd, p_sigs, p_ends);
+            diff_restore(&p_vars);
+            if q.own_addr != 0 && !p_own.is_empty() { back(q.own_addr, &p_own); }
+            if !p_stack.is_empty() { back(q.stack_lo, &p_stack); }
+            if let Some(w) = p_ctid { w32(q.ctid_addr, w); }
+            (vm.t().wait, vm.t().wake_at) = (old_wait, old_wake);
+            vm.cur = old_cur;
+            exec::over(vm, q.pid, q.ppid, -9);
+        }
+    }
+    match resumed_sig {
+        Some(0) => Some(true),
+        _ => None,
+    }
+}
+
+/// Goes on until there is a program, the child ends, or (if `allow_coop`) the child blocks/yields.
 /// `over`: it has called exit with this.
-fn child(vm: &mut Vm, c: &mut Ctx, pid: u32, over: &mut Option<i32>) -> Option<End> {
+fn child_run(vm: &mut Vm, c: &mut Ctx, pid: u32, ppid: u32, over: &mut Option<i32>, trace: &mut TraceState, allocs: &mut ChildAllocs, mmaps: &mut HashSet<u64>, mprot_orig: &mut HashMap<u64, i32>, allow_coop: bool, slice_ns: u64, mut active: Option<&mut ActiveTracee<'_>>) -> Step {
+    struct ForkGuard;
+    impl Drop for ForkGuard { fn drop(&mut self) { super::hle::IN_FORK_CHILD.store(false, std::sync::atomic::Ordering::Relaxed); } }
+    super::hle::IN_FORK_CHILD.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _guard = ForkGuard;
     let t0 = vm.host.now();
     let [exit, flush] = ["exit", "fflush"].map(|n| vm.proc().fns.get(n).copied());
     loop {
         // exit would do what the app has left for its own end, to things that the app still needs. Only what was printed comes out
         if over.is_none() && exit == Some(c.cpu.pc) {
             *over = Some(c.cpu.x[0] as i32 & 255);
-            (c.cpu.x[0], c.cpu.x[30], c.cpu.pc) = (0, vm.proc().ret, flush?);
+            let Some(fl) = flush else { return Step::Done(End::Over(over.unwrap())); };
+            (c.cpu.x[0], c.cpu.x[30], c.cpu.pc) = (0, vm.proc().ret, fl);
         }
-        c.pend = Pend::None;
         // (one block after the other, to see that)
         let (s, _) = c.cpu.walk(100_000);
-        if vm.host.now() - t0 > LONG { return None; }
+        if vm.host.now() - t0 > slice_ns { return if allow_coop { Step::Blocked(0, false) } else { Step::Abort }; }
         match s {
             Stop::Budget => {}
             Stop::Svc => {
                 let a = [c.cpu.x[0], c.cpu.x[1], c.cpu.x[2], c.cpu.x[3], c.cpu.x[4], c.cpu.x[5]];
-                let v = match c.cpu.x[8] {
-                    93 | 94 => return Some(End::Over(a[0] as i32 & 255)),
+                let nr = c.cpu.x[8];
+                let v = match nr {
+                    93 | 94 => return Step::Done(End::Over(a[0] as i32 & 255)),
                     96 | 172 | 178 | 157 => pid as u64,
-                    // it ends itself, as abort does
-                    nr @ (129..=131 | 240) if a[0] as u32 == pid => {
-                        let k = a[if nr < 131 { 1 } else { 2 }] as i32;
+                    173 => ppid as u64,
+                    // Linux ptrace(2) semantics for self-attaching child monitors (parent + sibling TIDs)
+                    117 => {
+                        let (req, target) = (a[0], a[1] as u32);
+                        let rv: i64 = match req {
+                            16 => { // PTRACE_ATTACH
+                                if is_parent_tid(vm, ppid, target) && vm.proc().traced_tids.get(&target).is_none_or(|&t| t == pid) {
+                                    trace.traced.insert(target, Some(19));
+                                    trace.last_sig.insert(target, 19);
+                                    vm.proc().traced_tids.insert(target, pid);
+                                    0
+                                } else { -1 }
+                            }
+                            0x4206 => { // PTRACE_SEIZE
+                                if is_parent_tid(vm, ppid, target) && vm.proc().traced_tids.get(&target).is_none_or(|&t| t == pid) {
+                                    trace.traced.insert(target, None);
+                                    vm.proc().traced_tids.insert(target, pid);
+                                    0
+                                } else { -1 }
+                            }
+                            17 => { // PTRACE_DETACH
+                                if trace.traced.remove(&target).is_some() {
+                                    if vm.proc().traced_tids.get(&target) == Some(&pid) { vm.proc().traced_tids.remove(&target); }
+                                    if active.as_ref().is_some_and(|t| t.tid == target) {
+                                        trace.resumed_sig = Some(a[3] as u32);
+                                    }
+                                    0
+                                } else { -3 }
+                            }
+                            7 | 24 => { // PTRACE_CONT / PTRACE_SYSCALL
+                                if let Some(st) = trace.traced.get_mut(&target) {
+                                    *st = None;
+                                    if active.as_ref().is_some_and(|t| t.tid == target) {
+                                        trace.resumed_sig = Some(a[3] as u32);
+                                    }
+                                    0
+                                } else { -3 }
+                            }
+                            0x4207 => { // PTRACE_INTERRUPT
+                                if let Some(st) = trace.traced.get_mut(&target) { *st = Some(19); 0 } else { -3 }
+                            }
+                            1 | 2 => { // PTRACE_PEEKTEXT / PTRACE_PEEKDATA
+                                if trace.traced.contains_key(&target) && a[2] >= 4096 && a[3] >= 4096 {
+                                    match peek_tracee(a[2], active.as_deref()) {
+                                        Some(val) => { w64(a[3], val); 0 }
+                                        None => -5,
+                                    }
+                                } else { -3 }
+                            }
+                            4 | 5 => { // PTRACE_POKETEXT / PTRACE_POKEDATA
+                                if trace.traced.contains_key(&target) && a[2] >= 4096 {
+                                    if poke_tracee(a[2], a[3], active.as_deref_mut()) { 0 } else { -5 }
+                                } else { -3 }
+                            }
+                            0x4200 => if trace.traced.contains_key(&target) { 0 } else { -3 }, // PTRACE_SETOPTIONS
+                            0x4201 => { if a[3] >= 4096 { w64(a[3], 0); } 0 } // PTRACE_GETEVENTMSG
+                            0x4202 => { // PTRACE_GETSIGINFO
+                                if a[3] >= 4096 {
+                                    let sig = trace.last_sig.get(&target).copied().unwrap_or(19);
+                                    let addr = trace.stop_addr.get(&target).copied().unwrap_or(0);
+                                    sl(a[3], 128).fill(0);
+                                    w32(a[3], sig);
+                                    w32(a[3] + 8, 1);
+                                    w64(a[3] + 16, addr);
+                                }
+                                0
+                            }
+                            0x4204 => { // PTRACE_GETREGSET
+                                if !trace.traced.contains_key(&target) {
+                                    -3
+                                } else if a[3] < 4096 {
+                                    -14
+                                } else {
+                                    let nt = a[2];
+                                    let base = r64(a[3]);
+                                    let len = r64(a[3] + 8) as usize;
+                                    let cpu_opt: Option<&super::cpu::Cpu> = if let Some(t) = active.as_deref().filter(|t| t.tid == target) {
+                                        Some(&*t.cpu)
+                                    } else {
+                                        let lookup = if target == ppid { vm.main_tid } else { target };
+                                        vm.proc().ctx.get(&lookup).map(|ctx| &ctx.cpu)
+                                    };
+                                    if let Some(tcpu) = cpu_opt {
+                                        if nt == 1 { // NT_PRSTATUS -> struct user_pt_regs (272 bytes)
+                                            let mut buf = [0u8; 272];
+                                            for i in 0..31 { buf[i * 8..i * 8 + 8].copy_from_slice(&tcpu.x[i].to_le_bytes()); }
+                                            buf[248..256].copy_from_slice(&tcpu.sp.to_le_bytes());
+                                            buf[256..264].copy_from_slice(&tcpu.pc.to_le_bytes());
+                                            buf[264..272].copy_from_slice(&(tcpu.nzcv() as u64).to_le_bytes());
+                                            let n = len.min(272);
+                                            if base >= 4096 && n > 0 { sl(base, n as u64).copy_from_slice(&buf[..n]); }
+                                            w64(a[3] + 8, n as u64);
+                                            0
+                                        } else if nt == 2 { // NT_PRFPREG -> struct user_fpsimd_state (528 bytes)
+                                            let mut buf = [0u8; 528];
+                                            for i in 0..32 {
+                                                buf[i * 16..i * 16 + 8].copy_from_slice(&tcpu.v[i][0].to_le_bytes());
+                                                buf[i * 16 + 8..i * 16 + 16].copy_from_slice(&tcpu.v[i][1].to_le_bytes());
+                                            }
+                                            buf[512..516].copy_from_slice(&tcpu.fpsr.to_le_bytes());
+                                            buf[516..520].copy_from_slice(&tcpu.fpcr.to_le_bytes());
+                                            let n = len.min(528);
+                                            if base >= 4096 && n > 0 { sl(base, n as u64).copy_from_slice(&buf[..n]); }
+                                            w64(a[3] + 8, n as u64);
+                                            0
+                                        } else { -22 }
+                                    } else { -3 }
+                                }
+                            }
+                            0x4205 => { // PTRACE_SETREGSET
+                                if !trace.traced.contains_key(&target) {
+                                    -3
+                                } else if a[3] < 4096 {
+                                    -14
+                                } else {
+                                    let nt = a[2];
+                                    let base = r64(a[3]);
+                                    let len = r64(a[3] + 8) as usize;
+                                    let cpu_opt: Option<&mut super::cpu::Cpu> = if let Some(t) = active.as_deref_mut().filter(|t| t.tid == target) {
+                                        Some(&mut *t.cpu)
+                                    } else {
+                                        let lookup = if target == ppid { vm.main_tid } else { target };
+                                        vm.proc().ctx.get_mut(&lookup).map(|ctx| &mut ctx.cpu)
+                                    };
+                                    if let Some(tcpu) = cpu_opt {
+                                        if nt == 1 && base >= 4096 {
+                                            let n = len.min(272);
+                                            let src = sl(base, n as u64);
+                                            for i in 0..31 {
+                                                if i * 8 + 8 <= n { tcpu.x[i] = u64::from_le_bytes(src[i * 8..i * 8 + 8].try_into().unwrap()); }
+                                            }
+                                            if 256 <= n { tcpu.sp = u64::from_le_bytes(src[248..256].try_into().unwrap()); }
+                                            if 264 <= n { tcpu.pc = u64::from_le_bytes(src[256..264].try_into().unwrap()); }
+                                            if 272 <= n { tcpu.set_nzcv(u64::from_le_bytes(src[264..272].try_into().unwrap()) as u32); }
+                                            0
+                                        } else if nt == 2 && base >= 4096 {
+                                            let n = len.min(528);
+                                            let src = sl(base, n as u64);
+                                            for i in 0..32 {
+                                                if i * 16 + 16 <= n {
+                                                    tcpu.v[i][0] = u64::from_le_bytes(src[i * 16..i * 16 + 8].try_into().unwrap());
+                                                    tcpu.v[i][1] = u64::from_le_bytes(src[i * 16 + 8..i * 16 + 16].try_into().unwrap());
+                                                }
+                                            }
+                                            if 516 <= n { tcpu.fpsr = u32::from_le_bytes(src[512..516].try_into().unwrap()); }
+                                            if 520 <= n { tcpu.fpcr = u32::from_le_bytes(src[516..520].try_into().unwrap()); }
+                                            0
+                                        } else { -22 }
+                                    } else { -3 }
+                                }
+                            }
+                            _ => 0,
+                        };
                         if super::trace::enabled() {
-                            super::proc::trace_event(vm, c, "child_signal", format!("nr={nr}, pid={pid}, sig={k}"), 0);
-                            if matches!(k, 6 | 9 | 15) { super::proc::dump_trace(vm, c, &format!("child signal {k}")); }
+                            vm.log(5, "fork-child", &format!("child(pid={pid}) ptrace(req=0x{req:x}, pid={target}, a2=0x{:x}, a3=0x{:x}) -> {rv}", a[2], a[3]));
                         }
-                        if matches!(k, 6 | 9 | 15) { return Some(End::Over(-k)); }
-                        return None;
+                        rv as u64
+                    }
+                    // wait4 on ptrace-attached tracees (standard Linux ptrace stop delivery)
+                    260 if !trace.traced.is_empty() && (a[0] as i32 == -1 || trace.traced.contains_key(&(a[0] as u32))) => {
+                        let (who, opts) = (a[0] as i32, a[2]);
+                        let hit = if who == -1 {
+                            trace.traced.iter().find_map(|(&tid, &st)| st.map(|sig| (tid, sig)))
+                        } else {
+                            trace.traced.get(&(who as u32)).and_then(|&st| st.map(|sig| (who as u32, sig)))
+                        };
+                        let rv = if let Some((tid, sig)) = hit {
+                            trace.traced.insert(tid, None);
+                            trace.last_sig.insert(tid, sig);
+                            if a[1] != 0 { w32(a[1], (sig << 8) | 0x7f); } // WIFSTOPPED, WSTOPSIG = sig
+                            if a[3] != 0 { sl(a[3], 144).fill(0); }
+                            tid as u64
+                        } else if opts & NOHANG != 0 {
+                            0
+                        } else if allow_coop {
+                            if super::trace::enabled() {
+                                vm.log(5, "fork-child", &format!("child(pid={pid}) wait4(who={who}, opts=0x{opts:x}) -> block"));
+                            }
+                            c.cpu.pc -= 4;
+                            return Step::Blocked(u64::MAX, false);
+                        } else {
+                            ECHILD
+                        };
+                        if super::trace::enabled() {
+                            vm.log(5, "fork-child", &format!("child(pid={pid}) wait4(who={who}, opts=0x{opts:x}) -> {}", rv as i64));
+                        }
+                        rv
+                    }
+                    // signals from child (to self, parent/sibling threads, or unknown pids)
+                    nr @ (129..=131 | 240) => {
+                        let target = if nr == 131 || nr == 240 { a[1] as u32 } else { a[0] as u32 };
+                        let k = a[if nr < 131 { 1 } else { 2 }] as i32;
+                        if target == pid {
+                            if super::trace::enabled() {
+                                super::proc::trace_event(vm, c, "child_signal", format!("nr={nr}, pid={pid}, sig={k}"), 0);
+                                if matches!(k, 6 | 9 | 15) { super::proc::dump_trace(vm, c, &format!("child signal {k}")); }
+                            }
+                            if k == 0 { 0 } else if matches!(k, 6 | 9 | 15) { return Step::Done(End::Over(-k)); } else { return Step::Abort; }
+                        } else if is_parent_tid(vm, ppid, target) {
+                            if super::trace::enabled() {
+                                vm.log(5, "fork-child", &format!("child(pid={pid}) signal nr={nr} target={target} sig={k}"));
+                            }
+                            if k == 0 {
+                                0
+                            } else if matches!(k, 6 | 9 | 15) {
+                                super::proc::dump_trace(vm, c, &format!("child killed parent target={target} sig={k}"));
+                                vm.proc().fell = k;
+                                return Step::Abort;
+                            } else {
+                                if k == 19 { if let Some(st) = trace.traced.get_mut(&target) { *st = Some(19); } }
+                                0
+                            }
+                        } else {
+                            if super::trace::enabled() {
+                                vm.log(5, "fork-child", &format!("child(pid={pid}) signal nr={nr} target={target} sig={k} -> -ESRCH"));
+                            }
+                            -3i64 as u64
+                        }
                     }
                     // the names of threads and the like belong to the parent, and so do its timers
                     103 | 167 => 0,
                     221 => {
-                        let (path, mut argv, env, dir) = super::trap::catch(|| (unsafe { cstr(a[0]) }, texts(a[1]), texts(a[2]), vm.proc().cwd.clone()))?;
+                        let Some((path, mut argv, env, dir)) = super::trap::catch(|| (unsafe { cstr(a[0]) }, texts(a[1]), texts(a[2]), vm.proc().cwd.clone())) else { return Step::Abort; };
                         match exec::able(vm, &path, &dir) {
                             Err(e) => { vm.log(3, "exec", &format!("{path}: error {e}")); -(e as i64) as u64 }
-                            Ok(()) => { let path = if path.contains('/') { path } else { format!("./{path}") }; if argv.is_empty() { argv.push(path); } else { argv[0] = path; } return Some(End::Program(argv, env, dir, open(vm))); }
+                            Ok(()) => { let path = if path.contains('/') { path } else { format!("./{path}") }; if argv.is_empty() { argv.push(path); } else { argv[0] = path; } return Step::Done(End::Program(argv, env, dir, open(vm))); }
                         }
                     }
-                    nr if harmless(nr) => { let v = kernel(vm, c, nr, a).ok()?; note(vm.proc(), nr, &a, v); v }
-                    nr => { vm.log(4, "native", &format!("a child without a program wants system call {nr}: there is no process for it")); return None; }
+                    nr if harmless(nr) => {
+                        if nr == 226 && a[2] & 2 != 0 {
+                            cow_snapshot_mprotect(vm, a[0], a[1], mprot_orig);
+                        }
+                        if nr == 215 && !mmaps.remove(&a[0]) {
+                            // Never unmap parent VMAs from inside a forked child.
+                            0
+                        } else {
+                            let res = kernel(vm, c, nr, a);
+                            if super::trace::enabled() {
+                                let msg = match &res { Ok(v) => format!("ok={}", *v as i64), Err(Trap::Block(w)) => format!("block={w:?}"), Err(Trap::Yield) => "yield".into(), Err(_) => "trap".into() };
+                                vm.log(5, "fork-child", &format!("child(pid={pid}) svc nr={nr} a0=0x{:x} a1=0x{:x} a2=0x{:x} -> {msg}", a[0], a[1], a[2]));
+                            }
+                            match res {
+                                Ok(v) => {
+                                    if nr == 222 && (v as i64) > 0 { mmaps.insert(v); }
+                                    c.pend = Pend::None; note(vm.proc(), nr, &a, v); v
+                                }
+                                Err(Trap::Block(w)) if allow_coop => {
+                                    c.cpu.pc -= 4;
+                                    let wake = match w { Wait::Sleep | Wait::Io(_, _) | Wait::Futex(_) => vm.t().wake_at, _ => u64::MAX };
+                                    return Step::Blocked(wake, matches!(w, Wait::Io(_, _)));
+                                }
+                                Err(Trap::Yield) if allow_coop => {
+                                    c.cpu.pc -= 4;
+                                    return Step::Blocked(0, false);
+                                }
+                                Err(_) => return Step::Abort,
+                            }
+                        }
+                    }
+                    nr => { vm.log(5, "fork-child", &format!("a child without a program wants system call {nr} (a0=0x{:x}, a1=0x{:x}, a2=0x{:x}): there is no process for it", a[0], a[1], a[2])); return Step::Abort; }
                 };
                 c.cpu.w(0, v);
             }
-            Stop::Hle(0) => return None,
+            Stop::Hle(0) => return if let Some(k) = *over { Step::Done(End::Over(k)) } else { Step::Abort },
             Stop::Hle(n) => {
-                let f = super::hle::get(n);
-                let v = super::trap::catch(|| f(vm, c))?.ok()?;
+                let hname = super::hle::name(n);
+                let v = match hname {
+                    "malloc" => allocs.alloc(c.cpu.x[0], 16, false),
+                    "calloc" => match c.cpu.x[0].checked_mul(c.cpu.x[1]) { Some(sz) => allocs.alloc(sz, 16, true), None => 0 },
+                    "free" => { allocs.free(c.cpu.x[0]); 0 }
+                    "realloc" => allocs.realloc(c.cpu.x[0], c.cpu.x[1]),
+                    "reallocarray" => match c.cpu.x[1].checked_mul(c.cpu.x[2]) { Some(sz) => allocs.realloc(c.cpu.x[0], sz), None => 0 },
+                    "memalign" => allocs.alloc(c.cpu.x[1], c.cpu.x[0], false),
+                    "aligned_alloc" => if c.cpu.x[0].is_power_of_two() { allocs.alloc(c.cpu.x[1], c.cpu.x[0], false) } else { 0 },
+                    "posix_memalign" => {
+                        let (out, al, sz) = (c.cpu.x[0], c.cpu.x[1], c.cpu.x[2]);
+                        if !al.is_power_of_two() || al < 8 { 22 } else {
+                            let p = allocs.alloc(sz, al, false);
+                            if p == 0 { 12 } else { if out >= 4096 { w64(out, p); } 0 }
+                        }
+                    }
+                    "valloc" => allocs.alloc(c.cpu.x[0], 4096, false),
+                    "pvalloc" => allocs.alloc(c.cpu.x[0].saturating_add(4095) & !4095, 4096, false),
+                    "malloc_usable_size" => allocs.usable_size(c.cpu.x[0]),
+                    _ => {
+                        let f = super::hle::get(n);
+                        let Some(res) = super::trap::catch(|| f(vm, c)) else { return Step::Abort; };
+                        let Ok(v) = res else { return Step::Abort; };
+                        v
+                    }
+                };
                 c.cpu.w(0, v);
                 c.cpu.pc = c.cpu.x[30];
                 if c.tail != 0 { c.cpu.x[30] = c.tail; c.tail = 0; }
             }
-            s => { let r = report(vm, c, &s); vm.log(5, "native", &format!("a child fell before it had a program: {r}")); return Some(End::Over(-11)); }
+            s => {
+                if super::signal::fault(vm, c, &s).is_some() { continue; }
+                let sig = match s { Stop::Undef(_) => -4, Stop::Brk(_) => -5, _ => -11 };
+                let r = report(vm, c, &s);
+                vm.log(5, "native", &format!("a child fell before it had a program: {r}"));
+                return Step::Done(End::Over(sig));
+            }
         }
     }
 }
@@ -294,10 +1301,27 @@ pub fn kill(vm: &mut Vm, who: i32, sig: i32) -> Option<i64> {
     let hit = |h: &Who| match who { 0 => h.group == me.group, -1 => true, 1.. => h.pid == who as u32, _ => h.group == who.unsigned_abs() };
     let v: Vec<u32> = vm.proc().aside.iter().filter(|q| hit(&q.who)).map(|q| q.who.pid).collect();
     if (1..65).contains(&sig) { for p in &v { tell(vm, *p, sig as u32); } }
+    let mut app_hit = false;
+    if who > 0 {
+        if let Some(i) = vm.proc().app_children.iter().position(|q| q.pid == who as u32) {
+            app_hit = true;
+            if matches!(sig, 9 | 15) {
+                let q = vm.proc().app_children.remove(i);
+                clear_tracer(vm, q.pid);
+                for f in q.fds.into_iter().flatten() { vm.ext.files.end(f, false); }
+                vm.ext.files.stirred = true;
+                exec::over(vm, q.pid, q.ppid, -sig);
+            } else if (1..65).contains(&sig) {
+                let q = &mut vm.proc().app_children[i];
+                q.sigpend |= 1u64 << (sig - 1);
+                q.wake_at = 0;
+            }
+        }
+    }
     let r = exec::kill(vm, who, sig);
     // (the number of a thread stands for its process, too)
     let own = app && who > 0 && vm.threads.get(who as usize).and_then(|t| t.as_ref()).is_some_and(|t| t.realm == vm.realm());
-    if hit(&me) && who != -1 || own { None } else if v.is_empty() { r.or(Some(-3)) } else { Some(0) }
+    if hit(&me) && who != -1 || own { None } else if v.is_empty() && !app_hit { r.or(Some(-3)) } else { Some(0) }
 }
 
 /// Is what it waits for something else than a file?
@@ -477,9 +1501,11 @@ const NOHANG: u64 = 1;
 /// The child that somebody waits for: (its number, how it ended), 0 while none of them has, or an error
 fn ended(vm: &mut Vm, c: &mut Ctx, who: i32, opts: u64, keep: bool) -> Result<(u32, i32), NRes> {
     let me = vm.proc().who;
+    let has_child = vm.proc().aside.iter().any(|q| q.who.of == me.pid && match who { -1 => true, 0 => q.who.group == me.group, 1.. => q.who.pid == who as u32, _ => q.who.group == who.unsigned_abs() })
+        || vm.proc().app_children.iter().any(|q| q.ppid == me.pid && match who { -1 | 0 => true, 1.. => q.pid == who as u32, _ => me.group == who.unsigned_abs() });
     match exec::ended(vm, who, keep) {
         // (one that is not here still lives)
-        None if !vm.proc().aside.iter().any(|q| q.who.of == me.pid && match who { -1 => true, 0 => q.who.group == me.group, 1.. => q.who.pid == who as u32, _ => q.who.group == who.unsigned_abs() }) => Err(Ok(ECHILD)),
+        None if !has_child => Err(Ok(ECHILD)),
         Some(Some(r)) => Ok(r),
         _ if opts & NOHANG != 0 => Ok((0, 0)),
         _ => { c.pend = Pend::Until(u64::MAX); vm.t().wake_at = u64::MAX; Err(Err(Trap::Block(Wait::Io(-1, false)))) }

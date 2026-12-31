@@ -63,7 +63,8 @@ fn named(vm: &mut Vm, c: &mut Ctx) -> NRes {
 // ---- shadow instruction overlay for libc.so HLE hooks ----
 // Keeps libc.so's guest .text memory 100% bit-for-bit identical to disk while redirecting
 // instruction fetch (interpreter + JIT) to HLE stubs.
-use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering as AOrd};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering as AOrd};
+pub(super) static IN_FORK_CHILD: AtomicBool = AtomicBool::new(false);
 static SHADOW_LO: AtomicU64 = AtomicU64::new(0);
 static SHADOW_LEN: AtomicU64 = AtomicU64::new(0);
 static SHADOW_PTR: AtomicPtr<(u64, u32)> = AtomicPtr::new(std::ptr::null_mut());
@@ -224,6 +225,7 @@ pub fn install(vm: &mut Vm) {
     pr.stubs = p;
     pr.ret = p;
     pr.park = p;
+    vm.ext.files.fs.mprotect(p, stub_len as usize, 1);
     let e = exe(&hlt(0).to_le_bytes());
     vm.ext.files.synth.insert(APP.into(), std::rc::Rc::new(e));
     // libc: which of its functions are replaced, and where others are
@@ -245,10 +247,34 @@ pub fn install(vm: &mut Vm) {
     }
     vm.proc().libc_path = path.into();
 }
+/// Evaluate a bionic `STT_GNU_IFUNC` resolver in place on a scratch CPU so we can attach
+/// the shadow overlay directly to the real implementation inside `libc.so`'s `.text`
+/// instead of returning an anonymous `vm.proc().stubs` address (which anti-cheat scanners
+/// flag as an out-of-module hook trampoline).
+fn resolve_ifunc(entry: u64, va: u64, len: u64) -> Option<u64> {
+    let mut cpu = Cpu::default();
+    let stack = [0u64; 32];
+    let arg = [24u64, super::proc::GUEST_HWCAP, 0u64];
+    cpu.pc = entry;
+    cpu.sp = (stack.as_ptr() as u64 + 256) & !15;
+    cpu.x[0] = super::proc::GUEST_HWCAP | (1u64 << 62);
+    cpu.x[1] = arg.as_ptr() as u64;
+    cpu.x[30] = 0;
+    for _ in 0..64 {
+        let pc = cpu.pc;
+        if pc == 0 { break; }
+        if pc < va || pc + 4 > va + len { return None; }
+        let (stop, _) = cpu.interpret(1);
+        if !matches!(stop, Stop::Budget) { return None; }
+    }
+    if cpu.pc != 0 { return None; }
+    let target = cpu.x[0];
+    if target >= va && target + 8 <= va + len && (target & 3) == 0 { Some(target) } else { None }
+}
 /// Called when a segment of libc has been mapped at `va` from offset `off`.
 pub fn mapped(vm: &mut Vm, va: u64, off: u64, len: u64, exec: bool) {
     // in bionic's libraries addresses equal file offsets plus a per-segment constant
-    if off == 0 { vm.proc().libc_base = va; }
+    if off == 0 && !vm.proc().patch.is_empty() { vm.proc().libc_base = va; }
     let p = vm.proc();
     let base = p.libc_base;
     if !exec || base == 0 { return; }
@@ -260,9 +286,18 @@ pub fn mapped(vm: &mut Vm, va: u64, off: u64, len: u64, exec: bool) {
         // Register virtual HLE instructions without mutating libc.so's guest .text bytes in memory,
         // so integrity scanners comparing libc.so in memory vs on disk see an exact match.
         let k = ((stub - stubs) / 8) as u32;
-        let words = if ifunc { [hlt(2), k] } else { [hlt(k as u16), RET] };
-        overlay.push((a, words[0]));
-        overlay.push((a + 4, words[1]));
+        if ifunc {
+            if let Some(target) = resolve_ifunc(a, va, len) {
+                overlay.push((target, hlt(k as u16)));
+                overlay.push((target + 4, RET));
+                continue;
+            }
+            overlay.push((a, hlt(2)));
+            overlay.push((a + 4, k));
+        } else {
+            overlay.push((a, hlt(k as u16)));
+            overlay.push((a + 4, RET));
+        }
     }
     if !overlay.is_empty() {
         install_shadow(overlay);
@@ -414,7 +449,7 @@ fn clear(vm: &mut Vm, d: u64, n: u64) -> u64 {
     d
 }
 /// Size of a block, how far it lies behind its start, and its alignment
-fn g_size(u: u64) -> Option<(u64, u64, u64)> { if blocks::inside(u as usize) { return blocks::size(u as usize).map(|n| (n as u64, 0, 0)); } if ghost::inside(u as usize) { return ghost::size(u as usize).map(|n| (n as u64, 0, 0)); } unsafe { let h = u as usize as *const u64; if *h.sub(1) != MAGIC ^ u { return None; } let v = *h.sub(2); Some((v & HUGE - 1, (v >> 38 & 0x1f_ffff) << 4, 1 << (v >> 59))) } }
+pub(super) fn g_size(u: u64) -> Option<(u64, u64, u64)> { if blocks::inside(u as usize) { return blocks::size(u as usize).map(|n| (n as u64, 0, 0)); } if ghost::inside(u as usize) { return ghost::size(u as usize).map(|n| (n as u64, 0, 0)); } unsafe { let h = u as usize as *const u64; if *h.sub(1) != MAGIC ^ u { return None; } let v = *h.sub(2); Some((v & HUGE - 1, (v >> 38 & 0x1f_ffff) << 4, 1 << (v >> 59))) } }
 pub fn g_free(u: u64) {
     if u == 0 { return; }
     #[cfg(feature = "trace")]
@@ -603,17 +638,17 @@ const SHORT: &[(&str, Leaf)] = &[
     ("strncmp", |c| if c.x[2] == 0 { Some(0) } else if ok(c.x[0]) && ok(c.x[1]) { Some(order(c.x[0], c.x[1], c.x[2])) } else { None }),
     ("strchr", |c| { let (p, v) = (c.x[0], c.x[1] as u8); if !ok(p) { return None; } Some(find(p, v, len(p) + 1)) }),
     ("strrchr", |c| { let (p, v) = (c.x[0], c.x[1] as u8); if !ok(p) { return None; } let n = len(p); if v == 0 { return Some(p + n); } Some(b(p, n).iter().rposition(|&x| x == v).map_or(0, |i| p + i as u64)) }),
-    ("malloc", |c| if c.x[0] < ghost::BIG as u64 { Some(g_alloc(c.x[0], 16)) } else { None }),
-    ("free", |c| { if ghost::inside(c.x[0] as usize) { return None; } g_free(c.x[0]); Some(0) }),
-    ("realloc", |c| { let (p, n) = (c.x[0], c.x[1]); if ghost::inside(p as usize) || n >= ghost::BIG as u64 { return None; } Some(re(p, n)) }),
-    ("reallocarray", |c| { let Some(n) = c.x[1].checked_mul(c.x[2]) else { return Some(0); }; if ghost::inside(c.x[0] as usize) || n >= ghost::BIG as u64 { return None; } Some(re(c.x[0], n)) }),
-    ("calloc", |c| { let n = c.x[0].checked_mul(c.x[1])?; if n >= 1 << 16 { return None; } let p = g_alloc(n, 16); clean(p, n); Some(p) }),
-    ("memalign", |c| { let (al, n) = (c.x[0], c.x[1]); if al > WIDE { return Some(0); } if n >= ghost::BIG as u64 { return None; } Some(g_alloc(n, al.next_power_of_two())) }),
-    ("aligned_alloc", |c| { let (al, n) = (c.x[0], c.x[1]); if !al.is_power_of_two() { return Some(0); } if n >= ghost::BIG as u64 { return None; } Some(g_alloc(n, al)) }),
-    ("posix_memalign", |c| { let (out, al, n) = (c.x[0], c.x[1], c.x[2]); if !al.is_power_of_two() || al < 8 { return Some(22); } if !ok(out) || out & 7 != 0 || n >= ghost::BIG as u64 { return None; } let p = g_alloc(n, al); if p == 0 { return Some(12); } unsafe { *(out as usize as *mut u64) = p; } Some(0) }),
-    ("valloc", |c| if c.x[0] < ghost::BIG as u64 { Some(g_alloc(c.x[0], 4096)) } else { None }),
-    ("pvalloc", |c| { let n = c.x[0].saturating_add(4095) & !4095; if n < ghost::BIG as u64 { Some(g_alloc(n, 4096)) } else { None } }),
-    ("malloc_usable_size", |c| if c.x[0] == 0 { Some(0) } else if ok(c.x[0]) { Some(g_size(c.x[0]).map_or(0, |s| s.0)) } else { None }),
+    ("malloc", |c| if !IN_FORK_CHILD.load(AOrd::Relaxed) && c.x[0] < ghost::BIG as u64 { Some(g_alloc(c.x[0], 16)) } else { None }),
+    ("free", |c| { if IN_FORK_CHILD.load(AOrd::Relaxed) || ghost::inside(c.x[0] as usize) { return None; } g_free(c.x[0]); Some(0) }),
+    ("realloc", |c| { let (p, n) = (c.x[0], c.x[1]); if IN_FORK_CHILD.load(AOrd::Relaxed) || ghost::inside(p as usize) || n >= ghost::BIG as u64 { return None; } Some(re(p, n)) }),
+    ("reallocarray", |c| { if IN_FORK_CHILD.load(AOrd::Relaxed) { return None; } let Some(n) = c.x[1].checked_mul(c.x[2]) else { return Some(0); }; if ghost::inside(c.x[0] as usize) || n >= ghost::BIG as u64 { return None; } Some(re(c.x[0], n)) }),
+    ("calloc", |c| { if IN_FORK_CHILD.load(AOrd::Relaxed) { return None; } let n = c.x[0].checked_mul(c.x[1])?; if n >= 1 << 16 { return None; } let p = g_alloc(n, 16); clean(p, n); Some(p) }),
+    ("memalign", |c| { if IN_FORK_CHILD.load(AOrd::Relaxed) { return None; } let (al, n) = (c.x[0], c.x[1]); if al > WIDE { return Some(0); } if n >= ghost::BIG as u64 { return None; } Some(g_alloc(n, al.next_power_of_two())) }),
+    ("aligned_alloc", |c| { if IN_FORK_CHILD.load(AOrd::Relaxed) { return None; } let (al, n) = (c.x[0], c.x[1]); if !al.is_power_of_two() { return Some(0); } if n >= ghost::BIG as u64 { return None; } Some(g_alloc(n, al)) }),
+    ("posix_memalign", |c| { if IN_FORK_CHILD.load(AOrd::Relaxed) { return None; } let (out, al, n) = (c.x[0], c.x[1], c.x[2]); if !al.is_power_of_two() || al < 8 { return Some(22); } if !ok(out) || out & 7 != 0 || n >= ghost::BIG as u64 { return None; } let p = g_alloc(n, al); if p == 0 { return Some(12); } unsafe { *(out as usize as *mut u64) = p; } Some(0) }),
+    ("valloc", |c| if !IN_FORK_CHILD.load(AOrd::Relaxed) && c.x[0] < ghost::BIG as u64 { Some(g_alloc(c.x[0], 4096)) } else { None }),
+    ("pvalloc", |c| { if IN_FORK_CHILD.load(AOrd::Relaxed) { return None; } let n = c.x[0].saturating_add(4095) & !4095; if n < ghost::BIG as u64 { Some(g_alloc(n, 4096)) } else { None } }),
+    ("malloc_usable_size", |c| if IN_FORK_CHILD.load(AOrd::Relaxed) { None } else if c.x[0] == 0 { Some(0) } else if ok(c.x[0]) { Some(g_size(c.x[0]).map_or(0, |s| s.0)) } else { None }),
     ("mallopt", |_| Some(1)),
     ("malloc_info", |_| Some(1)),
     ("malloc_iterate", |_| Some(1)),

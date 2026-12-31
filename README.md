@@ -70,6 +70,7 @@ The details are in [an architecture document](docs/architecture.md).
 Tinydroid is made for trying and developing apps, so it cannot be used to run a farm of phones. This is part of the source code, not a setting:
 
 - A computer runs one Tinydroid. Starting it again shows the window that is already open.
+- It runs on the computer itself. In a virtual machine, an emulator or a container such as Docker it does not start.
 - `adb` and scripts can tap, type and read the views only in apps that you are developing (debuggable ones).
 - It has no root and says honestly that it is Tinydroid. Upstream has no replacement for Google's services; this experimental fork adds optional default **microG** and **Aurora Store** support (see [Default apps (experimental)](#default-apps-experimental)). Apps that insist on strict Play Integrity / a certified phone will still not run.
 

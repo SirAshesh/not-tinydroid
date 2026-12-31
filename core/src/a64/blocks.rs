@@ -287,6 +287,20 @@ impl Blocks {
             }
         }
     }
+    /// Coalesced `(addr, len)` ranges of all non-empty spans currently in use (for fork COW).
+    pub fn active_ranges(&self) -> Vec<(usize, usize)> {
+        let top = self.top.load(Acquire);
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for i in 0..top {
+            if self.span(i).kind.load(Acquire) == NOTHING { continue; }
+            let a = self.s.lo + i * SPAN;
+            if let Some(last) = out.last_mut() {
+                if last.0 + last.1 == a { last.1 += SPAN; continue; }
+            }
+            out.push((a, SPAN));
+        }
+        out
+    }
     /// For measurements: blocks and bytes of each size, what is free on their pages, and pages that wait to be given back
     pub fn report(&self) -> String {
         let mut by = [[0usize; 3]; SIZES + 1];
@@ -323,6 +337,7 @@ pub fn provide(s: Space) { unsafe { B = Blocks::new(s); } strict::ask(); }
 #[inline] pub fn resize(a: usize, n: usize) -> Option<(usize, usize)> { if strict::on() { return None; } b()?.resize(a, n) }
 pub unsafe fn holes(a: usize, to: *mut u8) { if let Some(b) = b() { b.holes(a, to); } }
 pub fn report() -> String { b().map_or(String::new(), |b| b.report()) }
+pub fn active_ranges() -> Vec<(usize, usize)> { b().map_or_else(Vec::new, |b| b.active_ranges()) }
 /// From time to time, in ns: twice as long as between two pictures or more, so that what comes and goes with each of them stays.
 pub fn sweep(now: u64) { static LAST: AtomicU64 = AtomicU64::new(0); if let Some(b) = b() { if now.wrapping_sub(LAST.load(Relaxed)) > 100_000_000 { LAST.store(now, Relaxed); b.sweep(); } } }
 
@@ -387,7 +402,11 @@ pub mod strict {
                 let n = word(u - 8).read() as usize;
                 l.1 -= b.size(p).unwrap_or(0);
                 if word(u - 16).read() != DEAD ^ u as u64 { end(format!("the head of block {u:x} was written to after it had been given back")); }
-                if let Some(k) = is(u, u + n.min(SEEN), GONE) { end(format!("block {u:x} of {n} bytes was written to at {k} after it had been given back")); }
+                if let Some(k) = is(u, u + n.min(SEEN), GONE) {
+                    let v = (u + (k & !7)) as *const u64;
+                    let w = v.read_unaligned();
+                    end(format!("block {u:x} of {n} bytes was written to at {k} (qword=0x{w:016x}) after it had been given back"));
+                }
                 b.free(p);
             }
         }

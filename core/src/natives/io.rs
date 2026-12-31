@@ -391,7 +391,7 @@ pub fn register(n: &mut Nats) {
     n.n("munmap", |vm, a| { let p = a.j(1) as u64; if vm.ext.nmem.contains_key(&p) { crate::nfree(vm, p); } else { vm.ext.files.fs.unmap(p as usize as *mut u8, a.j(3) as usize); } Ok(0) });
     n.n("getpid", |vm, _| Ok(vm.pid() as u64));
     n.n("kill", |vm, a| if crate::fw::os::kill(vm, a.i(1), a.i(2))? { Ok(0) } else { errno(vm, "kill", 3) });
-    n.n("getppid", |_, _| Ok(1));
+    n.n("getppid", |_, _| Ok(512));
     n.n("gettid", |vm, _| Ok(vm.tid() as u64));
     n.n("getuid", |vm, _| Ok(vm.uid() as u64));
     n.n("geteuid", |vm, _| Ok(vm.uid() as u64));
