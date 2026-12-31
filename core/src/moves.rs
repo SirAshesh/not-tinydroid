@@ -79,21 +79,81 @@ impl Heap {
         for (k, x) in l.iter().enumerate() { self.moves.which[x.1 as usize] = k as u16 + 1; self.moves.them.push(One { region: x.1, ..Default::default() }); }
         true
     }
+    /// Read a 32-bit word without forcing a cold.rs page-fault unpack on compressed pages.
+    #[inline]
+    fn peek_u32_cold(&self, a: Ref, pg: &mut u32, buf: &mut [u8]) -> u32 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let p = a >> crate::seeds::PSHIFT;
+            if p == *pg {
+                let off = (a & 4095) as usize;
+                return u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+            }
+            if self.packed(a) && crate::seeds::look(p, buf.as_mut_ptr()) {
+                *pg = p;
+                let off = (a & 4095) as usize;
+                return u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+            }
+        }
+        let _ = (pg, buf);
+        self.r32(a, 0)
+    }
     /// What refers to them in the heap, until `until`. True: all of it has been looked at.
     fn find_some(&mut self, until: u64, now: impl Fn() -> u64) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut cold_buf = [0u8; crate::seeds::LOOK];
+        #[cfg(target_arch = "wasm32")]
+        let mut cold_buf = [0u8; 4];
+        let mut cold_pg = u32::MAX;
         while (self.moves.region as usize) < self.regions.len() {
             let i = self.moves.region;
             let g = self.regions[i as usize];
             // (what is young tells it when it becomes old)
             if g.young || !matches!(g.kind, R_OLD | R_LARGE) { self.moves.region += 1; continue; }
             let (mut o, end) = (i << RSHIFT, (i << RSHIFT) + g.top);
-            if g.kind == R_LARGE && self.layouts[self.class_of(o) as usize].kind == K_ARR {
-                let (from, n) = (self.moves.part, self.len(o));
+            let h0 = self.peek_u32_cold(o, &mut cold_pg, &mut cold_buf);
+            let c0 = h0 >> H_CLASS_SHIFT;
+            if g.kind == R_LARGE && self.layouts[c0 as usize].kind == K_ARR {
+                let (from, n) = (self.moves.part, self.peek_u32_cold(o + 4, &mut cold_pg, &mut cold_buf));
                 let to = (from + PART).min(n);
-                for k in from..to { let s = o + 8 + k * 4; let v = self.r32(s, 0); self.point(s, v); }
+                for k in from..to {
+                    let s = o + 8 + k * 4;
+                    let v = self.peek_u32_cold(s, &mut cold_pg, &mut cold_buf);
+                    self.point(s, v);
+                }
                 self.moves.part = if to < n { to } else { self.moves.region += 1; 0 };
             } else {
-                while o < end { let n = self.full_size(o); self.each_slot(o, |h, s| { let v = h.r32(s, 0); h.point(s, v); }); if g.kind == R_LARGE { break; } o += n; }
+                while o < end {
+                    let h = self.peek_u32_cold(o, &mut cold_pg, &mut cold_buf);
+                    let l = self.layouts[(h >> H_CLASS_SHIFT) as usize];
+                    let n = self.size_by(o, l, |a| self.peek_u32_cold(a, &mut cold_pg, &mut cold_buf))
+                        + if h & H_HASHED != 0 { 4 } else { 0 };
+                    match l.kind {
+                        K_PRIM | K_STR => {}
+                        K_ARR => {
+                            let len = self.peek_u32_cold(o + 4, &mut cold_pg, &mut cold_buf);
+                            for idx in 0..len {
+                                let s = o + 8 + idx * 4;
+                                let v = self.peek_u32_cold(s, &mut cold_pg, &mut cold_buf);
+                                self.point(s, v);
+                            }
+                        }
+                        k => {
+                            for idx in 0..l.nrefs as usize {
+                                let s = o + unsafe { *l.refs.add(idx) } as u32;
+                                let v = self.peek_u32_cold(s, &mut cold_pg, &mut cold_buf);
+                                self.point(s, v);
+                            }
+                            if k == K_REF {
+                                let s = o + self.referent_off;
+                                let v = self.peek_u32_cold(s, &mut cold_pg, &mut cold_buf);
+                                self.point(s, v);
+                            }
+                        }
+                    }
+                    if g.kind == R_LARGE { break; }
+                    o += n;
+                }
                 self.moves.region += 1;
             }
             if now() >= until { return false; }

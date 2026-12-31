@@ -34,8 +34,8 @@ const OFTEN: u32 = 60;
 /// and never pay for its translation. That costs about as much as it takes to interpret a block five hundred times.
 const STEP: usize = 256 << 10;
 const MOST: u32 = 3;
-/// What the longest unit can take
-const LONGEST: usize = 96 << 10;
+/// What the longest unit can take (sized for MOST = 640 ARM64 instructions)
+const LONGEST: usize = 160 << 10;
 /// When there is no room for that any more, so many bytes of code go at once: the oldest ones. What is still in use of them comes back soon.
 const PART: usize = 384 << 10;
 const COUNTS: usize = 1 << 14;
@@ -375,6 +375,7 @@ impl Jit {
         if self.split == 0 { self.free = self.s.len; }
         // big engines have a lot of code that runs a few times for each picture: none of it should wait for long, however much is there already
         (self.often, self.step) = if game { (2, usize::MAX) } else { (OFTEN, STEP) };
+        if game { self.press = 0; }
         if game && self.slots < COUNTS << 4 { let _alone = Alone::new(); for o in &OWN { self.free(o); } self.slots = COUNTS << 4; }
         ALL.enough.store(self.enough(), Relaxed);
     }
@@ -541,6 +542,7 @@ impl Jit {
     fn touch(&mut self) { if unsafe { GAME } { return; } self.touched += 1; if self.touched >= 32 { self.touched = 0; (self.s.drop)(0, self.held(), false); } }
     /// Forget all code.
     pub fn flush(&mut self) {
+        let _perf = crate::perf::Scope::new(crate::perf::Source::Jit);
         let _alone = Alone::new();
         self.regions = vec![];
         self.notes = vec![];
@@ -597,10 +599,13 @@ impl Jit {
         if around { (self.high, self.top, self.split) = (self.high.max(self.top), FIXED, self.regions.len()); }
         self.free = if self.split > 0 { self.regions[0].at as usize - 8 } else { self.s.len };
         // when they hardly had the time to be of use, those that come now have to be reached more often
+        // (in Game Mode keep `press` tightly capped so hot game code never stalls back into interpreter)
+        let max_press = if unsafe { GAME } { 2 } else { 6 };
         let now = std::time::Instant::now();
-        if let Some(t) = self.turned.replace(now) { match (now - t).as_millis() { 0..2000 => self.press = (self.press + 1).min(6), 2000..8000 => {} _ => self.press = self.press.saturating_sub(1) } }
+        if let Some(t) = self.turned.replace(now) { match (now - t).as_millis() { 0..2000 => self.press = (self.press + 1).min(max_press), 2000..8000 => {} _ => self.press = self.press.saturating_sub(1) } }
     }
     fn translate(&mut self, pc: u64, careful: bool, all: bool) -> Option<u32> {
+        let _perf = crate::perf::Scope::new(crate::perf::Source::Jit);
         let t = std::time::Instant::now();
         self.clear();
         // in front of it stands where its part of the program starts: whoever comes out of it asks for that
@@ -685,6 +690,7 @@ impl Jit {
     }
     /// Nothing leads to units that are dead any more.
     fn unlink(&mut self) {
+        let _perf = crate::perf::Scope::new(crate::perf::Source::Jit);
         let _alone = Alone::new();
         let mut dead: Vec<(u32, u32)> = self.regions.iter().filter(|r| r.dead).map(|r| (r.at, r.len)).collect();
         dead.sort_unstable();

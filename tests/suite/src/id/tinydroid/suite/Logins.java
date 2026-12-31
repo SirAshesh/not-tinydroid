@@ -145,7 +145,7 @@ final class Logins {
             // nor does the system hand it out to somebody who knows how to ask
             Class<?> c = Class.forName("tinydroid.Accounts"); java.lang.reflect.Method v = c.getDeclaredMethod("vault", byte[].class), get = c.getDeclaredMethod("get"); v.setAccessible(true); get.setAccessible(true); eq(v.invoke(null, (Object) null), null); eq(v.invoke(null, (Object) new byte[0]), null);
             // read once more, it is all still there
-            java.lang.reflect.Field all = c.getDeclaredField("all"); all.setAccessible(true); all.set(get.invoke(null), null); eq(m.getPassword(a), "x"); m.removeAccountExplicitly(a);
+            java.lang.reflect.Field all = c.getDeclaredField("allByPkg"); all.setAccessible(true); ((java.util.Map<?, ?>) all.get(get.invoke(null))).clear(); eq(m.getPassword(a), "x"); m.removeAccountExplicitly(a);
         });
     }
 }

@@ -276,22 +276,59 @@ fn map(a: u64, n: usize, p: i32, flags: i32, file: Option<(H, u64)>, off: u64, p
     }
     // MAP_FIXED_NOREPLACE: only where nothing is
     if flags & 0x10_0010 == 0x10_0000 && t.m.range(..a + n).next_back().map_or(false, |(_, m)| m.end > a) { return Err(17); }
+    let was_noaccess;
     let a = if fixed && (t.covers(a, a + n) || t.refill(a, a + n)) {
         // new contents for a part of what the guest has
         if p & 3 != 0 && file.is_none() { enter(&t, a, a + n); }
         while let Some(k) = t.m.range(..a + n).rev().find(|(_, m)| m.view && m.end > a).map(|x| *x.0) { if !t.devolve(k) { return Err(12); } }
-        for (k, m) in t.carve(a, a + n) { t.drop_pages(k, &m); t.hold(m.src, -1); }
+        let carved = t.carve(a, a + n);
+        was_noaccess = !carved.is_empty() && carved.iter().all(|(_, m)| m.prot == 0 && !m.view);
+        for (k, m) in carved { t.drop_pages(k, &m); t.hold(m.src, -1); }
         a
-    } else if let Some(b) = if place && !fixed { find(n) } else { None } { b } else {
+    } else if let Some(b) = if place && !fixed { find(n) } else { None } { was_noaccess = true; b } else {
         let want = if fixed { a & !(GRAIN - 1) } else { 0 };
         let len = if fixed { a + n - want } else { n };
         let b = unsafe { VirtualAlloc(want, len, RESERVE, 1) };
         if b == 0 { return Err(if fixed { 17 } else { 12 }); }
         t.r.insert(b, R { end: b + len, live: n, view: false });
+        was_noaccess = true;
         if fixed { a } else { b }
     };
     let src = match file { Some((h, _)) => { let f = t.keep(h).ok_or(24)?; Src::File(f, off) } None => Src::Zero };
     let m = M { end: a + n, prot: p, clean: file.is_some() && p & 2 == 0, src, view: false, shared };
+    // Fase 1.2: Eagerly pre-populate read-only/executable file segments mapped over inaccessible
+    // (PROT_NONE) or brand-new reserved ranges in Game Mode (e.g. linker64 ELF .text/.rodata).
+    // No guest thread can legally read [a, a+n) before mmap() returns, so filling directly avoids
+    // hundreds of mid-gameplay VEH faults and stop-the-world `super::quiet()` pauses while keeping
+    // on-disk bytes (including libc.so .text) bit-exact.
+    if let Some((h, size)) = file {
+        if was_noaccess
+            && m.clean
+            && !m.view
+            && (p & 5) != 0
+            && n <= (128 << 20)
+            && (super::in_game() || ((p & 4) != 0 && n <= (16 << 20)))
+            && !kept(a)
+        {
+            let want_read = n.min(size.saturating_sub(off) as usize);
+            let ok = unsafe { VirtualAlloc(a, n, COMMIT, 4) != 0 };
+            if ok {
+                let mut done = 0usize;
+                super::calm(|| unsafe {
+                    while done < want_read {
+                        let x = off + done as u64;
+                        let step = (want_read - done).min(2 << 20) as u32;
+                        let (mut k, mut ov) = (0, Overlapped { lo: x as u32, hi: (x >> 32) as u32, ..Default::default() });
+                        if ReadFile(h, (a + done) as *mut u8, step, &mut k, &mut ov) == 0 || k == 0 { break; }
+                        done += k as usize;
+                    }
+                });
+                let mut old_p = 0;
+                unsafe { VirtualProtect(a, n, prot(p), &mut old_p); }
+                FILLED.fetch_add(n / PAGE, Ordering::Relaxed);
+            }
+        }
+    }
     t.put(a, m);
     tell(a, &m);
     Ok(a as u64)
@@ -383,6 +420,7 @@ pub fn fault(a: usize, write: bool) -> bool {
     // time, so tests do not let it happen at all.
     #[cfg(feature = "trace")]
     if crate::cold::mine() { super::page::die("a page of a mapping was needed with the lock of the packer\n"); }
+    let _perf = tinydroid_core::perf::Scope::new(tinydroid_core::perf::Source::FaultQuiet);
     let mut t = maps();
     let (s, m) = match t.m.range(..=a).next_back() { Some((s, m)) if a < m.end => (*s, *m), _ => return false };
     if if write { m.prot & 2 == 0 } else { m.prot & 7 == 0 } { return false; }
@@ -418,13 +456,15 @@ pub fn fault(a: usize, write: bool) -> bool {
             unsafe { VirtualAlloc(p, e - p, COMMIT, prot(m.prot)) != 0 }
         }
         Src::File(f, o) => {
-            // Batch file-backed page faults (up to 1 MiB for >=2 MiB mappings in Game Mode,
-            // 256 KiB for >=512 KiB mappings in Game Mode, 64 KiB otherwise) so loading large
-            // MAP_FIXED ELF libraries (e.g. libil2cpp.so) avoids thousands of VEH + ReadFile +
+            // Batch file-backed page faults (up to 2 MiB for >=4 MiB mappings in Game Mode,
+            // 1 MiB for >=2 MiB mappings, 256 KiB for >=512 KiB mappings, 64 KiB otherwise)
+            // so loading large ELF libraries / asset files avoids thousands of VEH + ReadFile +
             // stop-the-world quiet() round-trips.
-            const FILE_CHUNK: usize = 1 << 20;
-            let chunk = if super::in_game() && m.end - s >= (2 << 20) {
+            const FILE_CHUNK: usize = 2 << 20;
+            let chunk = if super::in_game() && m.end - s >= (4 << 20) {
                 FILE_CHUNK
+            } else if super::in_game() && m.end - s >= (2 << 20) {
+                1 << 20
             } else if super::in_game() && m.end - s >= (512 << 10) {
                 256 << 10
             } else {
@@ -467,12 +507,34 @@ pub fn fault(a: usize, write: bool) -> bool {
         }
     }
 }
+/// Check if the Windows host still has ample free physical RAM (>= 1.5 GiB or >= 15% total)
+/// so Game Mode does not aggressively evict clean pages and cause re-fault stutter.
+fn host_ram_ample() -> bool {
+    let mut ms = [0u64; 8];
+    // MEMORYSTATUSEX: dwLength (u32) + dwMemoryLoad (u32) in ms[0], ullTotalPhys in ms[1], ullAvailPhys in ms[2]
+    ms[0] = 64;
+    if unsafe { GlobalMemoryStatusEx(ms.as_mut_ptr()) } == 0 {
+        return true;
+    }
+    let total = ms[1];
+    let avail = ms[2];
+    avail >= (1536 << 20) || (total > 0 && avail * 100 >= total * 15)
+}
+
 /// Drop what can be read again from a file, in parts of about `most` ns, and, if `deep`, pages that hold only zeros.
 /// Returns (file bytes, zero bytes) that were given back, and whether that was all of it: if not the next call goes on.
 pub fn reclaim(deep: bool, most: u64) -> (usize, usize, bool) {
-    const PART: usize = 1 << 20;
+    let in_game = super::in_game();
+    // Fase 1.1: In Game Mode with ample host RAM, skip periodic file-page eviction so hot .text/asset pages
+    // never re-fault through `super::quiet()` during gameplay (explicit `most == u64::MAX` still runs).
+    if in_game && most != u64::MAX && host_ram_ample() {
+        return (0, 0, true);
+    }
+    let part: usize = if in_game { 256 << 10 } else { 1 << 20 };
+    let budget = if in_game && most != u64::MAX { most.min(1_500_000) } else { most };
+    let _perf = tinydroid_core::perf::Scope::new(tinydroid_core::perf::Source::ReclaimCold);
     let began = std::time::Instant::now();
-    let late = || most != u64::MAX && began.elapsed().as_nanos() as u64 >= most;
+    let late = || budget != u64::MAX && began.elapsed().as_nanos() as u64 >= budget;
     super::count::want(deep);
     let mut t = maps();
     let (mut f, mut z) = (0, 0);
@@ -482,6 +544,8 @@ pub fn reclaim(deep: bool, most: u64) -> (usize, usize, bool) {
     for i in 0..t.views.len() {
         let (k, e, clean) = t.views[i];
         if !clean && super::wine() { continue; }
+        // Keep executable code views resident during Game Mode or non-deep passes
+        if (in_game || !deep) && t.m.get(&k).is_some_and(|m| m.prot & 4 != 0) { continue; }
         let mut p = k.max(t.next);
         while p < e {
             // (behind the end of the file there is nothing)
@@ -489,7 +553,7 @@ pub fn reclaim(deep: bool, most: u64) -> (usize, usize, bool) {
             let q = (m.base + m.size).min(e);
             if q <= p { break; }
             if m.state != COMMIT { p = q; continue; }
-            while p < q { let n = (q - p).min(PART); forget(p, n); f += n; p += n; if late() { t.next = p; return (f, 0, false); } }
+            while p < q { let n = (q - p).min(part); forget(p, n); f += n; p += n; if late() { t.next = p; return (f, 0, false); } }
         }
     }
     t.next = usize::MAX;
@@ -503,7 +567,9 @@ pub fn reclaim(deep: bool, most: u64) -> (usize, usize, bool) {
         'all: for (&k, m) in t.m.iter() {
             let mut p = k.max(from);
             if !m.clean || m.view || m.src == Src::Zero { continue; }
-            while p < m.end { let e = m.end.min(p + PART); t.drop_pages(p, &M { end: e, ..*m }); f += e - p; p = e; if late() { stop = Some(p); break 'all; } }
+            // Fase 1.1: Preserve PROT_EXEC (.text) clean file pages so active libraries don't re-fault
+            if (in_game || !deep) && m.prot & 4 != 0 { continue; }
+            while p < m.end { let e = m.end.min(p + part); t.drop_pages(p, &M { end: e, ..*m }); f += e - p; p = e; if late() { stop = Some(p); break 'all; } }
         }
         t.all = stop;
         if stop.is_some() { return (f, 0, false); }
@@ -515,7 +581,10 @@ pub fn reclaim(deep: bool, most: u64) -> (usize, usize, bool) {
     while let Some(r) = got.pop() {
         for (&k, m) in t.m.range(..=r).next_back().into_iter().chain(t.m.range(r + 1..r + GRAIN)) {
             let (a, e) = (k.max(r), m.end.min(r + GRAIN));
-            if a < e && m.clean && !m.view && m.src != Src::Zero { t.drop_pages(a, &M { end: e, ..*m }); f += e - a; }
+            if a < e && m.clean && !m.view && m.src != Src::Zero && (!(in_game || !deep) || m.prot & 4 == 0) {
+                t.drop_pages(a, &M { end: e, ..*m });
+                f += e - a;
+            }
         }
         if late() { more = !got.is_empty(); break; }
     }
@@ -539,6 +608,7 @@ pub fn reclaim(deep: bool, most: u64) -> (usize, usize, bool) {
                     if zero { run += 1; } else if run > 0 { unsafe { VirtualFree(p + (i + j - run) * PAGE, run * PAGE, 0x4000); } z += run * PAGE; run = 0; }
                 }
                 i += c;
+                if late() { drop(t); return (f, z, false); }
             }
         }
     } }
@@ -565,3 +635,50 @@ pub fn give_all() {
 /// The table, for debugging
 #[allow(dead_code)]
 pub fn dump() { let t = maps(); for (k, m) in &t.m { println!("{k:x}-{:x} {m:?}", m.end); } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::io::AsRawHandle;
+
+    #[test]
+    fn fase1_eager_elf_prefault_and_reclaim_preserves_exec() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("td_fase1_test_{}.bin", std::process::id()));
+        let payload: Vec<u8> = (0..(256 * 1024)).map(|i| ((i * 31 + 17) & 0xff) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let h = file.as_raw_handle() as H;
+
+        let prev_game = super::super::in_game();
+        super::super::game(true);
+        let q0 = super::super::quiet_calls();
+
+        // Simulate Android linker64: reserve PROT_NONE range outside arena (`own` uses place=false),
+        // then MAP_FIXED PROT_READ|PROT_EXEC file segment over it.
+        let base = map(0, 256 * 1024, 0, 0x22, None, 0, false).expect("reserve PROT_NONE");
+        let mapped = map(base, 256 * 1024, 5, 0x12, Some((h, payload.len() as u64)), 0, false).expect("MAP_FIXED RX");
+        assert_eq!(mapped, base);
+        // Must be eagerly committed and bit-exact with zero quiet() pauses
+        assert_eq!(look(base as usize).state, COMMIT);
+        let got = unsafe { std::slice::from_raw_parts(base as usize as *const u8, payload.len()) };
+        assert_eq!(got, &payload[..]);
+        assert_eq!(super::super::quiet_calls(), q0, "eager MAP_FIXED RX must not trigger quiet()");
+
+        // Periodic reclaim in Game Mode must not evict PROT_EXEC segment
+        let (freed, _, done) = reclaim(false, 2_000_000);
+        assert!(done);
+        assert_eq!(freed, 0);
+        assert_eq!(look(base as usize).state, COMMIT);
+
+        // Even non-deep reclaim outside Game Mode preserves PROT_EXEC
+        super::super::game(false);
+        let _ = reclaim(false, 2_000_000);
+        assert_eq!(look(base as usize).state, COMMIT);
+
+        munmap(base, 256 * 1024);
+        super::super::game(prev_game);
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+    }
+}

@@ -126,7 +126,11 @@ fn memory(i: u32) -> Info {
             if i >> 21 & 1 == 0 { let md = i >> 10 & 3; return load(i, t, s(n), if md & 1 != 0 { s(n) } else { 0 }); }
             match i >> 10 & 3 {
                 2 => if i >> 14 & 1 == 0 { STOP } else { load(i, t, s(n) | z(m), 0) },
-                0 if !v => Info { r: s(n) | z(m), w: z(t), slow: i >> 15 & 1 != 0 || i >> 14 & 1 != 0, fr: 0, ..OP },
+                0 if !v => {
+                    let op = i >> 12 & 7;
+                    let slow = if i >> 15 & 1 != 0 { !matches!(op, 0 | 4) } else { op > 3 };
+                    Info { r: s(n) | z(m), w: z(t), slow, fr: 0, ..OP }
+                }
                 1 | 3 if !v && i >> 30 == 3 => Info { r: s(n), w: z(t) | s(n), slow: true, ..OP },
                 _ => STOP,
             }

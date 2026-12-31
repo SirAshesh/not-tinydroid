@@ -109,6 +109,98 @@ own! {
 /// Magic header for driver-keyed GLES program binaries (`[MAGIC, driver_sig]`).
 const BIN_MAGIC: u64 = 0x5444_5042_3031_5631; // "TDPB01V1"
 const BIN_HDR: usize = 16;
+const DISK_HDR: usize = 32; // [BIN_MAGIC: u64, bin_sig: u64, key: u64, fmt: u32, payload_len: u32]
+
+static SHADER_CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SHADER_CACHE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SHADER_CACHE_DIR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static SHADER_RAM_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, (u32, Vec<u8>)>>> = std::sync::OnceLock::new();
+
+/// Override transparent GL shader binary cache directory (primarily for tests).
+pub fn set_shader_cache_dir(dir: Option<String>) {
+    *SHADER_CACHE_DIR.lock().unwrap_or_else(|e| e.into_inner()) = dir;
+    if let Some(m) = SHADER_RAM_CACHE.get() {
+        m.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+/// Clear only the in-memory shader binary cache (keeps disk cache intact; useful for testing cold reloads).
+pub fn clear_shader_ram_cache() {
+    if let Some(m) = SHADER_RAM_CACHE.get() {
+        m.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+/// Returns `(hits, misses)` for Tinydroid's transparent GLES program binary cache.
+pub fn shader_cache_stats() -> (u64, u64) {
+    (SHADER_CACHE_HITS.load(Relaxed), SHADER_CACHE_MISSES.load(Relaxed))
+}
+
+fn shader_cache_root(bin_sig: u64) -> Option<std::path::PathBuf> {
+    let base = {
+        let g = SHADER_CACHE_DIR.lock().unwrap_or_else(|e| e.into_inner());
+        g.clone()
+    }.or_else(|| std::env::var("TINYDROID_DATA").ok().filter(|d| !d.is_empty()).map(|d| format!("{d}/data/cache/td_gl_shaders")))?;
+    Some(std::path::PathBuf::from(base).join(format!("{bin_sig:016x}")))
+}
+
+fn shader_cache_get(bin_sig: u64, key: u64) -> Option<(u32, Vec<u8>)> {
+    let ram = SHADER_RAM_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Some(hit) = ram.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+        return Some(hit);
+    }
+    let path = shader_cache_root(bin_sig)?.join(format!("{key:016x}.bin"));
+    let data = std::fs::read(&path).ok()?;
+    if data.len() <= DISK_HDR { return None; }
+    let magic = u64::from_le_bytes(data[0..8].try_into().ok()?);
+    let sig = u64::from_le_bytes(data[8..16].try_into().ok()?);
+    let k = u64::from_le_bytes(data[16..24].try_into().ok()?);
+    let fmt = u32::from_le_bytes(data[24..28].try_into().ok()?);
+    let plen = u32::from_le_bytes(data[28..32].try_into().ok()?) as usize;
+    if magic != BIN_MAGIC || sig != bin_sig || k != key || data.len() != DISK_HDR + plen {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    let payload = data[DISK_HDR..].to_vec();
+    let mut g = ram.lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() < 1024 {
+        g.insert(key, (fmt, payload.clone()));
+    }
+    Some((fmt, payload))
+}
+
+fn shader_cache_put(bin_sig: u64, key: u64, fmt: u32, payload: &[u8]) {
+    if payload.is_empty() || payload.len() > (8 << 20) { return; }
+    let ram = SHADER_RAM_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    {
+        let mut g = ram.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() >= 1024 { g.clear(); }
+        g.insert(key, (fmt, payload.to_vec()));
+    }
+    let Some(dir) = shader_cache_root(bin_sig) else { return };
+    if std::fs::create_dir_all(&dir).is_err() { return; }
+    let mut buf = Vec::with_capacity(DISK_HDR + payload.len());
+    buf.extend_from_slice(&BIN_MAGIC.to_le_bytes());
+    buf.extend_from_slice(&bin_sig.to_le_bytes());
+    buf.extend_from_slice(&key.to_le_bytes());
+    buf.extend_from_slice(&fmt.to_le_bytes());
+    buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    buf.extend_from_slice(payload);
+    let tmp = dir.join(format!("{key:016x}.tmp"));
+    let dst = dir.join(format!("{key:016x}.bin"));
+    if std::fs::write(&tmp, &buf).is_ok() {
+        let _ = std::fs::rename(&tmp, &dst);
+    }
+}
+
+fn shader_cache_drop(bin_sig: u64, key: u64) {
+    if let Some(ram) = SHADER_RAM_CACHE.get() {
+        ram.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    }
+    if let Some(dir) = shader_cache_root(bin_sig) {
+        let _ = std::fs::remove_file(dir.join(format!("{key:016x}.bin")));
+    }
+}
 
 fn fnv1a64(b: &[u8]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -119,7 +211,7 @@ fn fnv1a64(b: &[u8]) -> u64 {
 /// One function of the application's: where the driver has it, which of its arguments are floats, and what we do instead
 #[derive(Clone, Copy)]
 struct Entry { at: usize, fl: u16, own: Option<api::Fun> }
-struct Card { drv: Box<dyn Driver>, cur: u64, /* the function that runs */ k: usize, f: Vec<Entry>, o: Own, es: bool, ver: (i32, i32), name: String, /* so much of it is the card alone */ short: usize, exts: String, packed: Vec<i32>, bin_fmts: Vec<i32>, bin_sig: u64, get_bin: usize, set_bin: usize, max_sh_threads: usize, bgra: bool, astc: bool, lag: Lag }
+struct Card { drv: Box<dyn Driver>, cur: u64, /* the function that runs */ k: usize, f: Vec<Entry>, o: Own, es: bool, ver: (i32, i32), name: String, /* so much of it is the card alone */ short: usize, exts: String, packed: Vec<i32>, bin_fmts: Vec<i32>, bin_sig: u64, get_bin: usize, set_bin: usize, prog_param: usize, max_sh_threads: usize, bgra: bool, astc: bool, lag: Lag }
 /// Does the card keep up? When a picture comes it is asked whether it is done with the one before the last (the last one may still be on its way through the driver although nobody is
 /// too slow): the fences of both, the context that they belong to, whether showing the last one took long, how often it was asked, and how often it was not done; both
 /// once more for the log
@@ -178,8 +270,9 @@ impl Card {
         }
         let get_bin = find("glGetProgramBinary");
         let set_bin = find("glProgramBinary");
+        let prog_param = find("glProgramParameteri");
         let max_sh_threads = find("glMaxShaderCompilerThreadsKHR");
-        let mut c = Card { drv, cur: h, k: 0, f, o, es, ver: (0, 0), name: String::new(), short: 0, exts: String::new(), packed: vec![], bin_fmts: vec![], bin_sig: 0, get_bin, set_bin, max_sh_threads, bgra: true, astc: true, lag: Lag::default() };
+        let mut c = Card { drv, cur: h, k: 0, f, o, es, ver: (0, 0), name: String::new(), short: 0, exts: String::new(), packed: vec![], bin_fmts: vec![], bin_sig: 0, get_bin, set_bin, prog_param, max_sh_threads, bgra: true, astc: true, lag: Lag::default() };
         let s = |p: *const c_char| if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned() };
         let (vendor, renderer, version) = (s(c.glGetString(0x1f00)), s(c.glGetString(0x1f01)), s(c.glGetString(0x1f02)));
         let v = |c: &Card, e: u32| { let mut v = 0; c.glGetIntegerv(e, &mut v); v };
@@ -209,9 +302,10 @@ impl Card {
         if !c.bin_fmts.is_empty() && !exts.contains(&"GL_OES_get_program_binary") { exts.push("GL_OES_get_program_binary"); }
         if c.max_sh_threads != 0 && (has("GL_KHR_parallel_shader_compile") || has("GL_ARB_parallel_shader_compile")) && !exts.contains(&"GL_KHR_parallel_shader_compile") {
             exts.push("GL_KHR_parallel_shader_compile");
-            // Enable driver parallel shader compilation across background threads by default
+            // Enable driver parallel shader compilation using ~half of host cores (2..=6) to avoid starving worker hands
+            let threads = std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(2, 6)) as u32;
             let set_th: unsafe extern "system" fn(u32) = unsafe { std::mem::transmute(c.max_sh_threads) };
-            unsafe { set_th(u32::MAX); }
+            unsafe { set_th(threads); }
         }
         c.exts = exts.join(" ");
         for (e, f) in S3TC { if c.exts.contains(e) { for f in *f { if !packed.contains(f) { packed.push(*f); } } } }
@@ -248,7 +342,7 @@ const S3TC: &[(&str, &[i32])] = &[("GL_EXT_texture_compression_s3tc", &[0x83f0, 
 const MANY: usize = 256;
 /// Contexts with the same objects. Each of them says which buffer pixels are read into at the moment.
 #[derive(Default)]
-pub struct Group { ctxs: RefCell<Vec<(u64, Rc<Cell<u32>>)>>, /* a context of our own, and its framebuffer object: nobody else's settings are in the way */ own: Cell<(u64, u32)>, /* frames go to the window by themselves */ direct: Cell<bool>, /* memory for frames: name, size, format */ spare: RefCell<Vec<(u32, i32, i32, u32)>>, /* buffers for finished frames, and their size */ pool: RefCell<Vec<(u32, usize)>>, shots: RefCell<Vec<Weak<Shot>>>, /* textures of videos */ ext: RefCell<std::collections::HashSet<u32>>, /* shaders that look at videos: their text, what they call them */ sh: RefCell<HashMap<u32, (String, Vec<String>)>>, /* the same for programs: name and place */ pr: RefCell<HashMap<u32, Vec<(String, i32)>>>, /* one texture that stands for another one */ same: RefCell<HashMap<u32, u32>>, /* what lies above the picture in the window */ over: RefCell<Over> }
+pub struct Group { ctxs: RefCell<Vec<(u64, Rc<Cell<u32>>)>>, /* a context of our own, and its framebuffer object: nobody else's settings are in the way */ own: Cell<(u64, u32)>, /* frames go to the window by themselves */ direct: Cell<bool>, /* memory for frames: name, size, format */ spare: RefCell<Vec<(u32, i32, i32, u32)>>, /* buffers for finished frames, and their size */ pool: RefCell<Vec<(u32, usize)>>, shots: RefCell<Vec<Weak<Shot>>>, /* textures of videos */ ext: RefCell<std::collections::HashSet<u32>>, /* shaders that look at videos: their text, what they call them */ sh: RefCell<HashMap<u32, (String, Vec<String>)>>, /* shader metadata for transparent binary cache: (type, src_hash, src_len) */ sh_meta: RefCell<HashMap<u32, (u32, u64, u64)>>, /* programs with custom attrib/TF bindings that bypass transparent binary cache */ prog_custom: RefCell<std::collections::HashSet<u32>>, /* the same for programs: name and place */ pr: RefCell<HashMap<u32, Vec<(String, i32)>>>, /* one texture that stands for another one */ same: RefCell<HashMap<u32, u32>>, /* what lies above the picture in the window */ over: RefCell<Over> }
 impl Group {
     /// Some context of these has to be the current one, no matter which. The buffer that is bound in it for reading
     /// Our own context is the current one; its framebuffer object
@@ -267,7 +361,34 @@ impl Group {
     }
     fn enter(&self) -> Option<u32> { let l = self.ctxs.borrow(); let d = card(); let c = l.iter().find(|c| c.0 == d.cur).or(l.first())?; d.now(c.0); Some(c.1.get()) }
 }
-pub struct Gpu { h: u64, g: Rc<Group>, /* memory of surfaces, and the framebuffer object for each */ fbs: Vec<(Weak<Cell<()>>, u32, u32)>, /* what "0" is: for drawing, for reading */ zero: [u32; 2], packb: Rc<Cell<u32>>, /* textures that are bound, for each unit: the flat one, that of a video */ tex: Vec<[u32; 2]>, /* the program in use looks at videos */ video: bool, sized: bool }
+pub struct Gpu {
+    h: u64,
+    g: Rc<Group>,
+    /* memory of surfaces, and the framebuffer object for each */
+    fbs: Vec<(Weak<Cell<()>>, u32, u32)>,
+    /* what "0" is: for drawing, for reading */
+    zero: [u32; 2],
+    packb: Rc<Cell<u32>>,
+    /* textures that are bound, for each unit: the flat one, that of a video */
+    tex: Vec<[u32; 2]>,
+    /* the program in use looks at videos */
+    video: bool,
+    sized: bool,
+    /* Fase 2.3: lightweight GL state shadowing to skip redundant driver calls */
+    sh_prog: u32,
+    sh_unit: usize,
+    sh_fd: u32,
+    sh_fr: u32,
+    sh_tex2d: Vec<u32>,
+    sh_vp: Option<[i32; 4]>,
+    sh_sc: Option<[i32; 4]>,
+}
+impl Gpu {
+    fn reset_fb_shadow(&mut self) {
+        self.sh_fd = u32::MAX;
+        self.sh_fr = u32::MAX;
+    }
+}
 impl Drop for Gpu {
     fn drop(&mut self) {
         let d = card();
@@ -297,7 +418,7 @@ pub fn join(c: &mut Context, share: Option<&Context>, get: impl FnOnce() -> Resu
     if env().3 { g.direct.set(true); }
     // the big one does on demand what the small one always does
     if !d.es { d.now(h); for e in [0x8642, 0x8861, 0x8db9, 0x884f] { d.glEnable(e); } while d.glGetError() != 0 {} }
-    c.gpu = Some(Box::new(Gpu { h, g, fbs: vec![], zero: [0; 2], packb, tex: vec![[0; 2]; MANY], video: false, sized: false }));
+    c.gpu = Some(Box::new(Gpu { h, g, fbs: vec![], zero: [0; 2], packb, tex: vec![[0; 2]; MANY], video: false, sized: false, sh_prog: u32::MAX, sh_unit: usize::MAX, sh_fd: u32::MAX, sh_fr: u32::MAX, sh_tex2d: vec![u32::MAX; MANY], sh_vp: None, sh_sc: None }));
     say
 }
 
@@ -327,6 +448,7 @@ fn zero(c: &mut Context, s: &SurfaceRc) -> u32 {
     let mut f = 0;
     d.glGenFramebuffers(1, &mut f);
     d.glBindFramebuffer(0x8d40, f);
+    g.reset_fb_shadow();
     d.glFramebufferRenderbuffer(0x8d40, 0x8ce0, 0x8d41, b.col);
     if b.deep != 0 { if q.z { d.glFramebufferRenderbuffer(0x8d40, 0x8d00, 0x8d41, b.deep); } if q.st { d.glFramebufferRenderbuffer(0x8d40, 0x8d20, 0x8d41, b.deep); } }
     g.fbs.push((Rc::downgrade(&b.tag), f, b.col));
@@ -340,11 +462,21 @@ pub fn attach(c: &mut Context) {
     g.zero = z;
     let d = card();
     d.now(g.h);
-    if !std::mem::replace(&mut g.sized, true) { let s = surf(&ds); d.glViewport(0, 0, s.w, s.h); d.glScissor(0, 0, s.w, s.h); }
+    if !std::mem::replace(&mut g.sized, true) { let s = surf(&ds); d.glViewport(0, 0, s.w, s.h); d.glScissor(0, 0, s.w, s.h); g.sh_vp = Some([0, 0, s.w, s.h]); g.sh_sc = Some([0, 0, s.w, s.h]); }
+    g.reset_fb_shadow();
     real(c);
 }
 /// Bind what the application has bound.
-fn real(c: &Context) { let (g, d) = (c.gpu.as_ref().unwrap(), card()); d.glBindFramebuffer(0x8ca9, if c.fd == 0 { g.zero[0] } else { c.fd }); d.glBindFramebuffer(0x8ca8, if c.fr == 0 { g.zero[1] } else { c.fr }); }
+fn real(c: &mut Context) {
+    let g = c.gpu.as_mut().unwrap();
+    let d = card();
+    let fd = if c.fd == 0 { g.zero[0] } else { c.fd };
+    let fr = if c.fr == 0 { g.zero[1] } else { c.fr };
+    d.glBindFramebuffer(0x8ca9, fd);
+    d.glBindFramebuffer(0x8ca8, fr);
+    g.sh_fd = fd;
+    g.sh_fr = fr;
+}
 
 // ---- frames ----
 /// Time that went by until the card had finished what somebody wanted to see, in ns since the last question
@@ -462,6 +594,7 @@ pub fn present(s: &Shot, a: &Above) -> bool {
     d.lag.sync = [last, d.glFenceSync(0x9117, 0)];
     d.lag.long = card().drv.show(&look);
     d.cur = u64::MAX;
+    crate::perf::frame_presented();
     true
 }
 pub fn note() -> Option<&'static str> { card().drv.note() }
@@ -510,6 +643,7 @@ pub fn swap(c: &mut Context, s: &SurfaceRc, win: bool) -> Shown {
     let mut l = g.g.shots.borrow_mut();
     l.retain(|s| s.strong_count() > 0);
     l.push(Rc::downgrade(&s));
+    crate::perf::frame_presented();
     Shown::Frame(show::Frame::far(s))
 }
 
@@ -526,6 +660,7 @@ pub fn picture(c: &mut Context, n: u32, w: i32, h: i32, px: &[u8]) {
     d.glTexImage2D(0x0de1, 0, 0x8058, w, h, 0, 0x1908, 0x1401, px.as_ptr());
     d.plain(false, &c.unpack, c.unpackb, true);
     d.glBindTexture(0x0de1, old);
+    c.gpu.as_mut().unwrap().sh_tex2d[u] = old;
 }
 /// A texture that is bound is one for videos: it has no smaller levels and does not repeat.
 fn video(c: &Context, n: u32) { if c.gpu.as_ref().unwrap().g.ext.borrow_mut().insert(n) { for (e, v) in [(0x2801, 0x2601), (0x2800, 0x2601), (0x2802, 0x812f), (0x2803, 0x812f)] { card().glTexParameteri(0x0de1, e, v); } } }
@@ -553,7 +688,7 @@ pub fn same(c: &mut Context, target: u32, Of(of, n): &Of) -> bool {
     { let g = c.gpu.as_ref().unwrap(); let from = g.g.same.borrow().get(n).copied().unwrap_or(*n); g.g.same.borrow_mut().insert(t, from); }
     let d = card();
     d.now(c.gpu.as_ref().unwrap().h);
-    if k == 0 { d.glBindTexture(0x0de1, truth(c, t)); }
+    if k == 0 { let real_t = truth(c, t); d.glBindTexture(0x0de1, real_t); c.gpu.as_mut().unwrap().sh_tex2d[u] = real_t; }
     true
 }
 /// The name of the texture that is bound, one for videos or a plain one
@@ -660,6 +795,7 @@ fn format(internal: u32, f: u32, t: u32) -> (u32, u32, u32) {
 fn packed(f: u32) -> u32 { if f == 0x8d64 { return 0x9274; } match astc::shape(f) { Some(s) if !card().astc => if s.2 { 0x8c43 } else { 0x8058 }, _ => f } }
 /// Pictures in ASTC for a card without it. Where the arguments are: format, size, how many bytes, and which
 fn astc(c: &mut Context, a: &A, part: bool, deep: bool) -> u64 {
+    let _perf = crate::perf::Scope::new(crate::perf::Source::Astc);
     let k = if part { if deep { 8 } else { 6 } } else { 2 };
     let (w, h, d) = match (part, deep) { (false, _) => (a.n(3), a.n(4), if deep { a.n(5) } else { 1 }), (true, false) => (a.n(4), a.n(5), 1), _ => (a.n(5), a.n(6), a.n(7)) };
     let (f, n, p) = (a.u(k), a.n(if part { k + 1 } else if deep { 7 } else { 6 }).max(0) as usize, a.p(if part { k + 2 } else if deep { 8 } else { 7 }));
@@ -671,10 +807,28 @@ fn astc(c: &mut Context, a: &A, part: bool, deep: bool) -> u64 {
     let lent = c.unpackb != 0;
     let src = if lent { dv.glMapBufferRange(0x88ec, p as isize, n as isize, 1) as *const u8 } else { p as usize as *const u8 };
     let slice_bytes = w * h * 4;
-    let mut px = Vec::new();
-    if src as usize >= 4096 && n > 0 && slice_bytes > 0 && d > 0 {
-        let total = slice_bytes * d;
-        px = Vec::with_capacity(total);
+    let total = slice_bytes * d;
+    let has_data = src as usize >= 4096 && n > 0 && total > 0;
+    let (t, l, i, wi, hi, di) = (a.u(0), a.n(1), packed(f) as i32, w as i32, h as i32, d as i32);
+    if !has_data {
+        if lent { dv.glUnmapBuffer(0x88ec); }
+        if part { return 0; }
+        upload(c, |_| match deep {
+            false => dv.glTexImage2D(t, l, i, wi, hi, 0, 0x1908, 0x1401, std::ptr::null()),
+            true => dv.glTexImage3D(t, l, i, wi, hi, di, 0, 0x1908, 0x1401, std::ptr::null()),
+        });
+        return 0;
+    }
+    // Fase 2.1: Thread-local reusable staging buffer eliminates per-texture heap alloc/free page faults.
+    thread_local! {
+        static ASTC_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+    ASTC_BUF.with(|cell| {
+        let mut px = cell.borrow_mut();
+        if px.capacity() < total {
+            px.clear();
+            px.reserve(total);
+        }
         unsafe { px.set_len(total); }
         for k in 0..d {
             let s = unsafe { std::slice::from_raw_parts(src.add(k * one), one) };
@@ -683,12 +837,20 @@ fn astc(c: &mut Context, a: &A, part: bool, deep: bool) -> u64 {
                 out.fill(0);
             }
         }
-    }
-    if lent { dv.glUnmapBuffer(0x88ec); }
-    let q = if px.is_empty() { std::ptr::null() } else { px.as_ptr() };
-    if part && px.is_empty() { return 0; }
-    let (t, l, i, w, h, d) = (a.u(0), a.n(1), packed(f) as i32, w as i32, h as i32, d as i32);
-    upload(c, |_| match (part, deep) { (false, false) => dv.glTexImage2D(t, l, i, w, h, 0, 0x1908, 0x1401, q), (false, true) => dv.glTexImage3D(t, l, i, w, h, d, 0, 0x1908, 0x1401, q), (true, false) => dv.glTexSubImage2D(t, l, a.n(2), a.n(3), w, h, 0x1908, 0x1401, q), _ => dv.glTexSubImage3D(t, l, a.n(2), a.n(3), a.n(4), w, h, d, 0x1908, 0x1401, q) });
+        if lent { dv.glUnmapBuffer(0x88ec); }
+        let q = px.as_ptr();
+        upload(c, |_| match (part, deep) {
+            (false, false) => dv.glTexImage2D(t, l, i, wi, hi, 0, 0x1908, 0x1401, q),
+            (false, true) => dv.glTexImage3D(t, l, i, wi, hi, di, 0, 0x1908, 0x1401, q),
+            (true, false) => dv.glTexSubImage2D(t, l, a.n(2), a.n(3), wi, hi, 0x1908, 0x1401, q),
+            (true, true) => dv.glTexSubImage3D(t, l, a.n(2), a.n(3), a.n(4), wi, hi, di, 0x1908, 0x1401, q),
+        });
+        // Cap long-term retained capacity at 16 MiB (e.g. single 2048x2048 RGBA8)
+        if px.capacity() > (32 << 20) {
+            px.clear();
+            px.shrink_to(16 << 20);
+        }
+    });
     0
 }
 fn own_astc(f: u32) -> bool { !card().astc && astc::shape(f).is_some() }
@@ -793,27 +955,128 @@ static OWN: &[Named] = &[
     ("glBindBuffer", |c, a| { match a.u(0) { 0x88eb => { c.packb = a.u(1); c.gpu.as_ref().unwrap().packb.set(a.u(1)); } 0x88ec => c.unpackb = a.u(1), _ => {} } pass(c, a) }),
     ("glDeleteBuffers", |c, a| { for n in names(a.p(1), a.n(0)) { if n != 0 && n == c.packb { c.packb = 0; c.gpu.as_ref().unwrap().packb.set(0); } if n == c.unpackb { c.unpackb = 0; } } pass(c, a) }),
     ("glMapBufferOES", |c, a| { let d = card(); let mut n = 0; d.glGetBufferParameteriv(a.u(0), 0x8764, &mut n); d.glMapBufferRange(a.u(0), 0, n as isize, 2) as usize as u64 }),
-    ("glActiveTexture", |c, a| { let k = a.u(0).wrapping_sub(0x84c0) as usize; if k >= MANY { return c.fail(INVALID_ENUM); } c.unit = k; pass(c, a) }),
+    ("glActiveTexture", |c, a| {
+        let k = a.u(0).wrapping_sub(0x84c0) as usize;
+        if k >= MANY { return c.fail(INVALID_ENUM); }
+        c.unit = k;
+        let g = c.gpu.as_mut().unwrap();
+        if g.sh_unit == k { return 0; }
+        g.sh_unit = k;
+        pass(c, a)
+    }),
     ("glBindTexture", |c, a| {
         let (t, n, u) = (a.u(0), a.u(1), c.unit);
         let d = card();
         match t {
-            0x0de1 => { unit(c, u)[0] = n; d.glBindTexture(t, truth(c, n)); }
+            0x0de1 => {
+                unit(c, u)[0] = n;
+                let real_n = truth(c, n);
+                let g = c.gpu.as_mut().unwrap();
+                if g.sh_tex2d[u] != real_n {
+                    g.sh_tex2d[u] = real_n;
+                    d.glBindTexture(t, real_n);
+                }
+            }
             // it stays out of the way until somebody draws
             0x8d65 => { unit(c, u)[1] = n; if n != 0 && !c.gpu.as_ref().unwrap().g.ext.borrow().contains(&n) { aside(c, |c| { video(c, n); 0 }); } }
             _ => d.glBindTexture(t, truth(c, n)),
         }
         0
     }),
-    ("glDeleteTextures", |c, a| { for n in names(a.p(1), a.n(0)) { if n == 0 { continue; } let g = c.gpu.as_mut().unwrap(); g.g.ext.borrow_mut().remove(&n); g.g.same.borrow_mut().remove(&n); for t in g.tex.iter_mut().flatten() { if *t == n { *t = 0; } } } pass(c, a) }),
+    ("glDeleteTextures", |c, a| {
+        for n in names(a.p(1), a.n(0)) {
+            if n == 0 { continue; }
+            let g = c.gpu.as_mut().unwrap();
+            let real_n = g.g.same.borrow_mut().remove(&n).unwrap_or(n);
+            g.g.ext.borrow_mut().remove(&n);
+            for (u, t) in g.tex.iter_mut().enumerate() {
+                if t[0] == n { t[0] = 0; g.sh_tex2d[u] = u32::MAX; }
+                if t[1] == n { t[1] = 0; }
+                if g.sh_tex2d[u] == n || g.sh_tex2d[u] == real_n { g.sh_tex2d[u] = u32::MAX; }
+            }
+        }
+        pass(c, a)
+    }),
+    ("glViewport", |c, a| {
+        let v = [a.n(0), a.n(1), a.n(2), a.n(3)];
+        if v[2] >= 0 && v[3] >= 0 {
+            let g = c.gpu.as_mut().unwrap();
+            if g.sh_vp == Some(v) { return 0; }
+            g.sh_vp = Some(v);
+        }
+        pass(c, a)
+    }),
+    ("glScissor", |c, a| {
+        let v = [a.n(0), a.n(1), a.n(2), a.n(3)];
+        if v[2] >= 0 && v[3] >= 0 {
+            let g = c.gpu.as_mut().unwrap();
+            if g.sh_sc == Some(v) { return 0; }
+            g.sh_sc = Some(v);
+        }
+        pass(c, a)
+    }),
     ("glTexImage2D", |c, a| formats(c, a, 2, 6, 7)), ("glTexImage3D", |c, a| formats(c, a, 2, 7, 8)), ("glTexSubImage2D", |c, a| formats(c, a, 99, 6, 7)), ("glTexStorage2D", |c, a| formats(c, a, 2, 99, 99)), ("glTexStorage3D", |c, a| formats(c, a, 2, 99, 99)), ("glCopyTexImage2D", |c, a| formats(c, a, 2, 99, 99)),
     ("glCompressedTexImage2D", |c, a| if own_astc(a.u(2)) { astc(c, a, false, false) } else if (0x8b90..=0x8b99).contains(&a.u(2)) && c.unpackb == 0 { palette(c, a) } else { formats(c, a, 2, 99, 99) }), ("glCompressedTexImage3D", |c, a| if own_astc(a.u(2)) { astc(c, a, false, true) } else { formats(c, a, 2, 99, 99) }), ("glCompressedTexSubImage2D", |c, a| if own_astc(a.u(6)) { astc(c, a, true, false) } else { formats(c, a, 6, 99, 99) }), ("glCompressedTexSubImage3D", |c, a| if own_astc(a.u(8)) { astc(c, a, true, true) } else { pass(c, a) }),
-    ("glBindFramebuffer", |c, a| { let n = a.u(1); if a.u(0) != 0x8ca8 { c.fd = n; } if a.u(0) != 0x8ca9 { c.fr = n; } let z = c.gpu.as_ref().unwrap().zero; let d = card(); if n != 0 || z[0] == z[1] { d.glBindFramebuffer(a.u(0), if n == 0 { z[0] } else { n }); } else { real(c); } 0 }),
-    ("glDeleteFramebuffers", |c, a| { let mut hit = false; for n in names(a.p(1), a.n(0)) { if n == 0 { continue; } if c.fd == n { c.fd = 0; hit = true; } if c.fr == n { c.fr = 0; hit = true; } } pass(c, a); if hit { real(c); } 0 }),
+    ("glBindFramebuffer", |c, a| {
+        let target = a.u(0);
+        let n = a.u(1);
+        if target != 0x8ca8 { c.fd = n; }
+        if target != 0x8ca9 { c.fr = n; }
+        let g = c.gpu.as_mut().unwrap();
+        let z = g.zero;
+        let d = card();
+        let want_fd = if c.fd == 0 { z[0] } else { c.fd };
+        let want_fr = if c.fr == 0 { z[1] } else { c.fr };
+        match target {
+            0x8ca9 => {
+                if g.sh_fd != want_fd {
+                    d.glBindFramebuffer(0x8ca9, want_fd);
+                    g.sh_fd = want_fd;
+                }
+            }
+            0x8ca8 => {
+                if g.sh_fr != want_fr {
+                    d.glBindFramebuffer(0x8ca8, want_fr);
+                    g.sh_fr = want_fr;
+                }
+            }
+            0x8d40 => {
+                if g.sh_fd == want_fd && g.sh_fr == want_fr { return 0; }
+                if n != 0 || z[0] == z[1] {
+                    d.glBindFramebuffer(0x8d40, want_fd);
+                    g.sh_fd = want_fd;
+                    g.sh_fr = want_fr;
+                } else {
+                    real(c);
+                }
+            }
+            _ => {
+                d.glBindFramebuffer(target, if n == 0 { z[0] } else { n });
+                g.reset_fb_shadow();
+            }
+        }
+        0
+    }),
+    ("glDeleteFramebuffers", |c, a| { let mut hit = false; for n in names(a.p(1), a.n(0)) { if n == 0 { continue; } if c.fd == n { c.fd = 0; hit = true; } if c.fr == n { c.fr = 0; hit = true; } } pass(c, a); c.gpu.as_mut().unwrap().reset_fb_shadow(); if hit { real(c); } 0 }),
     ("glCheckFramebufferStatus", |c, a| { let n = if a.u(0) == 0x8ca8 { c.fr } else { c.fd }; if n == 0 { return if c.draw.is_some() { 0x8cd5 } else { 0x8219 }; } pass(c, a) }),
     ("glGetFramebufferAttachmentParameteriv", |c, a| { let n = if a.u(0) == 0x8ca8 { c.fr } else { c.fd }; if n != 0 { return pass(c, a); } let Some(s) = c.draw.as_ref().map(surf) else { return c.fail(INVALID_OPERATION) }; let (z, st) = (a.u(1) == 0x1801, a.u(1) == 0x1802); w32(a.p(3), 0, match a.u(2) { 0x8cd0 => 0x8218, 0x8212..=0x8214 => if z || st { 0 } else { 8 }, 0x8215 => if !z && !st && s.f.alpha() { 8 } else { 0 }, 0x8216 => if z && s.z { 24 } else { 0 }, 0x8217 => if st && s.st { 8 } else { 0 }, 0x8210 => 0x2601, 0x8211 => 0x8c17, _ => 0 }); 0 }),
     ("glDrawBuffers", |c, a| { if c.fd != 0 { return pass(c, a); } let l: Vec<u32> = names(a.p(1), a.n(0)).into_iter().map(part).collect(); card().glDrawBuffers(l.len() as i32, l.as_ptr()); 0 }), ("glReadBuffer", |c, a| { card().glReadBuffer(if c.fr == 0 { part(a.u(0)) } else { a.u(0) }); 0 }),
     ("glInvalidateFramebuffer", |c, a| lose(c, a)), ("glInvalidateSubFramebuffer", |c, a| lose(c, a)),
+    ("glCreateShader", |c, a| {
+        let id = pass(c, a) as u32;
+        if id != 0 {
+            c.gpu.as_ref().unwrap().g.sh_meta.borrow_mut().insert(id, (a.u(0), 0, 0));
+        }
+        id as u64
+    }),
+    ("glBindAttribLocation", |c, a| {
+        c.gpu.as_ref().unwrap().g.prog_custom.borrow_mut().insert(a.u(0));
+        pass(c, a)
+    }),
+    ("glTransformFeedbackVaryings", |c, a| {
+        c.gpu.as_ref().unwrap().g.prog_custom.borrow_mut().insert(a.u(0));
+        pass(c, a)
+    }),
     ("glShaderSource", |c, a| {
         let (p, l) = (a.p(2), a.p(3));
         let mut s = vec![];
@@ -824,6 +1087,12 @@ static OWN: &[Named] = &[
         let t = new.as_ref().map_or(&s, |n| &n.0);
         let (q, n) = (t.as_ptr() as *const c_char, t.len() as i32);
         card().glShaderSource(a.u(0), 1, &q, &n);
+        // Record shader source hash for transparent disk program binary cache
+        {
+            let mut sm = g.g.sh_meta.borrow_mut();
+            let ty = sm.get(&a.u(0)).map_or(0, |m| m.0);
+            sm.insert(a.u(0), (ty, fnv1a64(t.as_bytes()), t.len() as u64));
+        }
         // for whoever asks for it again
         if new.is_some() || api::watch() & 7 != 0 { g.g.sh.borrow_mut().insert(a.u(0), (s, new.map_or(vec![], |n| n.1))); } else { g.g.sh.borrow_mut().remove(&a.u(0)); }
         0
@@ -831,12 +1100,102 @@ static OWN: &[Named] = &[
     ("glGetShaderSource", |c, a| { let s = source(c, a.u(0)); if s.is_empty() { return pass(c, a); } api::give(&s, a.n(1), a.p(2), a.p(3)); 0 }),
     ("glGetShaderiv", |c, a| { let r = pass(c, a); if a.u(1) == 0x8b88 { let s = source(c, a.u(0)); if !s.is_empty() { w32(a.p(2), 0, s.len() as u32 + 1); } } r }),
     ("glLinkProgram", |c, a| {
+        let _perf = crate::perf::Scope::new(crate::perf::Source::Shader);
         let (d, p) = (card(), a.u(0));
         let (mut n, mut l, mut ok) = (0, [0u32; 8], 0);
         d.glGetAttachedShaders(p, 8, &mut n, l.as_mut_ptr());
-        if env().6 { d.glLinkProgram(p); } else { crate::hands::aside(|| d.glLinkProgram(p)); }
+        let attached = &l[..n.clamp(0, 8) as usize];
+        let g_ref = c.gpu.as_ref().unwrap();
+        let names: Vec<String> = { let s = g_ref.g.sh.borrow(); attached.iter().filter_map(|x| s.get(x)).flat_map(|s| s.1.clone()).collect() };
+        let can_cache = !env().5
+            && !d.bin_fmts.is_empty()
+            && d.get_bin != 0
+            && d.set_bin != 0
+            && names.is_empty()
+            && !attached.is_empty()
+            && !g_ref.g.prog_custom.borrow().contains(&p);
+        let cache_key = if can_cache {
+            let sm = g_ref.g.sh_meta.borrow();
+            let mut parts: Vec<(u32, u64, u64)> = Vec::with_capacity(attached.len());
+            let mut complete = true;
+            for &sh in attached {
+                match sm.get(&sh) {
+                    Some(&(ty, h, len)) if len > 0 => parts.push((ty, h, len)),
+                    _ => { complete = false; break; }
+                }
+            }
+            if complete {
+                parts.sort_unstable();
+                let mut key_bytes = Vec::with_capacity(8 + parts.len() * 20);
+                key_bytes.extend_from_slice(&d.bin_sig.to_le_bytes());
+                for (ty, h, len) in parts {
+                    key_bytes.extend_from_slice(&ty.to_le_bytes());
+                    key_bytes.extend_from_slice(&h.to_le_bytes());
+                    key_bytes.extend_from_slice(&len.to_le_bytes());
+                }
+                Some(fnv1a64(&key_bytes))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut loaded_from_cache = false;
+        if let Some(key) = cache_key {
+            if let Some((fmt, payload)) = shader_cache_get(d.bin_sig, key) {
+                if d.bin_fmts.contains(&(fmt as i32)) {
+                    let set_fn: unsafe extern "system" fn(u32, u32, *const u8, i32) = unsafe { std::mem::transmute(d.set_bin) };
+                    if env().6 {
+                        unsafe { set_fn(p, fmt, payload.as_ptr(), payload.len() as i32); }
+                    } else {
+                        crate::hands::aside(|| unsafe { set_fn(p, fmt, payload.as_ptr(), payload.len() as i32) });
+                    }
+                    let mut linked = 0i32;
+                    d.glGetProgramiv(p, 0x8b82, &mut linked);
+                    if linked != 0 {
+                        loaded_from_cache = true;
+                        SHADER_CACHE_HITS.fetch_add(1, Relaxed);
+                    } else {
+                        // Driver rejected cached binary (e.g. minor driver change): drop and re-link
+                        while d.glGetError() != 0 {}
+                        shader_cache_drop(d.bin_sig, key);
+                    }
+                }
+            }
+        }
+
+        if !loaded_from_cache {
+            if cache_key.is_some() {
+                SHADER_CACHE_MISSES.fetch_add(1, Relaxed);
+                if d.prog_param != 0 {
+                    let pp: unsafe extern "system" fn(u32, u32, i32) = unsafe { std::mem::transmute(d.prog_param) };
+                    unsafe { pp(p, 0x8257, 1); } // GL_PROGRAM_BINARY_RETRIEVABLE_HINT
+                }
+            }
+            if env().6 { d.glLinkProgram(p); } else { crate::hands::aside(|| d.glLinkProgram(p)); }
+            if let Some(key) = cache_key {
+                let mut linked = 0i32;
+                d.glGetProgramiv(p, 0x8b82, &mut linked);
+                if linked != 0 {
+                    let mut blen = 0i32;
+                    d.glGetProgramiv(p, 0x8741, &mut blen);
+                    if blen > 0 && blen <= (8 << 20) {
+                        let mut buf = vec![0u8; blen as usize];
+                        let mut out_len = 0i32;
+                        let mut out_fmt = 0u32;
+                        let get_fn: unsafe extern "system" fn(u32, i32, *mut i32, *mut u32, *mut u8) = unsafe { std::mem::transmute(d.get_bin) };
+                        unsafe { get_fn(p, blen, &mut out_len, &mut out_fmt, buf.as_mut_ptr()); }
+                        if out_len > 0 {
+                            buf.truncate(out_len as usize);
+                            shader_cache_put(d.bin_sig, key, out_fmt, &buf);
+                        }
+                    }
+                }
+            }
+        }
+
         let g = c.gpu.as_mut().unwrap();
-        let names: Vec<String> = { let s = g.g.sh.borrow(); l[..n.clamp(0, 8) as usize].iter().filter_map(|x| s.get(x)).flat_map(|s| s.1.clone()).collect() };
         let mut pr = g.g.pr.borrow_mut();
         pr.remove(&p);
         if !names.is_empty() { d.glGetProgramiv(p, 0x8b82, &mut ok); }
@@ -844,12 +1203,31 @@ static OWN: &[Named] = &[
             let l: Vec<(String, i32)> = names.into_iter().filter_map(|n| { let l = d.glGetUniformLocation(p, CString::new(&n[..]).ok()?.as_ptr()); (l >= 0).then_some((n, l)) }).collect();
             if !l.is_empty() { pr.insert(p, l); }
         }
-        if c.prog == p { g.video = pr.contains_key(&p); }
+        if c.prog == p { g.video = pr.contains_key(&p); g.sh_prog = u32::MAX; }
         0
     }),
-    ("glUseProgram", |c, a| { let r = pass(c, a); c.prog = a.u(0); let g = c.gpu.as_mut().unwrap(); g.video = g.g.pr.borrow().contains_key(&a.u(0)); r }),
-    ("glDeleteProgram", |c, a| { let r = pass(c, a); if a.u(0) != c.prog { c.gpu.as_ref().unwrap().g.pr.borrow_mut().remove(&a.u(0)); } r }),
-    ("glDeleteShader", |c, a| pass(c, a)),
+    ("glUseProgram", |c, a| {
+        let p = a.u(0);
+        c.prog = p;
+        let g = c.gpu.as_mut().unwrap();
+        g.video = g.g.pr.borrow().contains_key(&p);
+        if g.sh_prog == p { return 0; }
+        g.sh_prog = p;
+        pass(c, a)
+    }),
+    ("glDeleteProgram", |c, a| {
+        let p = a.u(0);
+        let r = pass(c, a);
+        let g = c.gpu.as_mut().unwrap();
+        g.g.prog_custom.borrow_mut().remove(&p);
+        if p != c.prog { g.g.pr.borrow_mut().remove(&p); }
+        if g.sh_prog == p { g.sh_prog = u32::MAX; }
+        r
+    }),
+    ("glDeleteShader", |c, a| {
+        // Keep sh_meta until context drop or overwritten because a shader can be flagged for deletion while still attached to a program before link
+        pass(c, a)
+    }),
     ("glGetActiveUniform", |c, a| { let r = pass(c, a); if let Some(l) = c.gpu.as_ref().unwrap().g.pr.borrow().get(&a.u(0)) { if a.p(6) >= 4096 && a.n(2) > 0 { let n = unsafe { CStr::from_ptr(a.p(6) as usize as *const c_char) }.to_string_lossy(); if l.iter().any(|l| l.0 == n) { w32(a.p(5), 0, 0x8d66); } } } r }),
     ("glGetProgramiv", |c, a| {
         if a.u(1) == 0x8741 {
@@ -894,6 +1272,7 @@ static OWN: &[Named] = &[
         0
     }),
     ("glProgramBinary", |c, a| {
+        let _perf = crate::perf::Scope::new(crate::perf::Source::Shader);
         let d = card();
         let (prog, fmt, bin_p, len) = (a.u(0), a.u(1), a.p(2), a.n(3));
         c.gpu.as_ref().unwrap().g.pr.borrow_mut().remove(&prog);
@@ -922,5 +1301,5 @@ static OWN: &[Named] = &[
     ("glProgramParameteri", |c, a| if a.u(1) == 0x8257 && card().bin_fmts.is_empty() { 0 } else { pass(c, a) }),
     ("glGetFixedv", |c, _| c.fail(INVALID_ENUM)),
     ("glMaxShaderCompilerThreadsKHR", |_, a| { let p = card().max_sh_threads; if p != 0 { let f: unsafe extern "system" fn(u32) = unsafe { std::mem::transmute(p) }; unsafe { f(a.u(0)); } } 0 }),
-    ("glCompileShader", |c, a| pass_aside(c, a)), ("glFinish", |c, a| pass_aside(c, a)), ("glClientWaitSync", |c, a| pass_aside(c, a)),
+    ("glCompileShader", |c, a| { let _perf = crate::perf::Scope::new(crate::perf::Source::Shader); pass_aside(c, a) }), ("glFinish", |c, a| pass_aside(c, a)), ("glClientWaitSync", |c, a| pass_aside(c, a)),
 ];

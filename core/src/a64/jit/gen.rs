@@ -106,7 +106,7 @@ pub struct Gen {
 fn note(l: &mut Vec<((u64, u32), Vec<usize>)>, d: (u64, u32), p: usize) { match l.iter_mut().find(|x| x.0 == d) { Some(x) => x.1.push(p), None => l.push((d, vec![p])) } }
 /// What the translator may ask about the program: how often a block was reached, and the words of the code.
 pub trait Look { fn count(&self, pc: u64) -> u32; fn word(&mut self, pc: u64) -> Option<u32>; /* is this one better left to the interpreter? */ fn odd(&self, _pc: u64) -> bool { false } }
-const MOST: usize = 384;
+const MOST: usize = 640;
 /// Does it handle numbers with a point? Then it may raise the alarm.
 fn point(i: u32) -> bool {
     match i >> 24 {
@@ -559,17 +559,38 @@ impl Gen {
                         self.a.movi(RCX, next);
                         self.a.alu(CMP, true, RAX, RCX);
                         self.a.jcc(NE, self.s.disp);
-                        if self.bl.iter().any(|b| b.pc == next && b.entry) {
-                            let j = self.a.jmp_();
-                            self.ret_fix.push((j, next));
+                        let fall_next = self.bl.get(k + 1).filter(|b| b.pc == next && b.entry).map(|nb| (nb.n as u32, nb.head, nb.live));
+                        let do_call_jmp = if fall_next.is_some() {
+                            // Jump over the call dispatch trampoline straight to fallthrough block k+1
+                            let skip = self.a.jmp8();
+                            let do_call = self.a.len();
+                            self.call_at(call_rel, do_call);
+                            self.a.to8(too_deep);
+                            if self.hot >= 8 { goal(&mut self.a, self.s.disp); } else { self.a.jmp(self.s.disp); }
+                            self.a.to8(skip);
+                            Some(fall_next.unwrap())
                         } else {
-                            let rx = Out { from: vec![], pc: next, how: MISS, dirty: (0, 0), fl: Fl::Mem, saved: true, need: 0, hot: true, bare: true };
-                            self.leave(&rx);
+                            if self.bl.iter().any(|b| b.pc == next && b.entry) {
+                                let j = self.a.jmp_();
+                                self.ret_fix.push((j, next));
+                            } else {
+                                let rx = Out { from: vec![], pc: next, how: MISS, dirty: (0, 0), fl: Fl::Mem, saved: true, need: 0, hot: true, bare: true };
+                                self.leave(&rx);
+                            }
+                            let do_call = self.a.len();
+                            self.call_at(call_rel, do_call);
+                            self.a.to8(too_deep);
+                            if self.hot >= 8 { goal(&mut self.a, self.s.disp); } else { self.a.jmp(self.s.disp); }
+                            None
+                        };
+                        if let Some((nn, nhead, nlive)) = do_call_jmp {
+                            if nhead == 0 {
+                                self.a.alu_i(SUB, false, LEFT, nn as i32);
+                                let j = self.a.jcc_(S);
+                                self.outs.push(Out { from: vec![j], pc: next, how: BRK, dirty: (0, 0), fl: Fl::Mem, saved: true, need: 0, hot: false, bare: true });
+                            }
+                            self.load(nlive);
                         }
-                        let do_call = self.a.len();
-                        self.call_at(call_rel, do_call);
-                        self.a.to8(too_deep);
-                        if self.hot >= 8 { goal(&mut self.a, self.s.disp); } else { self.a.jmp(self.s.disp); }
                     }
                 }
             }
@@ -752,7 +773,22 @@ impl Gen {
             0 if v => self.structs(),
             0 => {
                 let (sz, o2, l, o1) = ((i >> 30) as u8, i >> 23 & 1 != 0, i >> 22 & 1 != 0, i >> 21 & 1 != 0);
-                if o1 { return self.call_slow(); }
+                if o1 {
+                    if o2 {
+                        // Fase 3.3: Native ARMv8.1 LSE CAS / CASA / CASL / CASAL (8/16/32/64-bit) via LOCK CMPXCHG
+                        let s = rm(i);
+                        self.clob();
+                        let m = self.ea(n, 0);
+                        if s == 31 { self.a.movi(RAX, 0); } else { let hs = self.src(s, RAX); if hs != RAX { self.a.mov(true, RAX, hs); } }
+                        if t == 31 { self.a.movi(RDX, 0); } else { let ht = self.src(t, RDX); if ht != RDX { self.a.mov(true, RDX, ht); } }
+                        self.trap();
+                        self.a.cmpxchg(sz, m, RDX);
+                        if sz < 2 { self.a.movzx(sz, RAX, Rm::R(RAX)); } else if sz == 2 { self.a.mov(false, RAX, RAX); }
+                        self.put(s, RAX);
+                        return;
+                    }
+                    return self.call_slow();
+                }
                 if o2 {
                     let m = self.ea(n, 0);
                     if l { let h = self.dst(t, RAX); self.trap(); if sz == 3 { self.a.mov(true, h, m); } else { self.a.movzx(sz, h, m); } self.put(t, h); }
@@ -836,6 +872,79 @@ impl Gen {
                 let go = |g: &mut Gen, m: Mem| if v { g.vaccess(sc, i >> 22 & 1 != 0, t, m) } else { g.access(i, t, m) };
                 if i >> 24 & 1 != 0 { let m = self.ea(n, ((i >> 10 & 0xfff) as i64) << sc); return go(self, m); }
                 if i >> 21 & 1 != 0 {
+                    if i >> 10 & 3 == 0 && !v {
+                        // Fase 3.3: Native ARMv8.1 LSE atomics (LDADD, LDCLR, LDEOR, LDSET, SWP, LDAPR)
+                        let sz = (i >> 30) as u8;
+                        let s = rm(i);
+                        let op = i >> 12 & 7;
+                        let hi = i >> 15 & 1 != 0;
+                        if hi && op == 4 {
+                            // LDAPR: acquire-PC load (x86 TSO loads already have acquire semantics)
+                            let m = self.ea(n, 0);
+                            let h = self.dst(t, RAX);
+                            self.trap();
+                            if sz == 3 { self.a.mov(true, h, m); } else { self.a.movzx(sz, h, m); }
+                            self.put(t, h);
+                            return;
+                        }
+                        if hi && op == 0 {
+                            // SWP / SWPA / SWPL / SWPAL via implicitly LOCKed XCHG
+                            let m = self.ea(n, 0);
+                            if s == 31 { self.a.movi(RAX, 0); } else { let hs = self.src(s, RAX); if hs != RAX { self.a.mov(true, RAX, hs); } }
+                            self.trap();
+                            self.a.xchg(sz, m, RAX);
+                            if sz < 2 { self.a.movzx(sz, RAX, Rm::R(RAX)); } else if sz == 2 { self.a.mov(false, RAX, RAX); }
+                            self.put(t, RAX);
+                            return;
+                        }
+                        if !hi && op == 0 {
+                            // LDADD / STADD via LOCK XADD
+                            self.clob();
+                            let m = self.ea(n, 0);
+                            if s == 31 { self.a.movi(RAX, 0); } else { let hs = self.src(s, RAX); if hs != RAX { self.a.mov(true, RAX, hs); } }
+                            self.trap();
+                            self.a.xadd(sz, m, RAX);
+                            if sz < 2 { self.a.movzx(sz, RAX, Rm::R(RAX)); } else if sz == 2 { self.a.mov(false, RAX, RAX); }
+                            self.put(t, RAX);
+                            return;
+                        }
+                        if !hi && matches!(op, 1..=3) {
+                            // LDCLR (1), LDEOR (2), LDSET (3) via native LOCK CMPXCHG loop
+                            self.clob();
+                            let m = self.ea(n, 0);
+                            self.trap();
+                            if sz == 3 { self.a.mov(true, RAX, m); } else { self.a.movzx(sz, RAX, m); }
+                            self.a.forget();
+                            let retry = self.a.here();
+                            match op {
+                                1 => {
+                                    if s == 31 {
+                                        self.a.mov(true, RDX, RAX);
+                                    } else {
+                                        let r = self.rm(s);
+                                        self.a.mov(true, RDX, r);
+                                        self.a.g3(NOT, true, RDX);
+                                        self.a.alu(AND, true, RDX, RAX);
+                                    }
+                                }
+                                2 => {
+                                    self.a.mov(true, RDX, RAX);
+                                    if s != 31 { let r = self.rm(s); self.a.alu(XOR, true, RDX, r); }
+                                }
+                                _ => {
+                                    self.a.mov(true, RDX, RAX);
+                                    if s != 31 { let r = self.rm(s); self.a.alu(OR, true, RDX, r); }
+                                }
+                            }
+                            self.trap();
+                            self.a.cmpxchg(sz, m, RDX);
+                            self.a.jcc(NE, retry);
+                            if sz < 2 { self.a.movzx(sz, RAX, Rm::R(RAX)); } else if sz == 2 { self.a.mov(false, RAX, RAX); }
+                            self.put(t, RAX);
+                            return;
+                        }
+                        return self.call_slow();
+                    }
                     if i >> 10 & 3 != 2 { return self.call_slow(); }
                     let m = self.ea_x(n, rm(i), i >> 13 & 7, if i >> 12 & 1 != 0 { sc as u8 } else { 0 });
                     return go(self, m);

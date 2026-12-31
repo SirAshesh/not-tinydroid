@@ -152,9 +152,18 @@ fn work() {
         let early = when - clock();
         if early > hz() / 10_000 {
             drop(b);
-            let due = -((early.min(hz() / 10) as i128 * 10_000_000 / hz() as i128) as i64);
-            COUNT[5].fetch_add(-due as u64 * 100, Relaxed);
-            unsafe { if tick == 0 || SetWaitableTimer(tick, &due, 0, 0, 0, 0) == 0 || WaitForSingleObject(tick, 200) != 0 { Sleep((-due / 10_000) as u32); } }
+            let clamped = early.min(hz() / 10);
+            let target = clock() + clamped;
+            let spin_margin = hz() / 2_000; // 0.5 ms QPC spin-tail for flat frame pacing
+            COUNT[5].fetch_add((clamped as i128 * 1_000_000_000 / hz() as i128) as u64, Relaxed);
+            if clamped > spin_margin {
+                let wait_ticks = clamped - spin_margin;
+                let due = -((wait_ticks as i128 * 10_000_000 / hz() as i128).max(1) as i64);
+                unsafe { if tick == 0 || SetWaitableTimer(tick, &due, 0, 0, 0, 0) == 0 || WaitForSingleObject(tick, 200) != 0 { Sleep((-due / 10_000) as u32); } }
+            }
+            while clock() < target {
+                std::hint::spin_loop();
+            }
             b = belt();
         }
         // the one after it is due, too: nobody would see this one

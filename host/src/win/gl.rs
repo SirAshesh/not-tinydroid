@@ -10,7 +10,7 @@ use std::ffi::{c_char, CStr};
 /// Pixel format: size, version, flags, kind, colour bits, then depth and stencil further on
 #[repr(C)] struct Pfd { size: u16, ver: u16, flags: u32, kind: u8, colour: u8, rest: [u8; 6], alpha: u8, more: [u8; 6], depth: u8, stencil: u8, aux: u8, layer: u8, res: u8, masks: [u32; 3] }
 type Make = unsafe extern "system" fn(H, usize, *const i32) -> usize;
-pub struct Wgl { m: H, dc: H, get: unsafe extern "system" fn(*const u8) -> usize, cur: unsafe extern "system" fn(H, usize) -> i32, kill: unsafe extern "system" fn(usize) -> i32, make: Make, es: bool, /* pixel format */ k: i32, /* since when a picture is on its way into the window, and the one before */ since: [std::time::Instant; 2], swap: unsafe extern "system" fn(H) -> i32, set: unsafe extern "system" fn(H, i32, *const Pfd) -> i32 }
+pub struct Wgl { m: H, dc: H, get: unsafe extern "system" fn(*const u8) -> usize, cur: unsafe extern "system" fn(H, usize) -> i32, kill: unsafe extern "system" fn(usize) -> i32, make: Make, es: bool, /* pixel format */ k: i32, /* since when a picture is on its way into the window, and the one before */ since: [std::time::Instant; 2], swap: unsafe extern "system" fn(H) -> i32, set: unsafe extern "system" fn(H, i32, *const Pfd) -> i32, pacer: super::window::FramePacer }
 // it is as if it was not there: whoever clicks means the window below, and nobody paints it but the card
 unsafe extern "system" fn still(w: H, m: u32, a: usize, b: isize) -> isize { match m { 0x84 => -1, 0x14 => 1, _ => DefWindowProcW(w, m, a, b) } }
 /// The window inside of ours: itself, its drawing context, where it is, whether it is to be seen
@@ -28,7 +28,7 @@ pub fn open(big: bool) -> Result<Box<dyn Driver>, String> {
         if m == 0 { return Err("no opengl32.dll here".into()); }
         macro_rules! f { ($n:literal) => { { let p = GetProcAddress(m, $n.as_ptr() as *const u8); if p == 0 { return Err(format!("opengl32.dll has no {:?}", $n)); } std::mem::transmute(p) } } }
         let first: unsafe extern "system" fn(H) -> usize = f!(c"wglCreateContext");
-        let mut w = Wgl { m, dc: 0, get: f!(c"wglGetProcAddress"), cur: f!(c"wglMakeCurrent"), kill: f!(c"wglDeleteContext"), make: none, es: !big, k: 0, since: [std::time::Instant::now(); 2], swap: std::mem::transmute(gdi(c"SwapBuffers")?), set: std::mem::transmute(gdi(c"SetPixelFormat")?) };
+        let mut w = Wgl { m, dc: 0, get: f!(c"wglGetProcAddress"), cur: f!(c"wglMakeCurrent"), kill: f!(c"wglDeleteContext"), make: none, es: !big, k: 0, since: [std::time::Instant::now(); 2], swap: std::mem::transmute(gdi(c"SwapBuffers")?), set: std::mem::transmute(gdi(c"SetPixelFormat")?), pacer: super::window::FramePacer::new() };
         let inst = GetModuleHandleW(std::ptr::null());
         let name = wide("Tinydroid OpenGL");
         // a drawing context of its own (CS_OWNDC): it keeps the pixel format for as long as the window is there
@@ -86,8 +86,15 @@ impl Driver for Wgl {
             }
             if f.at != at { SetWindowPos(f.wnd, 0, at[0], at[1], at[2], at[3], 0x14); f.at = at; }
             if (self.cur)(f.dc, c as usize) == 0 { return None; }
-            // when a picture is due we know ourselves
-            if new { let p = self.address(c"wglSwapIntervalEXT"); if p != 0 { let p: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(p); p(0); } }
+            // Configure swap interval according to TINYDROID_PACING (default 0 + QPC spin-tail pacer)
+            if new {
+                let p = self.address(c"wglSwapIntervalEXT");
+                if p != 0 {
+                    let p: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(p);
+                    let interval = if super::window::pace_mode() == super::window::PaceMode::Vsync { 1 } else { 0 };
+                    p(interval);
+                }
+            }
         }
         Some((at[2], at[3]))
     }
@@ -97,9 +104,11 @@ impl Driver for Wgl {
             let e = &mut *std::ptr::addr_of_mut!(EYE);
             let t = self.since[0].elapsed();
             let want = e.due(f.at, look);
+            let pace_ns = super::window::direct_gl_period_ns();
+            if pace_ns != 0 { self.pacer.pace(pace_ns); }
             let s = std::time::Instant::now();
             (self.swap)(f.dc);
-            // it does not wait for the monitor, `window` has said so: for the card, then
+            // Measure GPU work (`t + swap`) excluding software pacing wait.
             let long = (t + s.elapsed()) * 4 >= self.since[0] - self.since[1];
             if !f.on { ShowWindow(f.wnd, 8); f.on = true; }
             super::window::drew();
@@ -109,23 +118,38 @@ impl Driver for Wgl {
     }
     fn note(&mut self) -> Option<&'static str> { unsafe { (*std::ptr::addr_of_mut!(EYE)).say.take() } }
 }
-/// Does the window show what was drawn into it? Looked at now and then, until it is clear.
-struct Eye { n: u32, done: bool, bad: u32, say: Option<&'static str> }
-static mut EYE: Eye = Eye { n: 0, done: false, bad: 0, say: None };
-const EYES: i32 = 5;
+/// Does the window show what was drawn into it? Looked at quickly once the window is visible,
+/// avoiding repeated DWM + glReadPixels + GetPixel stalls during gameplay.
+struct Eye { n: u32, tries: u8, done: bool, bad: u32, say: Option<&'static str> }
+static mut EYE: Eye = Eye { n: 0, tries: 0, done: false, bad: 0, say: None };
+const EYES: i32 = 3;
 impl Eye {
     /// The colours that a few places of the picture have, if it is time to look
     fn due(&mut self, at: [i32; 4], look: &dyn Fn(i32, i32) -> u32) -> Option<Vec<u32>> {
         self.n += 1;
-        if self.done || (self.n != 60 && (self.n < 60 || self.n % 120 != 0)) { return None; }
+        if self.done || (self.n != 60 && (self.n < 60 || self.n % 180 != 0)) { return None; }
+        // Skip verification if the window is minimized or occluded behind another foreground window
+        // so we never trigger unnecessary glReadPixels + DwmFlush stalls in the background.
+        let top = super::window::handle();
+        if top == 0 || unsafe { IsIconic(top) != 0 || GetForegroundWindow() != top } {
+            if self.n > 1200 { self.done = true; }
+            return None;
+        }
         let v: Vec<u32> = (0..EYES * EYES).map(|k| look((k % EYES * 2 + 1) * at[2] / (EYES * 2), (k / EYES * 2 + 1) * at[3] / (EYES * 2))).collect();
         // a picture with one colour says nothing
         let mut u = v.clone();
         u.sort();
         u.dedup();
-        if u.len() < 5 { None } else { Some(v) }
+        if u.len() < 4 {
+            if self.n > 1200 { self.done = true; }
+            None
+        } else {
+            Some(v)
+        }
     }
     unsafe fn see(&mut self, f: &Front, want: Vec<u32>) {
+        let top = super::window::handle();
+        if top == 0 || IsIconic(top) != 0 || GetForegroundWindow() != top { return; }
         // wait one DWM frame so the presented picture reaches the desktop without a double-VBlank hitch
         let p = far("dwmapi.dll", c"DwmFlush");
         if p != 0 { let p: unsafe extern "system" fn() -> i32 = std::mem::transmute(p); p(); }
@@ -136,7 +160,6 @@ impl Eye {
         ClientToScreen(f.wnd, &mut o);
         let dc = GetDC(0);
         let (mut like, mut unlike, mut seen) = (0, 0, vec![]);
-        let top = super::window::handle();
         for (k, w) in want.iter().enumerate() {
             let k = k as i32;
             let (x, y) = (o.x + (k % EYES * 2 + 1) * f.at[2] / (EYES * 2), o.y + (k / EYES * 2 + 1) * f.at[3] / (EYES * 2));
@@ -150,12 +173,22 @@ impl Eye {
             if far < 40 { like += 1; } else { unlike += 1; }
         }
         ReleaseDC(0, dc);
-        if like + unlike < 8 { return; }
+        self.tries = self.tries.saturating_add(1);
+        if like + unlike < 4 {
+            if self.tries >= 4 { self.done = true; }
+            return;
+        }
         if like > unlike { self.done = true; self.say = Some("the picture of the graphics card goes straight into the window"); return; }
-        // the next picture may have been there already: what counts is a window that has the same colour everywhere
+        // The next frame of a fast 60/120 FPS game may already be on screen: seeing multiple distinct
+        // non-uniform colours proves the direct window is rendering live frames, so finish immediately.
         seen.sort();
         seen.dedup();
-        if seen.len() > 2 { self.bad = 0; if self.n > 2000 { self.done = true; } return; }
+        if seen.len() > 2 {
+            self.bad = 0;
+            self.done = true;
+            self.say = Some("the picture of the graphics card goes straight into the window");
+            return;
+        }
         self.bad += 1;
         if self.bad > 2 { self.done = true; tinydroid_core::gl::host::alone(false); hide(); self.say = Some("the window for the graphics card stays empty: its pictures go the long way"); }
     }
@@ -291,6 +324,73 @@ mod test {
         gl_call(&mut c, "glDeleteProgram", &[prog]);
         gl_call(&mut c, "glDeleteProgram", &[prog2]);
         gl_call(&mut c, "glDeleteProgram", &[prog3]);
+    }
+
+    #[test]
+    fn fase2_transparent_disk_shader_cache_and_state_shadow() {
+        gl::host::way("gpu");
+        let cache_dir = std::env::temp_dir().join(format!("td_gl_cache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        gl::host::set_shader_cache_dir(Some(cache_dir.to_string_lossy().into_owned()));
+
+        let mut c = Context::new(3, None);
+        let msg = gl::host::join(&mut c, None, || open(false));
+        if c.gpu.is_none() {
+            eprintln!("skipping Fase 2 GPU test: {msg:?}");
+            gl::host::set_shader_cache_dir(None);
+            return;
+        }
+
+        let vs_src = c"#version 300 es\nvoid main(){gl_Position=vec4(0.1,0.2,0.0,1.0);}";
+        let fs_src = c"#version 300 es\nprecision highp float;out vec4 o;void main(){vec3 v=vec3(0.3,0.6,0.9);for(int i=0;i<6;i++){v=cos(v*2.0+float(i))*0.5+0.5;}o=vec4(v,1.0);}";
+        let link_new = |c: &mut Context| -> u64 {
+            let vs = gl_call(c, "glCreateShader", &[0x8b31]);
+            let fs = gl_call(c, "glCreateShader", &[0x8b30]);
+            let vp = vs_src.as_ptr() as u64;
+            let fp = fs_src.as_ptr() as u64;
+            gl_call(c, "glShaderSource", &[vs, 1, &vp as *const u64 as u64, 0]);
+            gl_call(c, "glCompileShader", &[vs]);
+            gl_call(c, "glShaderSource", &[fs, 1, &fp as *const u64 as u64, 0]);
+            gl_call(c, "glCompileShader", &[fs]);
+            let pr = gl_call(c, "glCreateProgram", &[]);
+            gl_call(c, "glAttachShader", &[pr, vs]);
+            gl_call(c, "glAttachShader", &[pr, fs]);
+            gl_call(c, "glLinkProgram", &[pr]);
+            let mut linked = 0i32;
+            gl_call(c, "glGetProgramiv", &[pr, 0x8b82, &mut linked as *mut i32 as u64]);
+            assert_eq!(linked, 1, "program must link cleanly");
+            gl_call(c, "glDeleteShader", &[vs]);
+            gl_call(c, "glDeleteShader", &[fs]);
+            pr
+        };
+
+        let (h0, m0) = gl::host::shader_cache_stats();
+        let p1 = link_new(&mut c);
+        let (h1, m1) = gl::host::shader_cache_stats();
+        assert_eq!(m1, m0 + 1, "first link should be a transparent cache miss");
+        assert_eq!(h1, h0);
+
+        // Drop RAM cache so the second link proves persistent disk reload works across cold restarts
+        gl::host::clear_shader_ram_cache();
+        let p2 = link_new(&mut c);
+        let (h2, m2) = gl::host::shader_cache_stats();
+        assert_eq!(h2, h1 + 1, "second link must transparently hit disk shader cache");
+        assert_eq!(m2, m1);
+
+        // Exercise shadowed state calls repeatedly
+        for _ in 0..10 {
+            gl_call(&mut c, "glUseProgram", &[p2]);
+            gl_call(&mut c, "glActiveTexture", &[0x84c0]);
+            gl_call(&mut c, "glBindTexture", &[0x0de1, 0]);
+            gl_call(&mut c, "glViewport", &[0, 0, 1280, 720]);
+            gl_call(&mut c, "glScissor", &[0, 0, 1280, 720]);
+        }
+        assert_eq!(gl_call(&mut c, "glGetError", &[]), 0);
+
+        gl_call(&mut c, "glDeleteProgram", &[p1]);
+        gl_call(&mut c, "glDeleteProgram", &[p2]);
+        gl::host::set_shader_cache_dir(None);
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 
     #[test]

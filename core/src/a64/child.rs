@@ -866,6 +866,8 @@ fn child_run(vm: &mut Vm, c: &mut Ctx, pid: u32, ppid: u32, over: &mut Option<i3
                     // Linux ptrace(2) semantics for self-attaching child monitors (parent + sibling TIDs)
                     117 => {
                         let (req, target) = (a[0], a[1] as u32);
+                        // PTRACE_TRACEME (0) asks the parent to trace this child; abort so fork() fails cleanly with EAGAIN.
+                        if req == 0 { return Step::Abort; }
                         let rv: i64 = match req {
                             16 => { // PTRACE_ATTACH
                                 if is_parent_tid(vm, ppid, target) && vm.proc().traced_tids.get(&target).is_none_or(|&t| t == pid) {
@@ -1052,9 +1054,10 @@ fn child_run(vm: &mut Vm, c: &mut Ctx, pid: u32, ppid: u32, over: &mut Option<i3
                     }
                     // signals from child (to self, parent/sibling threads, or unknown pids)
                     nr @ (129..=131 | 240) => {
+                        let to_self = if nr == 131 || nr == 240 { a[0] as u32 == pid || a[1] as u32 == pid } else { a[0] as u32 == pid };
                         let target = if nr == 131 || nr == 240 { a[1] as u32 } else { a[0] as u32 };
                         let k = a[if nr < 131 { 1 } else { 2 }] as i32;
-                        if target == pid {
+                        if to_self {
                             if super::trace::enabled() {
                                 super::proc::trace_event(vm, c, "child_signal", format!("nr={nr}, pid={pid}, sig={k}"), 0);
                                 if matches!(k, 6 | 9 | 15) { super::proc::dump_trace(vm, c, &format!("child signal {k}")); }

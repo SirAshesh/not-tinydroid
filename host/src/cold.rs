@@ -1085,7 +1085,7 @@ fn read(a: usize, n: usize, to: *mut u8) {
 pub fn fault(a: usize) -> bool {
     if !ON.load(Ordering::Relaxed) { return false; }
     let c = unsafe { &mut *C };
-    match c.index(a) { Some(i) => { hold(); let ok = unsafe { c.open(i) }; release(); ok } None => false }
+    match c.index(a) { Some(i) => { let _perf = tinydroid_core::perf::Scope::new(tinydroid_core::perf::Source::ReclaimCold); hold(); let ok = unsafe { c.open(i) }; release(); ok } None => false }
 }
 /// Everything opens and stays open: the graphics card draws, its driver hands memory of games to the kernel without asking
 /// us, and with games as heavy as that nobody counts megabytes.
@@ -1291,6 +1291,7 @@ pub fn price() -> String {
 /// `most`: somebody waits for a picture, and that is all the time there is (in ns)
 pub fn step(now: u64, round: u64, java: usize, rest: bool, most: u64) {
     if !ON.load(Ordering::Relaxed) || STILL.load(Ordering::Relaxed) { return; }
+    let _perf = tinydroid_core::perf::Scope::new(tinydroid_core::perf::Source::ReclaimCold);
     if BLIND.load(Ordering::SeqCst) == 0 { SINCE.store(0, Ordering::Relaxed); } else {
         let since = SINCE.load(Ordering::Relaxed);
         if since == 0 { SINCE.store(now.max(1), Ordering::Relaxed); }

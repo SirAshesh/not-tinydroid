@@ -48,6 +48,7 @@ pub mod osconst;
 #[cfg(feature = "trace")]
 pub mod owners;
 pub mod pack;
+pub mod perf;
 pub mod profile;
 pub mod pty;
 pub mod realm;

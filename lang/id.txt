@@ -1146,3 +1146,66 @@ Tekan tombol yang akan menjadi tombol lain.
 
 Space
 Spasi
+
+Controls
+Kontrol
+
+Tap / Swipe
+Ketuk / Usap
+
+Preset
+Prasetel
+
+Active
+Aktif
+
+HUD: On
+HUD: Nyala
+
+HUD: Off
+HUD: Mati
+
+Clear
+Hapus semua
+
+Screen resolution
+Resolusi layar
+
+Auto (fits monitor)
+Otomatis (sesuai monitor)
+
+Custom resolution...
+Resolusi kustom...
+
+Custom screen resolution
+Resolusi layar kustom
+
+Width (px)
+Lebar (px)
+
+Height (px)
+Tinggi (px)
+
+DPI (optional)
+DPI (opsional)
+
+Swap
+Tukar
+
+Apply
+Terapkan
+
+Spoof package signature
+Palsukan tanda tangan paket
+
+Allow {0} to spoof package signatures? (Needed for microG)
+Izinkan {0} memalsukan tanda tangan paket? (Diperlukan untuk microG)
+
+microG
+microG
+
+Signature spoofing: {0}
+Pemalsuan tanda tangan: {0}
+
+Open {0}
+Buka {0}

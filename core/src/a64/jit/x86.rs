@@ -152,6 +152,8 @@ impl Asm {
     pub fn xchg(&mut self, sz: u8, m: Mem, r: u8) { self.enc(if sz == 1 { P66 } else { 0 }, 0, if sz == 0 { 0x86 } else { 0x87 }, sz == 3, r, M(m), 0, sz == 0); }
     /// Put r there if it is still what rax says (then "equal"), and nobody comes between
     pub fn cmpxchg(&mut self, sz: u8, m: Mem, r: u8) { self.u8(0xf0); self.enc(if sz == 1 { P66 } else { 0 }, 1, if sz == 0 { 0xb0 } else { 0xb1 }, sz == 3, r, M(m), 0, sz == 0); }
+    /// Atomic fetch-and-add (1 << sz bytes): `[m] += r`, old value returned in `r`.
+    pub fn xadd(&mut self, sz: u8, m: Mem, r: u8) { self.u8(0xf0); self.enc(if sz == 1 { P66 } else { 0 }, 1, if sz == 0 { 0xc0 } else { 0xc1 }, sz == 3, r, M(m), 0, sz == 0); }
     pub fn store8(&mut self, m: Mem, s: u8) { self.enc(0, 0, 0x88, false, s, M(m), 0, true); }
     pub fn store16(&mut self, m: Mem, s: u8) { self.enc(P66, 0, 0x89, false, s, M(m), 0, false); }
     /// A 32-bit constant, extended with its sign for 64 bits

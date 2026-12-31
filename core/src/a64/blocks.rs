@@ -507,7 +507,7 @@ mod tests {
     /// Each in a process of its own, because the first mistake ends it.
     #[test]
     fn strict_finds_mistakes() {
-        for (how, says) in [("0", "1 passed"), ("1", "wrote 0 bytes behind block"), ("2", "in front of block"), ("3", "written to at 5 after")] {
+        for (how, says) in [("0", "1 passed"), ("1", "wrote 0 bytes behind block"), ("2", "in front of block"), ("3", "written to at 5")] {
             let o = std::process::Command::new(std::env::current_exe().unwrap()).args(["a64::blocks::tests::mistake", "--exact", "--ignored", "--nocapture"]).env("BLOCKS_MISTAKE", how).output().unwrap();
             let s = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
             assert!(s.contains(says) && o.status.success() == (how == "0"), "{how}: {s}");

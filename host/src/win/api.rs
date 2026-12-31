@@ -118,6 +118,7 @@ pub type Proc = unsafe extern "system" fn(H, u32, usize, isize) -> isize;
 #[repr(C)] pub struct Paint { pub dc: H, pub erase: i32, pub rc: Rect, pub restore: i32, pub inc: i32, pub res: [u8; 32] }
 #[repr(C)] pub struct Bmi { pub size: u32, pub w: i32, pub h: i32, pub planes: u16, pub bits: u16, pub comp: u32, pub image: u32, pub xp: i32, pub yp: i32, pub used: u32, pub imp: u32, pub mask: [u32; 3] }
 #[repr(C)] #[derive(Default)] pub struct Track { pub size: u32, pub flags: u32, pub wnd: H, pub time: u32 }
+#[repr(C)] #[derive(Clone, Copy)] pub struct BlendFunction { pub op: u8, pub flags: u8, pub alpha: u8, pub fmt: u8 }
 #[link(name = "user32")]
 extern "system" {
     pub fn GetSystemMetrics(i: i32) -> i32;
@@ -159,6 +160,7 @@ extern "system" {
     pub fn GetWindowThreadProcessId(w: H, pid: *mut u32) -> u32;
     pub fn FindWindowExW(parent: H, after: H, class: *const u16, name: *const u16) -> H;
     pub fn SetForegroundWindow(w: H) -> i32;
+    pub fn GetForegroundWindow() -> H;
     pub fn AllowSetForegroundWindow(pid: u32) -> i32;
     pub fn OpenClipboard(w: H) -> i32;
     pub fn CloseClipboard() -> i32;
@@ -176,6 +178,12 @@ extern "system" {
     pub fn GetWindowLongPtrW(w: H, i: i32) -> isize;
     pub fn ClientToScreen(w: H, p: *mut Point) -> i32;
     pub fn SetCursor(c: H) -> H;
+    pub fn UpdateLayeredWindow(w: H, dst_dc: H, dst_pt: *const Point, size: *const Point, src_dc: H, src_pt: *const Point, key: u32, blend: *const BlendFunction, flags: u32) -> i32;
+    pub fn SetFocus(w: H) -> H;
+    pub fn GetWindowTextW(w: H, b: *mut u16, n: i32) -> i32;
+    pub fn EnableWindow(w: H, on: i32) -> i32;
+    pub fn IsDialogMessageW(dlg: H, m: *const Msg) -> i32;
+    pub fn FrameRect(dc: H, r: *const Rect, b: H) -> i32;
 }
 #[link(name = "gdi32")]
 extern "system" {
@@ -188,6 +196,7 @@ extern "system" {
     pub fn DeleteObject(o: H) -> i32;
     pub fn SelectObject(dc: H, o: H) -> H;
     pub fn SetTextColor(dc: H, c: u32) -> u32;
+    pub fn SetBkColor(dc: H, c: u32) -> u32;
     pub fn SetBkMode(dc: H, m: i32) -> i32;
     pub fn CreateFontW(h: i32, w: i32, e: i32, o: i32, weight: i32, it: u32, un: u32, so: u32, cs: u32, op: u32, cp: u32, q: u32, pf: u32, face: *const u16) -> H;
     pub fn GetDeviceCaps(dc: H, i: i32) -> i32;

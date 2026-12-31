@@ -29,6 +29,19 @@ impl Frame {
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Pend { None, Futex(bool), Until(u64) }
+/// RAII guard for a thread's registration in the lock-free futex waiter buckets.
+#[derive(Default)]
+pub struct FutexGuard(pub u64);
+impl Drop for FutexGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            let old = std::mem::replace(&mut self.0, 0);
+            use std::sync::atomic::Ordering::SeqCst;
+            FUTEX_BUCKETS[futex_bucket(old)].fetch_sub(1, SeqCst);
+            FUTEX_TOTAL.fetch_sub(1, SeqCst);
+        }
+    }
+}
 /// A thread's processor state and JNI bookkeeping.
 pub struct Ctx { pub cpu: Cpu, pub frames: Vec<Frame>, pub pend: Pend, pub locals: Vec<Ref>, pub exc: Ref, pub tid: u32, pub clear_tid: u64, pub sigmask: u64, pub altstack: (u64, u64), pub started: bool, pub name: String, pub joinable: bool, pub insns: u64, pub egl: u64, pub tail: u64, pub marks: Vec<u32>, pub again: bool, pub sigpend: u64, pub sigs: super::signal::Again, pub oldmask: Option<u64>, pub held: Vec<(u64, Pend)>, pub deputy: u32, pub of: u32, pub late: Vec<super::jni::Late>, /* its JNIEnv, from the first time that somebody asks for it (jni::env) */ pub env: u64,
     // ---- for several hands (crate::hands) ----
@@ -37,11 +50,13 @@ pub struct Ctx { pub cpu: Cpu, pub frames: Vec<Frame>, pub pend: Pend, pub local
     /// Per-thread diagnostic syscall/property ring buffer (populated only when `TINYDROID_TRACE_SYSCALL` is enabled).
     pub trace_ring: super::trace::SyscallRing,
     /// Set once this thread makes a direct/libanogs/libanort syscall (for `TINYDROID_TRACE_SYSCALL=anogs`).
-    pub trace_watched: bool }
+    pub trace_watched: bool,
+    /// Futex address currently registered in the lock-free waiter buckets (0 = none).
+    pub futex_addr: FutexGuard }
 /// Android's runtime blocks these in all of its threads: SIGQUIT, SIGUSR1 and SIGPIPE.
 pub const QUIET: u64 = 1 << 2 | 1 << 9 | 1 << 12;
 impl Ctx {
-    pub fn new(cpu: Cpu, tid: u32) -> Ctx { Ctx { cpu, frames: vec![], pend: Pend::None, locals: vec![0], exc: 0, tid, clear_tid: 0, sigmask: QUIET, altstack: (0, 0), started: false, name: String::new(), joinable: false, insns: 0, egl: 0, tail: 0, marks: vec![], again: false, sigpend: 0, sigs: Default::default(), oldmask: None, held: vec![], deputy: 0, of: 0, late: vec![], env: 0, due: None, trap: None, tied: false, hot: false, burst: 0, trace_ring: Default::default(), trace_watched: false } }
+    pub fn new(cpu: Cpu, tid: u32) -> Ctx { Ctx { cpu, frames: vec![], pend: Pend::None, locals: vec![0], exc: 0, tid, clear_tid: 0, sigmask: QUIET, altstack: (0, 0), started: false, name: String::new(), joinable: false, insns: 0, egl: 0, tail: 0, marks: vec![], again: false, sigpend: 0, sigs: Default::default(), oldmask: None, held: vec![], deputy: 0, of: 0, late: vec![], env: 0, due: None, trap: None, tied: false, hot: false, burst: 0, trace_ring: Default::default(), trace_watched: false, futex_addr: FutexGuard(0) } }
 }
 /// What is mapped from files: from, to, file, offset, protection, who has asked for it (realm.rs)
 pub type Map = (u64, u64, String, u64, i32, u16);
@@ -615,7 +630,11 @@ fn go(vm: &mut Vm, budget: u32, nudged: bool) -> NRes {
             if let Some(Stop::Svc | Stop::Hle(_)) = c.due.take() { c.cpu.pc -= 4; }
             super::signal::pending(vm, c);
         }
+        if c.futex_addr.0 != 0 { clear_futex_wait(c); }
+        let tracing = super::trace::enabled() || vm.trace & T_SVC != 0;
         if c.cpu.tid == 0 && c.tid != vm.main_tid { c.cpu.tid = c.tid; }
+        c.cpu.pid = if tracing || vm.t().realm != 0 { 0 } else { super::child::me(vm) };
+        c.cpu.futex_ok = !tracing && c.pend == Pend::None && p.aside.is_empty();
         let from = if told.on { ticks() } else { 0 };
         let (s, used) = if let Some(s) = c.due.take() { (s, 0) } else if crate::hands::many() {
             // somebody who calls us all the time never gets to the end of what he may compute
@@ -912,16 +931,77 @@ pub fn put(vm: &mut Vm, f: crate::vfs::Fd, n: usize) {
     vm.ext.files.set(n, f);
 }
 // ---- futexes ----
+/// Lock-free waiter counters so uncontended `FUTEX_WAKE` skips the `BIG` lock safely (Dekker ordering).
+static FUTEX_TOTAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static FUTEX_BUCKETS: [std::sync::atomic::AtomicU32; 1024] = [const { std::sync::atomic::AtomicU32::new(0) }; 1024];
+static FUTEX_FAST_WAKE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FUTEX_FAST_EAGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline(always)]
+fn futex_bucket(addr: u64) -> usize {
+    ((addr >> 2).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize & 1023
+}
+
+/// Returns true if any thread might currently be waiting on `addr`.
+#[inline(always)]
+pub(super) fn futex_has_waiters(addr: u64) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    std::sync::atomic::fence(SeqCst);
+    FUTEX_TOTAL.load(SeqCst) != 0 && FUTEX_BUCKETS[futex_bucket(addr)].load(SeqCst) != 0
+}
+
+#[inline(always)]
+pub(super) fn note_futex_fast_wake() {
+    FUTEX_FAST_WAKE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline(always)]
+pub(super) fn note_futex_fast_eagain() {
+    FUTEX_FAST_EAGAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns `(fast_wake_hits, fast_eagain_hits)` for diagnostics and unit tests.
+pub fn futex_fast_stats() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (FUTEX_FAST_WAKE.load(Relaxed), FUTEX_FAST_EAGAIN.load(Relaxed))
+}
+
+pub(crate) fn add_futex_wait(c: &mut Ctx, addr: u64) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if c.futex_addr.0 == addr && addr != 0 { return; }
+    clear_futex_wait(c);
+    if addr != 0 {
+        FUTEX_BUCKETS[futex_bucket(addr)].fetch_add(1, SeqCst);
+        FUTEX_TOTAL.fetch_add(1, SeqCst);
+        c.futex_addr.0 = addr;
+    }
+}
+
+pub(crate) fn clear_futex_wait(c: &mut Ctx) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let old = std::mem::replace(&mut c.futex_addr.0, 0);
+    if old != 0 {
+        FUTEX_BUCKETS[futex_bucket(old)].fetch_sub(1, SeqCst);
+        FUTEX_TOTAL.fetch_sub(1, SeqCst);
+    }
+}
+
 fn futex(vm: &mut Vm, c: &mut Ctx, a: &[u64; 6]) -> NRes {
     let (addr, op, val) = (a[0], a[1] as u32 & 0x7f, a[2] as u32);
     match op {
         0 | 9 => {
+            clear_futex_wait(c);
             match c.pend {
                 Pend::Futex(true) => return Ok(0),
                 Pend::Futex(false) => { if vm.t().wake_at == u64::MAX && vm.t().signaled { return Ok(0); } return Ok(-110i64 as u64); }
                 _ => {}
             }
-            if r32(addr) != val { return Ok(-11i64 as u64); }
+            // Register waiter BEFORE reading *addr (SeqCst) so a concurrent lock-free FUTEX_WAKE sees us
+            add_futex_wait(c, addr);
+            if r32(addr) != val {
+                clear_futex_wait(c);
+                return Ok(-11i64 as u64);
+            }
             let t = vm.t();
             t.signaled = false;
             t.wake_at = if a[3] == 0 { u64::MAX } else {
@@ -952,7 +1032,10 @@ fn futex(vm: &mut Vm, c: &mut Ctx, a: &[u64; 6]) -> NRes {
             if op == 4 && r32(addr) != a[5] as u32 { return Ok(-11i64 as u64); }
             let n = wake_futex(vm, addr, val);
             let mut k = 0;
-            for t in vm.threads.iter_mut().flatten() { if t.wait == Wait::Futex(addr) && k < a[3] as u32 { t.wait = Wait::Futex(a[4]); k += 1; } }
+            let mut moved = vec![];
+            for t in vm.threads.iter_mut().flatten() { if t.wait == Wait::Futex(addr) && k < a[3] as u32 { t.wait = Wait::Futex(a[4]); k += 1; moved.push(t.id); } }
+            let p = vm.proc();
+            for id in moved { if let Some(mc) = p.ctx.get_mut(&id) { add_futex_wait(mc, a[4]); } }
             Ok(n + if op == 4 { k as u64 } else { 0 })
         }
         6 | 7 | 8 | 13 => {
@@ -976,6 +1059,7 @@ fn futex(vm: &mut Vm, c: &mut Ctx, a: &[u64; 6]) -> NRes {
             let end = if a[3] == 0 { u64::MAX } else { let (ns, day) = (span(a[3]), vm.host.wall_ms() as u64 * 1_000_000); if op == 13 && a[1] & 256 == 0 || ns < day / 2 { ns } else { now + ns.saturating_sub(day) } };
             if now >= end { return Ok(-110i64 as u64); }
             vm.t().wake_at = end;
+            add_futex_wait(c, addr);
             Err(Trap::Block(Wait::Futex(addr)))
         }
         _ => Ok(ENOSYS as u64),
@@ -990,7 +1074,7 @@ pub fn wake_futex(vm: &mut Vm, addr: u64, n: u32) -> u64 {
     if in_ != 0 { vm.handed(in_); if ids.contains(&vm.main_tid) { vm.woke(vm.main_tid); } }
     crate::hands::woken(vm, out, in_ != 0);
     let p = vm.proc();
-    for i in ids { if let Some(c) = p.ctx.get_mut(&i) { if c.pend != Pend::None { c.pend = Pend::Futex(true); } } }
+    for i in ids { if let Some(c) = p.ctx.get_mut(&i) { clear_futex_wait(c); if c.pend != Pend::None { c.pend = Pend::Futex(true); } } }
     (k + super::child::wake(vm, addr, n - k)) as u64
 }
 /// Runs a thread that native code created: the body of tinydroid.Sys.nativeThread.

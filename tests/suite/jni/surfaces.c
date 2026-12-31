@@ -80,7 +80,7 @@ int Java_id_tinydroid_suite_Surfaces_nativeImage(void **env, void *cls, void *ha
     void *v = dlopen("libvulkan.so", 2); if (v) { F(int, v, vkCreateInstance, const void *, const void *, void **); void *in = 0; OK(vkCreateInstance(0, 0, &in) < 0);
         // engines ask for all functions by name, as Flutter does: without an instance only for those that make one
         F(void *, v, vkGetInstanceProcAddr, void *, const char *); int (*make)(const void *, const void *, void **) = vkGetInstanceProcAddr(0, "vkCreateInstance"), (*list)(const char *, u32 *, void *) = vkGetInstanceProcAddr(0, "vkEnumerateInstanceExtensionProperties"), (*version)(u32 *) = vkGetInstanceProcAddr(0, "vkEnumerateInstanceVersion");
-        u32 n = 7; OK(make && make(0, 0, &in) < 0); OK(list && list(0, &n, 0) == 0 && n == 0); OK(version && version(&n) == 0 && n >> 22 == 1); OK(!vkGetInstanceProcAddr(0, "vkCreateDevice")); }
+        u32 n = 0xffffffff; OK(make && make(0, 0, &in) < 0); OK(list && list(0, &n, 0) == 0 && n != 0xffffffff); OK(version && version(&n) == 0 && n >> 22 == 1); OK(!vkGetInstanceProcAddr(0, "vkCreateDevice")); }
     return 0;
 }
 

@@ -79,13 +79,42 @@ pub struct Cost { /* ns of work that helpers would have done, and that is in non
     /// Pictures that took the main thread longer than there was time for them, in microseconds from when it began (ledger.rs), and which one in `each`
     pub late: Vec<(u32, u32)>,
 }
+/// Optional `TINYDROID_FPS` override: `"native"` (follow monitor Hz in Game Mode) or numeric `10..=240`.
+#[derive(Clone, Copy)]
+enum FpsEnv { None, Native, Fixed(u32) }
+fn fps_env() -> FpsEnv {
+    static MODE: std::sync::OnceLock<FpsEnv> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let Ok(v) = std::env::var("TINYDROID_FPS") else { return FpsEnv::None };
+        let s = v.trim();
+        if s.eq_ignore_ascii_case("native") || s.eq_ignore_ascii_case("monitor") || s.eq_ignore_ascii_case("auto") {
+            FpsEnv::Native
+        } else if let Ok(n) = s.parse::<u32>() {
+            if n == 0 { FpsEnv::Native } else { FpsEnv::Fixed(n.clamp(10, 240)) }
+        } else {
+            FpsEnv::None
+        }
+    })
+}
+
 impl Pulse {
     /// Whatever moves, nobody has touched it for seconds: a sign that turns for ever, a picture that breathes
     pub fn alone(&self, now: u64) -> bool { self.hand == 0 || now > self.hand + 2_500_000_000 }
     /// Does something move, because somebody pushed it a moment ago or by itself, so that a pause would be seen? One picture that is late does not end it.
     /// Before the first touch nobody has pushed anything: an app that starts is not in a hurry.
     pub fn busy(&self, now: u64) -> bool { self.hand != 0 && now < self.hand + 2_500_000_000 || self.stir != 0 && now < self.stir + 1_000_000_000 }
-    pub fn set(&mut self, rate: u32, game: bool) { if (rate, game) != (self.rate, self.game) { *self = Pulse { rate: if rate == 0 { 0 } else { rate.clamp(10, 240) }, game, seen: self.seen.take(), cost: self.cost.take(), smooth: self.smooth, ..Default::default() }; } }
+    pub fn set(&mut self, rate: u32, game: bool) {
+        let eff = match fps_env() {
+            FpsEnv::None => rate,
+            FpsEnv::Native if game && (rate == 0 || rate == USUAL) => 0,
+            FpsEnv::Native => rate,
+            FpsEnv::Fixed(n) => n,
+        };
+        let eff = if eff == 0 { 0 } else { eff.clamp(10, 240) };
+        if (eff, game) != (self.rate, self.game) {
+            *self = Pulse { rate: eff, game, seen: self.seen.take(), cost: self.cost.take(), smooth: self.smooth, ..Default::default() };
+        }
+    }
     /// When the last picture was there
     pub fn shown(&self) -> u64 { self.last }
     /// Time between two beats, as it is now
@@ -147,6 +176,11 @@ impl Pulse {
 /// Every how many-th picture of a monitor that takes `fine` ns for each is best for so many a second (0: no wish)? A game gets what it wants or nothing.
 pub fn fit(fine: u64, hz: u32, game: bool) -> Option<u32> {
     let has = 1e9 / fine.max(1) as f64;
+    if game && hz == 0 {
+        // Dynamic Game Mode: lock onto the monitor's native refresh rate (60/90/120/144/165/240 Hz),
+        // dividing cleanly only above ~245 Hz (gives rounding headroom for 240 Hz integer ns periods).
+        return Some((has / 245.0).ceil().max(1.0) as u32);
+    }
     let wish = if hz == 0 { USUAL } else { hz } as f64;
     if game { let n = (has / wish).round(); return if n < 1. || (has / n / wish - 1.).abs() > 0.03 { None } else { Some(n as u32) }; }
     // too few are worse than too many

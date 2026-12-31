@@ -1,78 +1,78 @@
-# AGENTS.md — Aturan Pengembangan, Proteksi VM `libanogs.so`, & Git Sync
+# AGENTS.md: Development Rules, `libanogs.so` VM Protection, and Git Sync
 
-Dokumen ini adalah panduan wajib bagi semua AI agent dan kontributor yang bekerja di repository ini.
+This document is a mandatory guide for all AI agents and contributors working in this repository.
 
-> **Catatan penamaan:** Anti-cheat yang dimaksud dalam catatan repo adalah **`libanogs.so`** (serta companion **`libanort.so`**; sering disebut juga sebagai *agnos*/*libagnos* dalam diskusi). Seluruh aturan di bawah berlaku untuk `libanogs.so`, `libanort.so`, maupun anti-cheat lain yang memeriksa integritas runtime ARM64.
+> **Naming note:** The anti-cheat referenced in repository notes is **`libanogs.so`** (along with its companion **`libanort.so`**, also referred to as *agnos*/*libagnos* in discussions). All rules below apply to `libanogs.so`, `libanort.so`, and any other anti-cheat that inspects ARM64 runtime integrity.
 
 ---
 
-## 1. Prinsip Utama — Jangan Ubah Susunan VM / Lapisan Translasi & Sandbox
+## 1. Core Principle: Do Not Alter the VM Architecture, Translation Layer, or Sandbox
 
-Perubahan di repo ini (terutama dari commit `f5c68de` dan `25027eb`, terdokumentasi di [tahap.md](tahap.md) dan [docs/isolation-blueprint.md](docs/isolation-blueprint.md)) menjaga susunan VM ARM64 agar kompatibel dengan `libanogs.so` dan anti-cheat lainnya.
+Changes in this repository (especially from commits `f5c68de` and `25027eb`, documented in [tahap.md](tahap.md) and [docs/isolation-blueprint.md](docs/isolation-blueprint.md)) preserve the ARM64 VM architecture required for compatibility with `libanogs.so` and other anti-cheat systems.
 
-**DILARANG** menghapus, menonaktifkan, menyederhanakan, atau mengembalikan (*revert*) komponen berikut tanpa permintaan eksplisit dan persetujuan user:
+**DO NOT** remove, disable, simplify, or revert any of the following components without an explicit user request and approval:
 
-### 1.1 Integritas `libc.so` & Shadow Instruction Overlay (Kritis untuk `libanogs.so`)
-- `libanogs.so` membandingkan segmen `.text` `libc.so` di memori dengan file `/system/lib64/libc.so` di disk.
-- **Wajib dipertahankan:** shadow instruction overlay lock-free di:
+### 1.1 `libc.so` Integrity and Shadow Instruction Overlay (Critical for `libanogs.so`)
+- `libanogs.so` compares the in-memory `.text` segment of `libc.so` against `/system/lib64/libc.so` on disk.
+- **Must preserve:** the lock-free shadow instruction overlay in:
   - `core/src/a64/hle.rs` (`shadow()`, `shadow_slow()`, `install_shadow()`)
-  - `core/src/a64/cpu.rs` (fetch instruksi interpreter lewat overlay)
-  - `core/src/a64/jit/mod.rs` (fetch instruksi JIT lewat `super::hle::shadow(pc)`)
-- **Dilarang:** menimpa memori `.text` `libc.so` guest secara langsung (*in-place patching* `hlt #k; ret`).
+  - `core/src/a64/cpu.rs` (interpreter instruction fetch through the overlay)
+  - `core/src/a64/jit/mod.rs` (JIT instruction fetch through `super::hle::shadow(pc)`)
+- **Forbidden:** overwriting guest `libc.so` `.text` memory directly (in-place patching with `hlt #k; ret`).
 
-### 1.2 Virtualisasi `/proc`, VMA, Inode & Metadata File
-Wajib dipertahankan utuh di `core/src/a64/proc.rs`, `core/src/vfs.rs`, dan `host/src/unix/fs.rs`:
-- Pelacakan dan penggabungan (*coalescing*) **VMA anonim** di `vm.proc().maps` serta dukungan `prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME)` (`0x53564d41`).
-- Validasi akses `/proc/self/mem` & `process_vm_readv` terhadap rentang VMA (termasuk area anonim).
-- Kecocokan `st_ino` asli dan `st_dev = 0xfd00` (`fd:00`) antara `/proc/self/maps`, `stat_path()`, `stat_out`, dan `statx_out`.
-- Penanganan `numbered(&p)` sebelum `behind(&p)` di `stat_path()` agar `newfstatat("/proc/self/fd/N")` tidak gagal `-ENOENT`.
-- Penerapan izin segmen ELF `p_flags` (`PF_R`/`PF_W`/`PF_X`) lewat `protect_maps()` di `load_elf()` (agar kode `/system/bin/linker64` berizin `r-xp`, bukan `rw-p`).
-- Akurasi `proc_link()`: `/proc/self/fd/0..2` -> `/dev/null` (dan mapping `Zero`, `Random`, `Event`, `Timer`, `Ear`), `/proc/self/cwd`, `/proc/self/root`, dan tidak membocorkan string internal (mis. `tcp 0.0.0.0 ...`) sehingga FD socket tetap `socket:[ino]` dengan inode unik per socket.
-- Perhitungan dinamis `FDSize` (`fds.len().next_power_of_two().max(256)`).
-- Akurasi `/proc/self/status`, `/proc/self/comm`, `/proc/self/task/<tid>/*`, `/proc/self/cgroup`, `/proc/stat`, dan `/proc/cpuinfo` (sinkron dengan `MIDR_EL1` dan `GUEST_HWCAP`).
-- Sanitasi agar tidak ada path host Windows (`C:\`, `\\?\`) atau identitas x86_64 yang bocor ke guest.
+### 1.2 `/proc`, VMA, Inode, and File Metadata Virtualization
+Must be preserved intact in `core/src/a64/proc.rs`, `core/src/vfs.rs`, and `host/src/unix/fs.rs`:
+- Tracking and coalescing of **anonymous VMAs** in `vm.proc().maps` and support for `prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME)` (`0x53564d41`).
+- Validation of `/proc/self/mem` and `process_vm_readv` accesses against VMA ranges (including anonymous regions).
+- Matching real `st_ino` and `st_dev = 0xfd00` (`fd:00`) across `/proc/self/maps`, `stat_path()`, `stat_out`, and `statx_out`.
+- Handling `numbered(&p)` before `behind(&p)` in `stat_path()` so `newfstatat("/proc/self/fd/N")` does not fail with `-ENOENT`.
+- Applying ELF segment `p_flags` permissions (`PF_R`/`PF_W`/`PF_X`) via `protect_maps()` in `load_elf()` (so `/system/bin/linker64` code has `r-xp` permissions instead of `rw-p`).
+- `proc_link()` accuracy: `/proc/self/fd/0..2` -> `/dev/null` (plus `Zero`, `Random`, `Event`, `Timer`, `Ear` mappings), `/proc/self/cwd`, `/proc/self/root`, and no leaking of internal strings (such as `tcp 0.0.0.0 ...`), keeping socket FDs as `socket:[ino]` with a unique inode per socket.
+- Dynamic `FDSize` calculation (`fds.len().next_power_of_two().max(256)`).
+- Accuracy of `/proc/self/status`, `/proc/self/comm`, `/proc/self/task/<tid>/*`, `/proc/self/cgroup`, `/proc/stat`, and `/proc/cpuinfo` (synchronized with `MIDR_EL1` and `GUEST_HWCAP`).
+- Sanitization so no Windows host paths (`C:\`, `\\?\`) or x86_64 host identities leak to the guest.
 
-### 1.3 Profil Perangkat (`DeviceProfile`) & Penyelarasan Identitas ARM64
-Wajib dipertahankan di:
-- `core/src/profile.rs` (`DeviceProfile`, preset `mi11` & `pixel5`, override `device.prop`)
-- `core/src/machine.rs` (sintesis `/system/build.prop` & `/vendor/build.prop` ke `vm.ext.files.synth`, `sync_device_settings()` termasuk IME non-`tinydroid`)
-- `core/src/a64/cpu.rs` (`MIDR_EL1` sinkron dengan `DeviceProfile` dan `/proc/cpuinfo`)
-- `core/src/a64/gl.rs`, `core/src/gl/api.rs`, `core/src/gl/host.rs` (`eglQueryString` & `glGetString` mengikuti `DeviceProfile`, kecuali `TINYDROID_GL_PASSTHROUGH_STRINGS=1`)
+### 1.3 Device Profile (`DeviceProfile`) and ARM64 Identity Alignment
+Must be preserved in:
+- `core/src/profile.rs` (`DeviceProfile`, `mi11` and `pixel5` presets, `device.prop` overrides)
+- `core/src/machine.rs` (synthesis of `/system/build.prop` and `/vendor/build.prop` into `vm.ext.files.synth`, `sync_device_settings()` including non-`tinydroid` IME)
+- `core/src/a64/cpu.rs` (`MIDR_EL1` synchronized with `DeviceProfile` and `/proc/cpuinfo`)
+- `core/src/a64/gl.rs`, `core/src/gl/api.rs`, `core/src/gl/host.rs` (`eglQueryString` and `glGetString` follow `DeviceProfile`, unless `TINYDROID_GL_PASSTHROUGH_STRINGS=1`)
 - `core/src/natives/io.rs` (`Os.uname`), `core/src/adb/cmds.rs` (`uname`, `hostname`)
-- `host/src/main.rs` (opsi `--device-profile`, `--device-config`, env var)
+- `host/src/main.rs` (`--device-profile`, `--device-config`, and environment variable options)
 - `java/tinydroid/Settings.java`, `java/tinydroid/Egl.java`, `java/tinydroid/Misc.java`, `java/tinydroid/Small.java`
-- **Dilarang:** mengembalikan hardcode `"Tinydroid"` / `"tinydroid"` / `"TINYDROID"` / `"qemu."` / `emulator_arm64` / `test-keys` ke properti, `/proc/version`, `uname`, `Settings`, atau GL/EGL yang terbaca oleh guest.
+- **Forbidden:** reintroducing hardcoded `"Tinydroid"` / `"tinydroid"` / `"TINYDROID"` / `"qemu."` / `emulator_arm64` / `test-keys` strings into properties, `/proc/version`, `uname`, `Settings`, or GL/EGL strings visible to the guest.
 
 ### 1.4 Diagnostic Syscall Logger (`TINYDROID_TRACE_SYSCALL`)
-Wajib dipertahankan di `core/src/a64/trace.rs` dan integrasinya di `core/src/a64/proc.rs`, `core/src/a64/hle.rs`:
-- Mode `0` (off), `1` (ring buffer), `2` (live), `3` / `anogs` / `probe` (live terfilter untuk thread `libanogs.so` / `libanort.so` / direct syscall).
-- Dump ring buffer sebelum sinyal fatal tanpa memblokir atau menekan `SIGKILL`.
+Must be preserved in `core/src/a64/trace.rs` and its integrations in `core/src/a64/proc.rs` and `core/src/a64/hle.rs`:
+- Modes `0` (off), `1` (ring buffer), `2` (live), `3` / `anogs` / `probe` (filtered live mode for `libanogs.so` / `libanort.so` threads and direct syscalls).
+- Ring buffer dump before fatal signals without blocking or suppressing `SIGKILL`.
 
-### 1.5 Modul Sandbox & Lapisan Isolasi
-Wajib dipertahankan utuh (baik kode Rust maupun C++20):
+### 1.5 Sandbox Module and Isolation Layer
+Must be preserved intact (both Rust and C++20 code):
 - `host/src/sandbox.rs`
-- `host/build.rs` (bagian `build_sandbox_ffi()`) dan feature `sandbox-ffi` di `host/Cargo.toml`
-- `host/src/main.rs` (hook pemanggilan sandbox — selalu dijalankan **setelah** `one::claim()`, bukan sebelumnya, agar namespace sandbox tidak bentrok dengan pemeriksaan `real::not()` upstream)
-- Seluruh direktori `sandbox/` (`CMakeLists.txt`, `Makefile`, `include/td_isolation/*.hpp`, `include/td_isolation/c_api.h`, `src/*.cpp`, `tests/test_isolation.cpp`)
+- `host/build.rs` (`build_sandbox_ffi()`) and the `sandbox-ffi` feature in `host/Cargo.toml`
+- `host/src/main.rs` (sandbox invocation hook, always run **after** `one::claim()`, never before, so the sandbox namespace does not conflict with upstream's `real::not()` check)
+- The entire `sandbox/` directory (`CMakeLists.txt`, `Makefile`, `include/td_isolation/*.hpp`, `include/td_isolation/c_api.h`, `src/*.cpp`, `tests/test_isolation.cpp`)
 - `docs/isolation-blueprint.md`
 
-### 1.6 Lapisan Translasi ARM64-ke-x86_64
-Perubahan pada jalur translasi harus mempertahankan kompatibilitas anti-cheat dan konsistensi ABI:
+### 1.6 ARM64-to-x86_64 Translation Layer
+Changes in the translation path must preserve anti-cheat compatibility and ABI consistency:
 - `core/src/a64/child.rs`
 - `core/src/a64/cpu.rs`
 - `core/src/a64/hle.rs`
-- `core/src/a64/jit/` (terutama `mod.rs`, `gen.rs`, `vec.rs`)
+- `core/src/a64/jit/` (especially `mod.rs`, `gen.rs`, `vec.rs`)
 - `core/src/a64/proc.rs`
 - `core/src/hands.rs`
-- `core/src/lib.rs` (ekspor modul `profile`, `a64::trace`, dll.)
+- `core/src/lib.rs` (module exports for `profile`, `a64::trace`, etc.)
 
-> **Aturan emas:** Jangan pernah memodifikasi binary aplikasi/game atau memblokir/menghapus syscall `kill`/`SIGKILL`. Perbaikan kompatibilitas anti-cheat harus selalu dilakukan di tingkat fidelitas lingkungan VM/runtime.
+> **Golden rule:** Never modify application/game binaries or block/suppress `kill`/`SIGKILL` syscalls. Anti-cheat compatibility fixes must always be made at the VM/runtime fidelity level.
 
 ---
 
-## 2. Daftar File Terlindungi (Protected Paths)
+## 2. Protected Paths
 
-Saat melakukan review diff, merge, rebase, cherry-pick, atau git sync, beri perhatian ekstra jika commit masuk menyentuh salah satu path berikut:
+When reviewing diffs, merging, rebasing, cherry-picking, or running git sync, pay special attention if incoming commits touch any of the following paths:
 
 - `sandbox/**`
 - `host/src/sandbox.rs`
@@ -105,55 +105,55 @@ Saat melakukan review diff, merge, rebase, cherry-pick, atau git sync, beri perh
 
 ---
 
-## 3. Prosedur Wajib Saat `git sync` / `fetch` / `pull` / `merge` / `rebase` dan `push`
+## 3. Mandatory Procedure for `git sync` / `fetch` / `pull` / `merge` / `rebase` and `push`
 
-Setiap kali diminta melakukan sinkronisasi repository (`git pull`, `git fetch` + `merge`/`rebase`, sinkron dengan upstream) dan `git push`:
+Whenever asked to synchronize the repository (`git pull`, `git fetch` + `merge`/`rebase`, sync with upstream) and `git push`:
 
-### Langkah 1 — Inspeksi Sebelum Menggabungkan
-1. Pastikan working tree bersih atau ketahui semua perubahan lokal (`git status -sb`).
-2. Fetch remote tanpa langsung menimpa: `git fetch --all --prune`.
-3. Cek file mana saja yang berubah di commit masuk dan apakah menyentuh **Daftar File Terlindungi**:
+### Step 1: Inspect Before Merging
+1. Make sure the working tree is clean or account for all local changes (`git status -sb`).
+2. Fetch remotes without overwriting: `git fetch --all --prune`.
+3. Check which files changed in incoming commits and whether they touch any **Protected Paths**:
    ```powershell
-   git diff --stat HEAD..@{u}
+   git diff --stat HEAD..'@{u}'
    ```
-   (Ganti `@{u}` dengan branch remote/upstream yang disinkronkan.)
+   (Replace `@{u}` with the remote/upstream branch being synced.)
 
-### Langkah 2 — Resolve Konflik Secara Selektif (Bukan Timpa Massal)
-- **DILARANG** memakai `git checkout --theirs`, `git merge -X theirs`, atau force-overwrite pada file terlindungi.
-- **DILARANG** menghapus atau mengganti fungsi sandbox (`sandbox/`, `host/src/sandbox.rs`), lapisan translasi ARM64 (`core/src/a64/`), shadow overlay `libc.so`, virtualisasi `/proc`, `DeviceProfile`, maupun tracer `TINYDROID_TRACE_SYSCALL`.
-- Jika terjadi konflik di file terlindungi:
-  1. Baca konteks kedua sisi (`HEAD` vs incoming commit) secara lengkap.
-  2. Pertahankan struktur dan invarian VM/sandbox/translation layer dari repo ini.
-  3. Integrasikan hanya perubahan/perbaikan dari remote yang tidak merusak invarian di Bagian 1 (mis. optimasi JIT, perbaikan Vulkan/GL, bugfix Android framework).
-  4. Jika sebuah commit remote bertentangan langsung dengan susunan VM `libanogs.so` atau menghapus sandbox/translation layer, **hentikan dan tanyakan user** sebelum melanjutkan.
+### Step 2: Resolve Conflicts Selectively (No Bulk Overwrites)
+- **DO NOT** use `git checkout --theirs`, `git merge -X theirs`, or force-overwrite on protected files.
+- **DO NOT** remove or replace sandbox functionality (`sandbox/`, `host/src/sandbox.rs`), the ARM64 translation layer (`core/src/a64/`), the `libc.so` shadow overlay, `/proc` virtualization, `DeviceProfile`, or the `TINYDROID_TRACE_SYSCALL` tracer.
+- If conflicts occur in protected files:
+  1. Read the full context of both sides (`HEAD` vs. incoming commit).
+  2. Preserve the VM, sandbox, and translation-layer invariants of this repository.
+  3. Integrate only upstream/remote changes and fixes that do not violate the invariants in Section 1 (for example, JIT optimizations, Vulkan/GL fixes, or Android framework bugfixes).
+  4. If a remote commit directly conflicts with the `libanogs.so` VM architecture or removes the sandbox/translation layer, **stop and ask the user** before proceeding.
 
-### Langkah 3 — Audit Pasca-Merge Sebelum `git push`
-Sebelum commit final atau `git push`, wajib cek:
-1. Tidak ada file terlindungi yang terhapus atau dikosongkan (`git diff --diff-filter=D` dan inspeksi `git diff --stat`).
-2. Fitur-fitur kritis masih utuh:
-   - `hle::shadow` masih dipanggil di `core/src/a64/cpu.rs` dan `core/src/a64/jit/mod.rs`.
-   - `core/src/profile.rs`, `core/src/a64/trace.rs`, `host/src/sandbox.rs`, dan `sandbox/` masih ada dan terhubung (`mod profile`, `mod trace`, `sandbox-ffi`).
-   - Tidak ada kebocoran string `"Tinydroid"` / `"qemu."` baru di jalur identitas perangkat (`core/src/machine.rs`, `core/src/profile.rs`, `core/src/a64/proc.rs`, `core/src/gl/`).
-   - Tidak ada penekanan/pemblokiran `SIGKILL` yang disisipkan.
-3. Build dan unit test lulus:
+### Step 3: Post-Merge Audit Before `git push`
+Before making the final commit or running `git push`, verify all of the following:
+1. No protected file was deleted or emptied (`git diff --diff-filter=D` and inspect `git diff --stat`).
+2. Critical features remain intact:
+   - `hle::shadow` is still called in `core/src/a64/cpu.rs` and `core/src/a64/jit/mod.rs`.
+   - `core/src/profile.rs`, `core/src/a64/trace.rs`, `host/src/sandbox.rs`, and `sandbox/` still exist and remain wired up (`mod profile`, `mod trace`, `sandbox-ffi`).
+   - No new `"Tinydroid"` / `"qemu."` string leaks were introduced in device identity paths (`core/src/machine.rs`, `core/src/profile.rs`, `core/src/a64/proc.rs`, `core/src/gl/`).
+   - No `SIGKILL` suppression or blocking was added.
+3. Build and unit tests pass:
    ```powershell
    cargo build --profile quick -p tinydroid
    cargo test --profile quick -p tinydroid-core -p tinydroid
    ```
-   (Jika ada perubahan pada `sandbox/` atau `host/src/sandbox.rs` dan berada di Linux, verifikasi juga build `--features sandbox-ffi` dan test C++ di `sandbox/`.)
+   (On Windows, if `tinydroid-core` unit tests fail to link due to Unix-only `mmap`/`madvise`, run `cargo test --profile quick -p tinydroid -- --test-threads=1`. If `sandbox/` or `host/src/sandbox.rs` changed on Linux, also verify `--features sandbox-ffi` and the C++ tests in `sandbox/`.)
 
-### Langkah 4 — Push
-- Baru jalankan `git push` setelah seluruh audit dan build/test di Langkah 3 lolos.
-- Jangan gunakan `--force` / `--force-with-lease` tanpa persetujuan eksplisit user.
+### Step 4: Push
+- Run `git push` only after the full audit and build/test checks in Step 3 pass.
+- Never use `--force` or `--force-with-lease` without explicit user approval.
 
 ---
 
-## 4. Referensi Umum dari Upstream Tinydroid
+## 4. General Upstream Tinydroid References
 
-- [CONTRIBUTING.md](CONTRIBUTING.md): konvensi kode, cara berkontribusi, dan aturan umum upstream.
-- [docs/README.md](docs/README.md) & [docs/architecture.md](docs/architecture.md#where-things-are): navigasi dokumentasi dan letak file.
-- `make help`: daftar perintah build dan test.
-- [website/AGENTS.md](website/AGENTS.md): aturan tambahan untuk direktori `website/`.
-- Satu komputer menjalankan satu instance Tinydroid; jangan men-disable atau mem-bypass mekanisme `one::claim()`.
-- `tools/dev/setup.sh` meminta persetujuan lisensi Android SDK; menerima lisensi (termasuk `-y`) adalah keputusan user.
-- Selalu laporkan apa yang sudah dijalankan dan apa yang belum dijalankan.
+- [CONTRIBUTING.md](CONTRIBUTING.md): code conventions, contribution workflow, and general upstream rules.
+- [docs/README.md](docs/README.md) and [docs/architecture.md](docs/architecture.md#where-things-are): documentation index and file locations.
+- `make help`: list of build and test commands.
+- [website/AGENTS.md](website/AGENTS.md): additional rules for the `website/` directory.
+- One computer runs one Tinydroid instance; do not disable or bypass `one::claim()`.
+- `tools/dev/setup.sh` prompts for Android SDK license acceptance; accepting the license (including `-y`) is always the user's decision.
+- Always report what was run and what was not run.

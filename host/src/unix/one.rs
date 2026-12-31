@@ -84,12 +84,24 @@ pub fn whose() -> Option<i32> {
 /// Has the device started this process, with this same program? Or has a program of an app that it has started: those may start others, too, and all of them up to the device are this
 /// same program.
 pub fn child() -> bool {
-    let file = |p: &str| std::fs::metadata(format!("/proc/{p}/exe")).map(|m| (m.dev(), m.ino())).ok();
+    let file = |p: &str| std::fs::metadata(format!("/proc/{p}/exe")).map(|m| (m.dev(), m.ino()));
     // (behind its name, in which anything may stand)
     let parent = |p: i32| std::fs::read_to_string(format!("/proc/{p}/stat")).ok()?.rsplit_once(") ")?.1.split(' ').nth(1)?.parse::<i32>().ok();
-    let Some(me) = file("self") else { return false };
-    let up: Vec<i32> = std::iter::successors(Some(std::os::unix::process::parent_id() as i32), |p| parent(*p)).take_while(|p| file(&p.to_string()) == Some(me)).collect();
-    !up.is_empty() && whose().is_some_and(|p| up.contains(&p))
+    let Ok(me) = file("self") else { return false };
+    let Some(owner) = whose() else { return false };
+    let my_uid = unsafe { libc::getuid() };
+    let same_prog = |p: i32| match file(&p.to_string()) {
+        Ok(id) => id == me,
+        // Linux PR_SET_DUMPABLE(0) (sandbox::enter_default / enter) blocks non-root stat of /proc/<pid>/exe
+        // even for child processes of the same user. Verify UID and either lock-holder PID or --program cmdline.
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let same_uid = std::fs::metadata(format!("/proc/{p}/stat")).map_or(false, |m| m.uid() == my_uid);
+            same_uid && (p == owner || std::fs::read(format!("/proc/{p}/cmdline")).map_or(false, |b| b.split(|&c| c == 0).any(|a| a == b"--program")))
+        }
+        Err(_) => false,
+    };
+    let up: Vec<i32> = std::iter::successors(Some(std::os::unix::process::parent_id() as i32), |p| (*p > 1).then(|| parent(*p)).flatten()).take_while(|p| same_prog(*p)).collect();
+    !up.is_empty() && up.contains(&owner)
 }
 
 #[cfg(test)]

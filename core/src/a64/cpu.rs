@@ -57,8 +57,12 @@ pub struct Cpu {
     pub site: u64,
     /// thread id for fast lockless gettid (0 = ask kernel, e.g. main thread)
     pub tid: u32,
+    /// process id for fast lockless getpid (0 = ask kernel)
+    pub pid: u32,
     /// consecutive lockless sched_yield bursts on worker hands
     pub yields: u8,
+    /// true when lockless futex fast-paths (EAGAIN wait / zero-waiter wake) are safe
+    pub futex_ok: bool,
     /// 16-byte vector spill slot for JIT `Gen::lend` (kept off x86 RSP so hardware CALL/RET stack is never clobbered)
     pub scratch: [u64; 2],
 }
@@ -72,7 +76,7 @@ pub fn leaf(n: u16) -> Option<Leaf> { unsafe { let l = LEAVES; l.get(n as usize)
 pub static mut CLOCK: Option<&'static dyn Fn() -> u64> = None;
 /// The same since 1970
 pub static mut WALL: Option<&'static dyn Fn() -> u64> = None;
-impl Default for Cpu { fn default() -> Cpu { Cpu { x: [0; 32], sp: 0, pc: 0, v: [[0; 2]; 32], n: false, z: false, c: false, vf: false, tpidr: 0, fpcr: 0, fpsr: 0, excl: 0, seen: [0; 2], fence: 0, stop: None, now: 0, fetch: false, jf: 0, left: 0, tab: 0, mask: 0, base: 0, near: 0, mx: 0, mx0: 0, busy: 0, counts: 0, cmask: 0, careful: false, blocks: 0, halt: false, land: 0, floor: 0, site: 0, tid: 0, yields: 0, scratch: [0; 2] } } }
+impl Default for Cpu { fn default() -> Cpu { Cpu { x: [0; 32], sp: 0, pc: 0, v: [[0; 2]; 32], n: false, z: false, c: false, vf: false, tpidr: 0, fpcr: 0, fpsr: 0, excl: 0, seen: [0; 2], fence: 0, stop: None, now: 0, fetch: false, jf: 0, left: 0, tab: 0, mask: 0, base: 0, near: 0, mx: 0, mx0: 0, busy: 0, counts: 0, cmask: 0, careful: false, blocks: 0, halt: false, land: 0, floor: 0, site: 0, tid: 0, pid: 0, yields: 0, futex_ok: false, scratch: [0; 2] } } }
 
 #[inline(always)] pub fn bits(i: u32, hi: u32, lo: u32) -> u32 { i >> lo & ((1u32 << (hi - lo + 1)) - 1) }
 #[inline(always)] pub fn rd(i: u32) -> usize { (i & 31) as usize }
@@ -317,6 +321,24 @@ fn exc(c: &mut Cpu, i: u32) {
         if c.x[8] == 113 && clock(c) { return; }
         if c.x[8] == 169 && timeofday(c) { return; }
         if c.x[8] == 178 && c.tid != 0 { c.x[0] = c.tid as u64; return; }
+        if c.x[8] == 172 && c.pid != 0 { c.x[0] = c.pid as u64; return; }
+        if c.x[8] == 98 && c.futex_ok {
+            let op = c.x[1] as u32 & 0x7f;
+            let addr = c.x[0];
+            if matches!(op, 1 | 10) && !super::proc::futex_has_waiters(addr) {
+                super::proc::note_futex_fast_wake();
+                c.x[0] = 0;
+                return;
+            }
+            if matches!(op, 0 | 9) && addr & 3 == 0 && c.plain(addr) {
+                let cur = c.ld::<u32>(addr);
+                if c.stop.is_none() && cur != c.x[2] as u32 {
+                    super::proc::note_futex_fast_eagain();
+                    c.x[0] = -11i64 as u64;
+                    return;
+                }
+            }
+        }
         #[cfg(target_arch = "x86_64")]
         if c.x[8] == 124 && c.tid != 0 && c.yields < 32 && crate::hands::many() && super::jit::me() != 0 {
             c.yields += 1;

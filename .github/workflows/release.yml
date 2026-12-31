@@ -23,7 +23,14 @@ jobs:
         run: |
           tag=v$(sed -n 's/^version = "\(.*\)"/\1/p' host/Cargo.toml | head -1)
           [ "$GITHUB_REF_TYPE" != tag ] || [ "$GITHUB_REF_NAME" = "$tag" ] || { echo "The tag has to be the version in host/Cargo.toml, $tag."; exit 1; }
-          ! gh release view "$tag" > /dev/null 2>&1 || { echo "There is a release $tag already."; exit 1; }
+          if gh release view "$tag" --json isDraft > /dev/null 2>&1; then
+            if [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" = "true" ]; then
+              echo "Removing stale draft release $tag before rebuilding..."
+              gh release delete "$tag" --yes
+            else
+              echo "There is a published release $tag already."; exit 1
+            fi
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"; echo "TAG=$tag" >> "$GITHUB_ENV"
       - run: sudo apt-get update -q && sudo apt-get install -yq clang lld openjdk-17-jdk-headless e2fsprogs zip
       - run: rustup target add x86_64-pc-windows-gnu && pip install --quiet --require-hashes -r tools/dev/zig.txt

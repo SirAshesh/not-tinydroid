@@ -432,8 +432,13 @@ fn chosen(data: &str, line: &str) -> bool { disk::text(format!("{data}/data/syst
 /// <n>!: whenever it computes at all, and never for longer; <n>+: from the first time on for good; 1: never.
 fn stress(m: &mut Machine, data: &str) {
     use tinydroid_core::hands::{allow, When};
-    // the others take processors that somebody else may want: not all of them. A clock that only goes while this process works would not know what to say
-    let n = if skipped() != 0 || chosen(data, "cores=1") { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()).min(8) };
+    // Adapt worker hand count to physical core count so we don't oversubscribe against GPU drivers & Windows DWM
+    let n = if skipped() != 0 || chosen(data, "cores=1") {
+        1
+    } else {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        if cpus >= 16 { 8 } else if cpus >= 10 { 6 } else if cpus >= 6 { 4 } else { cpus.saturating_sub(1).max(1) }
+    };
     let (n, w) = match std::env::var("TINYDROID_HANDS") { Ok(v) => (v.trim_end_matches(['!', '+']).parse().unwrap_or(n), if v.ends_with('!') { When::Chance } else if v.ends_with('+') { When::Always } else { When::Needed }), Err(_) => (n, When::Needed) };
     allow(n, w);
     if n > 1 { cold::aside(); }
@@ -914,6 +919,11 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
                 }
             }
             "jit" => println!("{:7.3} {}{}\n{}", t0.elapsed().as_secs_f64(), tinydroid_core::a64::jit::report(), tinydroid_core::hands::report(&m.vm).map_or(String::new(), |s| format!("\n  {s}")), { #[cfg(target_arch = "x86_64")] println!("{}", tinydroid_core::dj::report(&m.vm)); tinydroid_core::a64::proc::tally(&mut m.vm) }),
+            "perf" => match w.get(1).copied() {
+                Some("on") => { tinydroid_core::perf::reset(); tinydroid_core::perf::set(true, None, None); println!("{:7.3} perf: on", t0.elapsed().as_secs_f64()); }
+                Some("off") => { println!("{:7.3} {}", t0.elapsed().as_secs_f64(), tinydroid_core::perf::snapshot().format_line()); tinydroid_core::perf::set(false, None, None); }
+                _ => println!("{:7.3} {}", t0.elapsed().as_secs_f64(), tinydroid_core::perf::snapshot().format_line()),
+            },
             #[cfg(unix)]
             "maps" => os::maps(),
             #[cfg(windows)]
@@ -1002,8 +1012,21 @@ fn window_first(o: &mut Opt) -> Result<(), String> {
     os::guard();
     if o.quiet == 4 { o.quiet = 5; }
     if o.cfg.net { o.cfg.net = disk::text(format!("{d}\\network")).map_or(true, |s| s.trim() != "0"); }
-    if !std::env::args().any(|a| a == "--size" || a == "--tv") { let (x, y, z) = w::fit(); o.cfg.w = x; o.cfg.h = y; if !std::env::args().any(|a| a == "--dpi") { o.cfg.dpi = z; } }
-    if let Some((x, y, z)) = sharp(o, &d) { o.cfg.w = x; o.cfg.h = y; o.cfg.dpi = z; }
+    let mut user_screen = false;
+    if !std::env::args().any(|a| a == "--size" || a == "--tv") {
+        let (x, y, z) = if let Some(saved) = os::screen_ui::load_saved(&d) {
+            user_screen = true;
+            saved
+        } else {
+            w::fit()
+        };
+        o.cfg.w = x;
+        o.cfg.h = y;
+        if !std::env::args().any(|a| a == "--dpi") { o.cfg.dpi = z; }
+    }
+    if !user_screen {
+        if let Some((x, y, z)) = sharp(o, &d) { o.cfg.w = x; o.cfg.h = y; o.cfg.dpi = z; }
+    }
     w::open(o.cfg.w, o.cfg.h, o.cfg.net);
     w::dots(o.cfg.dpi);
     Ok(())
@@ -1097,6 +1120,31 @@ fn window(o: Opt, mut m: Machine, guest: String, t0: std::time::Instant, sound: 
                 Ask::Install(p) => go(&p, &mut m, &mut adb),
                 Ask::Link(u) => link::arrived(&mut m, &o.data, &u),
                 Ask::Say(t) => { tinydroid_core::fw::sysui::toast(&mut m.vm, &t, 5000); }
+                Ask::Controls => {
+                    if let Err(msg) = os::keymap::toggle(&o.data, m.package()) {
+                        tinydroid_core::fw::sysui::toast(&mut m.vm, &msg, 5000);
+                    }
+                }
+                Ask::KeymapReload(edit) => m.reload_keymap(edit),
+                Ask::Screen(spec) => {
+                    let dir = std::env::var("TINYDROID_DATA").unwrap_or_else(|_| o.data.clone());
+                    let _ = os::screen_ui::save(&dir, spec);
+                    std::env::set_var("TINYDROID_RESIZE", "1");
+                    // Strip explicit CLI --size/--dpi/--tv on handover so the UI choice takes effect immediately
+                    let from = w::ms();
+                    tinydroid_core::hands::halt();
+                    let mut v = vec!["--open".to_string(), guest.clone(), "--age".into(), t0.elapsed().as_secs_f64().to_string()];
+                    let mut it = same().into_iter();
+                    while let Some(x) = it.next() {
+                        if x == "--size" || x == "--dpi" { let _ = it.next(); }
+                        else if x != "--tv" { v.push(x); }
+                    }
+                    if let Some(a) = &mut adb { a.finish(&mut m); v.push("--adb-fds".into()); v.push(a.keep()); }
+                    leave(&mut m);
+                    tally::next(&mut m, apk(&guest));
+                    std::env::set_var("TINYDROID_LEFT", format!("{from} {}", w::ms()));
+                    w::next(&v);
+                }
                 Ask::Fps(n) => m.fps(n),
                 Ask::Turn => m.turn(""),
                 Ask::Meter => m.tell("Ltinydroid/Prefs;", "meter(Ljava/lang/String;)V", ""),
@@ -1118,6 +1166,7 @@ fn window(o: Opt, mut m: Machine, guest: String, t0: std::time::Instant, sound: 
         if close.is_some_and(|c| { let t = c.elapsed().as_millis(); t > 2500 || t > 250 && d > 80_000_000 }) { end(&mut m); }
         if m.vm.exit_code.is_some() { if close.is_some() { end(&mut m); } go("", &mut m, &mut adb); }
         w::pump(&mut m);
+        os::keymap::set_context(&o.data, m.package());
         { let mut s = sound.borrow_mut(); if !s.pcm.is_empty() { os::sound::play(&s.pcm); s.pcm.clear(); } }
         let now = std::time::Instant::now();
         if now >= next && w::shown() && w::playing() && tinydroid_core::gl::host::who().is_some() {
@@ -1215,6 +1264,30 @@ mod compat_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn perf_frame_metrics_and_spike_tagger() {
+        use tinydroid_core::perf::{self, Source};
+        perf::set(true, Some(60_000), Some(25));
+        perf::reset();
+        for _ in 0..98 {
+            assert!(perf::frame_with_us(16_000, false).is_none());
+        }
+        perf::add(Source::Astc, 22_500_000);
+        let s1 = perf::frame_with_us(34_000, false).expect("34ms must tag spike");
+        assert!(s1.contains("top=astc"), "got: {s1}");
+        perf::add(Source::FaultQuiet, 43_000_000);
+        let s2 = perf::frame_with_us(55_000, false).expect("55ms must tag spike");
+        assert!(s2.contains("top=fault/quiet"), "got: {s2}");
+        let sum = perf::snapshot();
+        assert_eq!(sum.frames, 100);
+        assert_eq!(sum.spikes_25ms, 2);
+        assert_eq!(sum.spikes_33ms, 2);
+        assert_eq!(sum.spikes_50ms, 1);
+        assert!(sum.avg_fps > 58.0 && sum.avg_fps < 61.5);
+        assert!(sum.low_1pct_fps > 17.5 && sum.low_1pct_fps < 19.0);
+        perf::set(false, None, None);
+    }
+
     #[test]
     fn protected_by_google_play() {
         assert!(super::guarded("java.lang.InternalError: native code stopped: SIGSEGV at 0x724e5ccbad391dc, pc libpairipcore.so+0x42c2c at com.pairip.VMRunner.invoke(VMRunner.java:69)"));

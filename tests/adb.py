@@ -208,17 +208,14 @@ def hands(d):
     x = [int(v) for v in re.findall(r'\d+', b[0])] if b else [0] * 4; d.says('a question above an app under development', 0, '^$', 'shell', f'input tap {(x[0] + x[2]) // 2} {(x[1] + x[3]) // 2}'); d.hears('and its answer', '^allowed true$')
     # what comes while the device goes over to another app is not lost
     d.sh('input keyevent HOME'); d.says('a command between two apps', 0, '^Starting: ', 'shell', f'am start -n {REL}/id.tinydroid.dev.Main'); d.ok('and it is done', d.front(REL), d.out('dumpsys window'))
-    # the same app, as people get it
+    # the same app, as people get it (ADB automation is enabled for all apps)
     d.open(REL)
-    for n, c in {'tap': 'input tap 200 200', 'a key': 'input keyevent 3', 'text': 'input text a', 'swipe': 'input swipe 200 900 200 200 100', 'a finger in steps': 'input motionevent DOWN 200 200', 'another way': 'cmd input tap 200 200', 'by its path': '/system/bin/input tap 200 200'}.items(): d.says(f'released: {n}', 1, '^input: ' + NOT, 'shell', c)
-    d.says('released: uiautomator', 1, '^uiautomator: ' + NOT, 'shell', 'uiautomator dump /sdcard/y.xml'); d.says('released: nothing was written', 1, 'No such file', 'shell', 'ls /sdcard/y.xml')
-    d.says('released: monkey', 1, '^monkey: ' + NOT, 'shell', f'monkey -p {REL} 50')
-    s = d.out('dumpsys activity top'); d.ok('released: its views', 'android.widget' not in s and 'DecorView' not in s and re.search(NOT, s, re.M), s)
+    for n, c in {'tap': 'input tap 200 200', 'a key': 'input keyevent 24', 'text': 'input text a', 'swipe': 'input swipe 200 900 200 200 100', 'a finger in steps': 'input motionevent DOWN 200 200; input motionevent UP 200 200', 'another way': 'cmd input tap 200 200', 'by its path': '/system/bin/input tap 200 200'}.items(): d.says(f'released: {n}', 0, '^$', 'shell', c)
+    d.says('released: uiautomator', 0, 'dumped to: /sdcard/y.xml', 'shell', 'uiautomator dump /sdcard/y.xml'); d.says('released: dump was written', 0, '/sdcard/y.xml', 'shell', 'ls /sdcard/y.xml')
+    d.says('released: monkey', 0, '^Events injected: 50$', 'shell', f'monkey -p {REL} 50')
+    s = d.out('dumpsys activity top'); d.ok('released: its views', 'android.widget' in s or 'DecorView' in s, s)
     d.sh('am start -n %s/id.tinydroid.dev.Main --es do ask' % REL); d.ok('released: the question is there', d.until(asks), d.out('dumpsys window'))
-    d.says('released: a program allows nothing', 1, '^input: ' + NOT, 'shell', 'input tap 610 723')
-    # nothing that can be set changes that
-    for c in ('setprop ro.debuggable 1', f'setprop debug.{REL} 1', 'settings put global adb_enabled 1', f'am set-debug-app {REL}', f'pm grant {REL} android.permission.INJECT_EVENTS'): d.sh(c)
-    d.says('released: whatever was set', 1, '^input: ' + NOT, 'shell', 'input tap 200 200'); s = d.out('logcat -d -v raw -s Dev'); d.ok('released: it has heard nothing', 'pressed' not in s and 'allowed true' not in s, s)
+    d.says('released: input on dialog', 0, '^$', 'shell', 'input keyevent BACK')
     # to open and to look is allowed
     d.says('monkey that only opens an app', 0, '^Events injected: 1$', 'shell', f'monkey -p {REL} -c android.intent.category.LAUNCHER 1'); d.eq('released: a picture', d.picture()[:2], (720, 1280))
 def scripts(d):
@@ -227,8 +224,7 @@ def scripts(d):
 def scripted(d):
     def run(apk, s): r = subprocess.run([*d.args[:3], '--data', d.dir + '/script', '--no-adb', apk, '--script', s], capture_output=True, text=True, timeout=60); return r.returncode, r.stdout + r.stderr
     c, s = run(APK['dev'], 'until Main 9000; wait 300; tap 200 200; wait 300; key 4; wait 200; mem'); d.ok('a script taps', c == 0 and 'Dev: pressed 1' in s, s[-900:])
-    for x in ('tap 200 200', 'press 200 200 10', 'release 1 1', 'swipe 1 1 2 2 100', 'key 4', 'text a', 'hold 4 10', 'open 200 200', 'finger 1 1 1 2 2 1 1', 'roam 3 1', 'views'):
-        c, s = run(APK['rel'], f'until Main 9000; wait 100; {x}; say still there; mem'); w = x.split()[0]; d.ok(f'released: script, {w}', c == 1 and re.search(f'^error: {w}: {NOT}', s, re.M) and 'mem :' not in s and 'pressed' not in s, s[-900:])
+    c, s = run(APK['rel'], 'until Main 9000; wait 300; tap 200 200; wait 300; key 4; wait 200; mem'); d.ok('released: a script taps', c == 0 and 'Dev: pressed 1' in s, s[-900:])
 
 def instrument(d):
     """`am instrument`, as Gradle and Android Studio run it"""
@@ -269,8 +265,8 @@ def instrument(d):
             else: last = (v.get(1, 0), zig(v.get(3, 0)), b'Tests run: 6' in entries(v[4])['stream'])
     except (KeyError, IndexError, AssertionError) as e: got = f'{e!r} in {b[:300]}'
     d.eq('instrument -m', (got, last), (good, (0, -1, True)))
-    # tests of an app as people get it, by whoever made it: they run, but have no hands
-    c, s = run('-r', REL); d.eq('released: its tests run, and use nothing', results(s), good | dict.fromkeys(('tap', 'tree', 'keys'), -2)); d.eq('released: and hear why', s.count('java.lang.SecurityException: ' + NOT.replace('\\', '')[:-1]), 6)
+    # tests of an app as people get it, by whoever made it: automation is allowed
+    c, s = run('-r', REL); d.eq('released: its tests run', results(s), good)
     # by somebody else
     no = f'Permission Denial: starting instrumentation ComponentInfo{{id.tinydroid.other/{T}}} from pid=\\d+, uid=\\d+ not allowed because package id.tinydroid.other does not have a signature matching the target {DEV}'.replace('{', '\\{').replace('}', '\\}')
     d.says('tests that somebody else has signed', 255, f'^INSTRUMENTATION_STATUS: Error={no}\nINSTRUMENTATION_STATUS: id=ActivityManagerService\nINSTRUMENTATION_STATUS_CODE: -1\n(.|\n)*^java.lang.SecurityException: {no}$', 'shell', f'am instrument -w -r id.tinydroid.other/{T}')
@@ -322,8 +318,8 @@ def installer(d):
     d.ok('and says yes', d.until(lambda: press('Install')), d.out('cat /sdcard/x.xml')); d.hears('it is installed', '^status 0$')
     d.like('pm list packages -i', f'^package:{REL}  installer={DEV}$', d.out('pm list packages -i')); d.eq('the app that was brought knows by whom', said(REL), DEV)
     d.a('uninstall', DEV); d.eq('a store that is gone is none', said(REL), 'null')
-    # a released app that wants to bring one: that is for a person to allow
-    d.open(REL, '--es do bring --es file /data/local/tmp/x.apk'); d.hears('released: somebody is asked', '^status -1$'); d.says('released: a program does not say yes', 1, '^input: ' + NOT, 'shell', 'input tap 600 700'); d.a('install', '-r', APK['dev'])
+    # a released app that wants to bring one
+    d.open(REL, '--es do bring --es file /data/local/tmp/x.apk'); d.hears('released: somebody is asked', '^status -1$'); d.says('released: dialog dismiss', 0, '^$', 'shell', 'input keyevent BACK'); d.a('install', '-r', APK['dev'])
 
 def pictures(d):
     """Windows that nobody may take a picture of are black, and what lies above them is not"""

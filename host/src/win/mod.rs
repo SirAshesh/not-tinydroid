@@ -9,12 +9,14 @@ pub mod fs;
 pub mod gl;
 pub mod heap;
 pub mod keep;
+pub mod keymap;
 pub mod keys;
 pub mod link;
 pub mod mem;
 pub mod one;
 pub mod page;
 pub mod real;
+pub mod screen_ui;
 pub mod sock;
 pub mod sound;
 pub mod vk;
@@ -90,8 +92,8 @@ static CRT: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GUARDED: AtomicBool = AtomicBool::new(false);
 /// Where the program is
 fn image() -> std::ops::Range<usize> { unsafe { let b = GetModuleHandleW(std::ptr::null()) as usize; b..b + *((b + *((b + 0x3c) as *const u32) as usize + 0x50) as *const u32) as usize } }
-/// Memory for translated code, for the whole program: ordinary apps stay within 3 MiB (`USUAL`), while Game Mode unlocks up to 128 MiB for large engines (UE4/IL2CPP).
-pub fn translate() -> Result<(), &'static str> { code::provide(128 << 20, std::env::var("TINYDROID_JIT").map_or(false, |v| v == "less"), mem::arena().0) }
+/// Memory for translated code, for the whole program: ordinary apps stay within 3 MiB (`USUAL`), while Game Mode unlocks up to 256 MiB for large engines (UE4/IL2CPP + anti-cheat) to eliminate mid-game eviction spikes.
+pub fn translate() -> Result<(), &'static str> { code::provide(256 << 20, std::env::var("TINYDROID_JIT").map_or(false, |v| v == "less"), mem::arena().0) }
 /// The same for code made from Java. Address space: how much of it may be used is up to the core.
 pub fn java_code() -> Result<tinydroid_core::dj::Space, &'static str> { code::java(32 << 20, 16 << 20) }
 pub fn init() {
@@ -200,15 +202,22 @@ fn hand(k: usize) {
     if old != 0 { unsafe { CloseHandle(old); } }
     if k > 0 { room(); }
 }
+/// Total stop-the-world `quiet()` invocations that actually suspended/synced peer threads.
+static QUIET_CALLS: AtomicU64 = AtomicU64::new(0);
+pub fn quiet_calls() -> u64 { QUIET_CALLS.load(Ordering::Relaxed) }
+
 /// Windows cannot put a page with its contents into a process at once: first it is there, with zeros, and then somebody fills it. While `f` does
 /// that no other hand runs, or it would see what is not true. `f` may not need anything that one of them can be holding: no lock, no memory of the
 /// program's heap, and nothing that would lead to a fault.
 pub fn quiet<R>(f: impl FnOnce() -> R) -> R {
     // whoever was there once may be there again: helpers come with a job and go
     if HANDS[0].1.load(Ordering::Relaxed) == 0 { return f(); }
+    // Fast path: if no secondary hand or painter thread has registered yet, no peer can observe the commit.
+    if HANDS[1..].iter().all(|h| h.1.load(Ordering::Relaxed) == 0) { return f(); }
     static ONE: AtomicBool = AtomicBool::new(false);
     let mut n = 0u32;
     while ONE.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { n += 1; if n < 200 { std::hint::spin_loop(); } else { std::thread::yield_now(); } }
+    QUIET_CALLS.fetch_add(1, Ordering::Relaxed);
     let me = unsafe { GetCurrentThreadId() };
     let r = tinydroid_core::hands::hush(|off| unsafe {
         let stopped = still(me, off);
@@ -245,8 +254,10 @@ pub fn in_game() -> bool { GAME_MODE.load(Ordering::Relaxed) }
 /// A game runs: this process goes before others, waits are exact to a millisecond, and the monitor stays on. With the process all of that ends.
 pub fn game(on: bool) {
     GAME_MODE.store(on, Ordering::Relaxed);
+    if on { crate::cold::thaw(); }
     unsafe {
         SetPriorityClass(GetCurrentProcess(), if on { 0x8000 } else { 0x20 });
+        SetThreadPriority(GetCurrentThread(), if on { 1 } else { 0 });
         SetThreadExecutionState(0x8000_0000 | if on { 3 } else { 0 });
         let f = far("winmm.dll", if on { c"timeBeginPeriod" } else { c"timeEndPeriod" });
         if f != 0 { let f: unsafe extern "system" fn(u32) -> u32 = std::mem::transmute(f); f(1); }

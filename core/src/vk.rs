@@ -6,7 +6,7 @@ use crate::vm::Vm;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Host Vulkan loader (vulkan-1.dll on Windows, libvulkan.so.1 on Linux).
@@ -295,6 +295,15 @@ struct VkFenceCreateInfo { s_type: u32, p_next: *const c_void, flags: u32 }
 #[repr(C)] #[derive(Clone, Copy)]
 struct VkQueueFamilyProperties { flags: u32, count: u32, timestamp_bits: u32, min_granularity: [u32; 3] }
 
+#[repr(C)] #[derive(Clone, Copy)]
+struct VkPipelineCacheCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    initial_data_size: usize,
+    p_initial_data: *const c_void,
+}
+
 #[repr(C)]
 struct VkBaseIn { s_type: u32, p_next: *const VkBaseIn }
 
@@ -361,6 +370,12 @@ struct DevFns {
     acquire_next_image: Option<vk_fn!((u64, u64, u64, u64, u64, *mut u32) -> i32)>,
     acquire_next_image2: Option<vk_fn!((u64, *const VkAcquireNextImageInfoKHR, *mut u32) -> i32)>,
     queue_present: Option<vk_fn!((u64, *const VkPresentInfoKHR) -> i32)>,
+    // Optional persistent disk pipeline cache & PSO creation functions
+    create_pipeline_cache: Option<vk_fn!((u64, *const VkPipelineCacheCreateInfo, *const c_void, *mut u64) -> i32)>,
+    destroy_pipeline_cache: Option<vk_fn!((u64, u64, *const c_void) -> ())>,
+    get_pipeline_cache_data: Option<vk_fn!((u64, u64, *mut usize, *mut u8) -> i32)>,
+    create_graphics_pipelines: Option<vk_fn!((u64, u64, u32, *const c_void, *const c_void, *mut u64) -> i32)>,
+    create_compute_pipelines: Option<vk_fn!((u64, u64, u32, *const c_void, *const c_void, *mut u64) -> i32)>,
 }
 
 // ---- Tracked WSI and loader state ----
@@ -417,6 +432,9 @@ struct Dev {
     instance: u64,
     phys: u64,
     host_swapchain: bool,
+    cache_sig: u64,
+    auto_cache: u64,
+    guest_caches: Vec<u64>,
     mem_props: VkPhysicalDeviceMemoryProperties,
     queues: HashMap<u64, u32>,
     any_queue: u64,
@@ -532,6 +550,125 @@ impl Default for State {
 
 static TABLE: OnceLock<Mutex<Table>> = OnceLock::new();
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+static PCACHE_DIR: OnceLock<Mutex<Option<std::path::PathBuf>>> = OnceLock::new();
+static PCACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static PCACHE_SAVES: AtomicU64 = AtomicU64::new(0);
+
+const PCACHE_MAGIC: u64 = 0x5444_564b_5043_3031; // "TDVKPC01"
+const PCACHE_HDR: usize = 24;
+const PCACHE_MAX_BYTES: usize = 64 << 20;
+
+/// Override the persistent disk Vulkan pipeline cache directory (used by tests or custom launchers).
+pub fn set_pipeline_cache_dir(dir: Option<std::path::PathBuf>) {
+    let lock = PCACHE_DIR.get_or_init(|| Mutex::new(None));
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = dir;
+}
+
+/// Persistent Vulkan pipeline cache counters: `(disk_seed_hits, disk_saves)`.
+pub fn pipeline_cache_stats() -> (u64, u64) {
+    (PCACHE_HITS.load(Ordering::Relaxed), PCACHE_SAVES.load(Ordering::Relaxed))
+}
+
+fn pcache_file(sig: u64) -> Option<std::path::PathBuf> {
+    if sig == 0 { return None; }
+    if let Some(lock) = PCACHE_DIR.get() {
+        if let Some(dir) = lock.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return Some(dir.join(format!("{sig:016x}.vkpc")));
+        }
+    }
+    let data = std::env::var("TINYDROID_DATA").ok()?;
+    if data.is_empty() { return None; }
+    Some(std::path::PathBuf::from(data).join("data").join("cache").join("td_vk_pipelines").join(format!("{sig:016x}.vkpc")))
+}
+
+fn load_pcache_blob(sig: u64) -> Option<Vec<u8>> {
+    let path = pcache_file(sig)?;
+    let bytes = std::fs::read(&path).ok()?;
+    if bytes.len() < PCACHE_HDR { return None; }
+    let magic = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+    let file_sig = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    let len = u64::from_le_bytes(bytes[16..24].try_into().ok()?) as usize;
+    if magic != PCACHE_MAGIC || file_sig != sig || len == 0 || len > PCACHE_MAX_BYTES || bytes.len() != PCACHE_HDR + len {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some(bytes[PCACHE_HDR..].to_vec())
+}
+
+fn save_pcache_blob(sig: u64, blob: &[u8]) -> bool {
+    if blob.is_empty() || blob.len() > PCACHE_MAX_BYTES { return false; }
+    let Some(path) = pcache_file(sig) else { return false };
+    // Never overwrite a larger/warmer persisted cache with a smaller or header-only cache.
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() >= (PCACHE_HDR + blob.len()) as u64 {
+            return false;
+        }
+    }
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() { return false; }
+    }
+    let mut out = Vec::with_capacity(PCACHE_HDR + blob.len());
+    out.extend_from_slice(&PCACHE_MAGIC.to_le_bytes());
+    out.extend_from_slice(&sig.to_le_bytes());
+    out.extend_from_slice(&(blob.len() as u64).to_le_bytes());
+    out.extend_from_slice(blob);
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, &out).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+        PCACHE_SAVES.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    let _ = std::fs::remove_file(&tmp);
+    false
+}
+
+fn device_cache_sig(phys: u64) -> u64 {
+    let gp = resolve_host(0, 0, "vkGetPhysicalDeviceProperties");
+    if gp == 0 { return 0; }
+    let gf: PfnGetPhysProps = unsafe { std::mem::transmute(gp) };
+    let mut props = [0u8; 1024];
+    unsafe { gf(phys, props.as_mut_ptr()); }
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    // Hash apiVersion, driverVersion, vendorID, deviceID (0..16) and pipelineCacheUUID (276..292)
+    for &b in props[0..16].iter().chain(props[276..292].iter()) {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn persist_host_cache(
+    dev_h: u64,
+    cache: u64,
+    sig: u64,
+    get_data: vk_fn!((u64, u64, *mut usize, *mut u8) -> i32),
+) {
+    if cache == 0 || sig == 0 { return; }
+    let mut sz = 0usize;
+    let r = crate::hands::aside(|| unsafe { get_data(dev_h, cache, &mut sz, ptr::null_mut()) });
+    if r != VK_SUCCESS || sz == 0 || sz > PCACHE_MAX_BYTES { return; }
+    let mut buf = vec![0u8; sz];
+    let r = crate::hands::aside(|| unsafe { get_data(dev_h, cache, &mut sz, buf.as_mut_ptr()) });
+    if r == VK_SUCCESS && sz > 0 {
+        buf.truncate(sz);
+        save_pcache_blob(sig, &buf);
+    }
+}
+
+/// Optional `TINYDROID_PACING` preference for direct Vulkan swapchain present modes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VkPace { Auto, Unlocked, Vsync, Mailbox }
+fn vk_pace() -> VkPace {
+    static MODE: OnceLock<VkPace> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let Ok(v) = std::env::var("TINYDROID_PACING") else { return VkPace::Auto };
+        match v.trim().to_ascii_lowercase().as_str() {
+            "unlocked" | "off" | "0" => VkPace::Unlocked,
+            "vsync" | "fifo" | "1" => VkPace::Vsync,
+            "mailbox" | "paced" => VkPace::Mailbox,
+            _ => VkPace::Auto,
+        }
+    })
+}
 
 fn table() -> &'static Mutex<Table> {
     TABLE.get_or_init(|| Mutex::new(Table { entries: vec![], by_name: HashMap::new() }))
@@ -570,6 +707,10 @@ pub fn is_intercepted(n: &str) -> bool {
             | "vkQueuePresentKHR"
             | "vkGetRefreshCycleDurationGOOGLE"
             | "vkGetPastPresentationTimingGOOGLE"
+            | "vkCreatePipelineCache"
+            | "vkDestroyPipelineCache"
+            | "vkCreateGraphicsPipelines"
+            | "vkCreateComputePipelines"
             | "vkCreateDebugUtilsMessengerEXT"
             | "vkDestroyDebugUtilsMessengerEXT"
             | "vkCreateDebugReportCallbackEXT"
@@ -700,12 +841,12 @@ fn clear_cached_host_addrs() {
 /// Returns `Some(slot)` if the function is available (either intercepted or provided by host).
 pub fn proc_addr(vm: &mut Vm, instance: u64, device: u64, name: &str) -> Option<u16> {
     if !name.starts_with("vk") { return None; }
-    // Global commands allowed with instance == 0 even before driver load
-    if instance == 0 && device == 0 && matches!(
-        name,
-        "vkCreateInstance" | "vkEnumerateInstanceVersion" | "vkEnumerateInstanceExtensionProperties" | "vkEnumerateInstanceLayerProperties"
-    ) {
-        return register(name);
+    // Vulkan spec: when instance == NULL (and device == NULL), only global commands are resolvable.
+    if instance == 0 && device == 0 {
+        return match name {
+            "vkCreateInstance" | "vkEnumerateInstanceVersion" | "vkEnumerateInstanceExtensionProperties" | "vkEnumerateInstanceLayerProperties" => register(name),
+            _ => None,
+        };
     }
     if is_intercepted(name) {
         // Only advertise Android WSI / device functions once the host driver is usable
@@ -806,8 +947,12 @@ fn intercept(vm: &mut Vm, name: &str, a: &Args) -> u64 {
         // Android Frame Pacing / Swappy (`VK_GOOGLE_display_timing`)
         "vkGetRefreshCycleDurationGOOGLE" => {
             if a.i[2] >= 4096 {
-                // VkRefreshCycleDurationGOOGLE { uint64_t refreshDuration } (60 Hz = 16.666 ms)
-                unsafe { (a.i[2] as usize as *mut u64).write_unaligned(16_666_667); }
+                // Report actual monitor/Choreographer refresh duration (e.g. 8.33ms @ 120Hz, 6.94ms @ 144Hz, 16.67ms @ 60Hz)
+                let dur = {
+                    let _ = crate::fw::pulse::next(vm);
+                    vm.ext.fw.pulse.every().clamp(1_000_000, 100_000_000)
+                };
+                unsafe { (a.i[2] as usize as *mut u64).write_unaligned(dur); }
             }
             res(VK_SUCCESS)
         }
@@ -817,6 +962,10 @@ fn intercept(vm: &mut Vm, name: &str, a: &Args) -> u64 {
             }
             res(VK_SUCCESS)
         }
+        "vkCreatePipelineCache" => on_create_pipeline_cache(a),
+        "vkDestroyPipelineCache" => on_destroy_pipeline_cache(a),
+        "vkCreateGraphicsPipelines" => on_create_pipelines(a, false),
+        "vkCreateComputePipelines" => on_create_pipelines(a, true),
         // Debug callbacks contain ARM64 function pointers; return a harmless dummy handle
         "vkCreateDebugUtilsMessengerEXT" | "vkCreateDebugReportCallbackEXT" => {
             if a.i[3] >= 4096 {
@@ -906,6 +1055,7 @@ unsafe fn safe_pnext(mut p: *const c_void) -> *const c_void {
 }
 
 fn on_create_instance(vm: &mut Vm, a: &Args) -> u64 {
+    if a.i[0] < 4096 || a.i[2] < 4096 { return res(VK_ERROR_INITIALIZATION_FAILED); }
     if !ensure_loader(vm) { return res(VK_ERROR_INCOMPATIBLE_DRIVER); }
     let p = resolve_host(0, 0, "vkCreateInstance");
     if p == 0 { return res(VK_ERROR_INCOMPATIBLE_DRIVER); }
@@ -1105,6 +1255,11 @@ fn load_dev_fns(dev: u64) -> Option<DevFns> {
         acquire_next_image: opt!("vkAcquireNextImageKHR"),
         acquire_next_image2: opt!("vkAcquireNextImage2KHR"),
         queue_present: opt!("vkQueuePresentKHR"),
+        create_pipeline_cache: opt!("vkCreatePipelineCache"),
+        destroy_pipeline_cache: opt!("vkDestroyPipelineCache"),
+        get_pipeline_cache_data: opt!("vkGetPipelineCacheData"),
+        create_graphics_pipelines: opt!("vkCreateGraphicsPipelines"),
+        create_compute_pipelines: opt!("vkCreateComputePipelines"),
     })
 }
 
@@ -1167,10 +1322,30 @@ fn on_create_device(vm: &mut Vm, a: &Args) -> u64 {
                     if any_queue != 0 { queues.insert(any_queue, fam); }
                 }
             }
+            let cache_sig = device_cache_sig(phys);
+            let mut auto_cache = 0u64;
+            if let Some(create_pc) = fns.create_pipeline_cache {
+                let seed = load_pcache_blob(cache_sig);
+                let ci = VkPipelineCacheCreateInfo {
+                    s_type: 17, // VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO
+                    p_next: ptr::null(),
+                    flags: 0,
+                    initial_data_size: seed.as_ref().map_or(0, |b| b.len()),
+                    p_initial_data: seed.as_ref().map_or(ptr::null(), |b| b.as_ptr() as *const c_void),
+                };
+                let r_pc = unsafe { create_pc(dev, &ci, ptr::null(), &mut auto_cache) };
+                if r_pc == VK_SUCCESS && auto_cache != 0 && seed.is_some() {
+                    PCACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                } else if r_pc != VK_SUCCESS && seed.is_some() {
+                    if let Some(p) = pcache_file(cache_sig) { let _ = std::fs::remove_file(p); }
+                    let empty = VkPipelineCacheCreateInfo { s_type: 17, p_next: ptr::null(), flags: 0, initial_data_size: 0, p_initial_data: ptr::null() };
+                    let _ = unsafe { create_pc(dev, &empty, ptr::null(), &mut auto_cache) };
+                }
+            }
             let mut st = state().lock().unwrap();
             let inst = st.instances.last().copied().unwrap_or(0);
             if any_queue != 0 { st.queue_dev.insert(any_queue, dev); }
-            st.devs.insert(dev, Dev { instance: inst, phys, host_swapchain, mem_props, queues, any_queue, f: fns });
+            st.devs.insert(dev, Dev { instance: inst, phys, host_swapchain, cache_sig, auto_cache, guest_caches: vec![], mem_props, queues, any_queue, f: fns });
         }
         if verbose() { vm.log(4, "vk", &format!("vkCreateDevice -> {dev:#x} (host_swapchain={host_swapchain})")); }
     } else {
@@ -1215,7 +1390,7 @@ fn on_destroy_device(a: &Args) -> u64 {
     let dev_h = a.i[0];
     if dev_h == 0 { return 0; }
     let p = resolve_host(0, dev_h, "vkDestroyDevice");
-    {
+    let removed = {
         let mut st = state().lock().unwrap();
         let swaps: Vec<u64> = st.swaps.iter().filter(|(_, s)| s.device == dev_h).map(|(&k, _)| k).collect();
         if let Some(dev) = st.devs.remove(&dev_h) {
@@ -1223,6 +1398,22 @@ fn on_destroy_device(a: &Args) -> u64 {
                 if let Some(mut sc) = st.swaps.remove(&k) { free_swapchain_resources(&dev, &mut sc); }
             }
             for q in dev.queues.keys() { st.queue_dev.remove(q); }
+            Some(dev)
+        } else {
+            None
+        }
+    };
+    if let Some(dev) = removed {
+        if let Some(get_data) = dev.f.get_pipeline_cache_data {
+            persist_host_cache(dev_h, dev.auto_cache, dev.cache_sig, get_data);
+            for c in &dev.guest_caches {
+                persist_host_cache(dev_h, *c, dev.cache_sig, get_data);
+            }
+        }
+        if dev.auto_cache != 0 {
+            if let Some(destroy_pc) = dev.f.destroy_pipeline_cache {
+                unsafe { destroy_pc(dev_h, dev.auto_cache, ptr::null()); }
+            }
         }
     }
     clear_cached_host_addrs();
@@ -1231,6 +1422,114 @@ fn on_destroy_device(a: &Args) -> u64 {
         unsafe { f(dev_h, ptr::null()); }
     }
     0
+}
+
+fn on_create_pipeline_cache(a: &Args) -> u64 {
+    let (dev_h, info_p, out_p) = (a.i[0], a.i[1], a.i[3]);
+    if info_p < 4096 || out_p < 4096 { return res(VK_ERROR_INITIALIZATION_FAILED); }
+    let (create_pc, sig) = {
+        let st = state().lock().unwrap();
+        match st.devs.get(&dev_h) {
+            Some(d) => (d.f.create_pipeline_cache, d.cache_sig),
+            None => (None, 0),
+        }
+    };
+    let create_pc = match create_pc {
+        Some(f) => f,
+        None => {
+            let p = resolve_host(0, dev_h, "vkCreatePipelineCache");
+            if p == 0 { return res(VK_ERROR_EXTENSION_NOT_PRESENT); }
+            unsafe { std::mem::transmute(p) }
+        }
+    };
+    let orig = unsafe { (info_p as usize as *const VkPipelineCacheCreateInfo).read_unaligned() };
+    let guest_empty = orig.initial_data_size == 0 || orig.p_initial_data.is_null();
+    let mut cache = 0u64;
+    let mut r = VK_ERROR_INITIALIZATION_FAILED;
+    if guest_empty {
+        if let Some(seed) = load_pcache_blob(sig) {
+            let seeded = VkPipelineCacheCreateInfo {
+                initial_data_size: seed.len(),
+                p_initial_data: seed.as_ptr() as *const c_void,
+                ..orig
+            };
+            r = crate::hands::aside(|| unsafe { create_pc(dev_h, &seeded, ptr::null(), &mut cache) });
+            if r == VK_SUCCESS && cache != 0 {
+                PCACHE_HITS.fetch_add(1, Ordering::Relaxed);
+            } else {
+                // Stale/corrupt disk cache: remove and transparently fall back to guest's empty create info.
+                if let Some(p) = pcache_file(sig) { let _ = std::fs::remove_file(p); }
+                cache = 0;
+            }
+        }
+    }
+    if cache == 0 {
+        r = crate::hands::aside(|| unsafe { create_pc(dev_h, &orig, ptr::null(), &mut cache) });
+    }
+    if r == VK_SUCCESS {
+        unsafe { (out_p as usize as *mut u64).write_unaligned(cache); }
+        let mut st = state().lock().unwrap();
+        if let Some(d) = st.devs.get_mut(&dev_h) {
+            if cache != 0 && !d.guest_caches.contains(&cache) {
+                d.guest_caches.push(cache);
+            }
+        }
+    }
+    res(r)
+}
+
+fn on_destroy_pipeline_cache(a: &Args) -> u64 {
+    let (dev_h, cache) = (a.i[0], a.i[1]);
+    if cache == 0 { return 0; }
+    let (destroy_pc, get_data, sig) = {
+        let mut st = state().lock().unwrap();
+        match st.devs.get_mut(&dev_h) {
+            Some(d) => {
+                d.guest_caches.retain(|&c| c != cache);
+                (d.f.destroy_pipeline_cache, d.f.get_pipeline_cache_data, d.cache_sig)
+            }
+            None => (None, None, 0),
+        }
+    };
+    if let Some(gd) = get_data {
+        persist_host_cache(dev_h, cache, sig, gd);
+    }
+    let destroy_pc = destroy_pc.or_else(|| {
+        let p = resolve_host(0, dev_h, "vkDestroyPipelineCache");
+        (p != 0).then(|| unsafe { std::mem::transmute(p) })
+    });
+    if let Some(f) = destroy_pc {
+        unsafe { f(dev_h, cache, ptr::null()); }
+    }
+    0
+}
+
+fn on_create_pipelines(a: &Args, compute: bool) -> u64 {
+    let (dev_h, mut cache, count, infos_p, out_p) = (a.i[0], a.i[1], a.i[2] as u32, a.i[3], a.i[5]);
+    let (func, auto_cache) = {
+        let st = state().lock().unwrap();
+        match st.devs.get(&dev_h) {
+            Some(d) => (if compute { d.f.create_compute_pipelines } else { d.f.create_graphics_pipelines }, d.auto_cache),
+            None => (None, 0),
+        }
+    };
+    let func = match func {
+        Some(f) => f,
+        None => {
+            let p = resolve_host(0, dev_h, if compute { "vkCreateComputePipelines" } else { "vkCreateGraphicsPipelines" });
+            if p == 0 { return res(VK_ERROR_EXTENSION_NOT_PRESENT); }
+            unsafe { std::mem::transmute(p) }
+        }
+    };
+    // Games passing VK_NULL_HANDLE automatically benefit from the persistent disk pipeline cache.
+    if cache == 0 && auto_cache != 0 {
+        cache = auto_cache;
+    }
+    let _perf = crate::perf::Scope::new(crate::perf::Source::Shader);
+    let r = crate::hands::aside(|| unsafe {
+        func(dev_h, cache, count, infos_p as usize as *const c_void, ptr::null(), out_p as usize as *mut u64)
+    });
+    res(r)
 }
 
 fn on_get_device_queue(a: &Args) -> u64 {
@@ -1574,7 +1873,7 @@ fn on_create_swapchain(vm: &mut Vm, a: &Args) -> u64 {
                 if u != 0 { patched.usage = u; }
             }
         }
-        // Validate requested present_mode against host surface supported modes
+        // Validate and optimize present_mode according to host caps, Game Mode, and TINYDROID_PACING
         let pm_fn = resolve_host(inst, 0, "vkGetPhysicalDeviceSurfacePresentModesKHR");
         if pm_fn != 0 {
             let f: PfnSurfModes = unsafe { std::mem::transmute(pm_fn) };
@@ -1582,9 +1881,25 @@ fn on_create_swapchain(vm: &mut Vm, a: &Args) -> u64 {
             if unsafe { f(phys, host_surf, &mut n, ptr::null_mut()) } == VK_SUCCESS && n > 0 {
                 let mut modes = vec![0u32; n as usize];
                 if unsafe { f(phys, host_surf, &mut n, modes.as_mut_ptr()) } == VK_SUCCESS {
-                    if !modes.contains(&patched.present_mode) {
-                        patched.present_mode = if modes.contains(&2) { 2 } else { modes[0] };
-                    }
+                    let desired = match vk_pace() {
+                        VkPace::Vsync => if modes.contains(&2) { 2 } else { modes[0] },
+                        VkPace::Unlocked => if modes.contains(&0) { 0 } else if modes.contains(&1) { 1 } else if modes.contains(&2) { 2 } else { modes[0] },
+                        VkPace::Mailbox => if modes.contains(&1) { 1 } else if modes.contains(&3) { 3 } else if modes.contains(&2) { 2 } else { modes[0] },
+                        VkPace::Auto => {
+                            // In Game Mode, upgrade guest FIFO (2) to MAILBOX (1) or FIFO_RELAXED (3) when supported
+                            // to prevent VSync half-rate drops while keeping low-latency delivery.
+                            if vm.ext.fw.pulse.game && patched.present_mode == 2 {
+                                if modes.contains(&1) { 1 } else if modes.contains(&3) { 3 } else { 2 }
+                            } else if modes.contains(&patched.present_mode) {
+                                patched.present_mode
+                            } else if modes.contains(&2) {
+                                2
+                            } else {
+                                modes[0]
+                            }
+                        }
+                    };
+                    patched.present_mode = desired;
                 }
             }
         }
@@ -1885,6 +2200,7 @@ fn on_queue_present(vm: &mut Vm, a: &Args) -> u64 {
             ..info
         };
         let r = crate::hands::aside(|| unsafe { queue_present(queue, &patched) });
+        crate::perf::frame_presented();
         return res(r);
     }
 

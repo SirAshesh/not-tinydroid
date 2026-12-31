@@ -1,207 +1,214 @@
-# Tahap Perbaikan Kompatibilitas & Diagnostik Tinydroid
+# Tahap Optimasi Performa Tinydroid (FPS Tinggi, Stabil, & Bebas Lag Spike)
 
-Dokumen ini mencatat hasil audit, desain arsitektur, dan tahapan implementasi untuk meningkatkan kompatibilitas lingkungan ARM64 Android 11 pada **Tinydroid** (khususnya saat menjalankan aplikasi dengan pengecekan lingkungan ketat seperti `libanogs.so`) tanpa memodifikasi binary aplikasi/game atau memblokir/mengabaikan syscall `SIGKILL`.
+Dokumen ini berisi rencana bertahap (fase demi fase) untuk meningkatkan **average FPS**, menstabilkan **1% low / 0.1% low FPS**, dan menghilangkan **lag spike (frame time hitch)** saat menjalankan game berat ARM64 di Tinydroid (khususnya Windows dengan GPU diskrit).
 
----
-
-## Ringkasan Masalah
-
-Saat aplikasi dijalankan di Tinydroid, thread internal aplikasi (`tid 84`) memanggil direct syscall `kill(pid, SIGKILL)` (`x0=pid, x1=9`) dari `libanogs.so` setelah mendeteksi identitas lingkungan Tinydroid (misalnya `device_model` dan `device_name` terbaca `"Tinydroid"`, `/system/build.prop` berasal dari image emulator AOSP `emulator_arm64`/`test-keys`, `/proc/version` dan `uname` mengandung `5.4.0-tinydroid`, serta beberapa inkonsistensi `/proc`).
-
----
-
-## Tahap 0 — Audit Codebase
-
-### File Relevan
-- **System Properties & `build.prop`**:
-  - `core/src/machine.rs` — hardcode `"Tinydroid"` / `"tinydroid"` / `"TINYDROID"` pada `ro.product.*`, `ro.build.*`, `ro.hardware`, `ro.board.platform`, `gsm.*.operator.alpha`, serta `qemu.sf.lcd_density`.
-  - `core/src/a64/hle.rs` — implementasi HLE `__system_property_get`, `__system_property_find`, `__system_property_read`, `__system_property_read_callback`.
-  - `core/src/fw/os.rs` — `SystemProperties.native_get*`, `set_prop`, `cores(vm)`.
-  - `host/src/main.rs` — parsing CLI/env dan pengisian `Config`.
-  - `target/quick/image/system/build.prop` — file image AOSP emulator (`emulator_arm64`, `sdk_slim_arm64`, `userdebug`, `test-keys`) yang sebelumnya terbaca mentah oleh guest saat membuka `/system/build.prop`.
-- **Identitas Kernel, GL/EGL, & Java Framework**:
-  - `core/src/a64/proc.rs` (`/proc/version`, syscall `uname` nr `160`), `core/src/natives/io.rs` (`Os.uname`), `core/src/adb/cmds.rs` (`uname`, `hostname`).
-  - `core/src/a64/gl.rs` (`eglQueryString`), `core/src/gl/api.rs` (`glGetString` software), `core/src/gl/host.rs` (`glGetString` hardware).
-  - `java/tinydroid/Settings.java` (`global/device_name`, `secure/bluetooth_name`), `Egl.java`, `Misc.java`, `Small.java`.
-- **Virtualisasi `/proc` & CPU ARM64**:
-  - `core/src/a64/proc.rs` (`made`, `folder`, `own`, `proc_link`, `stat_path`, `proc_file`, `guest_vma_range_ok`, `guest_mem_access`).
-  - `core/src/a64/cpu.rs` (`MRS` — `MIDR_EL1`, `CTR_EL0`, `DCZID_EL0`, `CNTFRQ_EL0`).
-  - `host/src/unix/fs.rs` & `host/src/win/fs.rs` (`readlink` dan mapping path).
-- **Syscall Dispatcher ARM64 & Sinyal**:
-  - `core/src/a64/proc.rs` (`Ctx`, `Stop::Svc`, `kernel`, `syscall`: `openat`/`56`, `faccessat`/`48`, `faccessat2`/`439`, `readlinkat`/`78`, `newfstatat`/`79`, `statx`/`291`, `kill`/`129`, `tkill`/`130`, `tgkill`/`131`, `rt_tgsigqueueinfo`/`240`).
+> **Target Metrik Utama:**
+> - **Average FPS:** naik konsisten mendekati cap game / refresh rate monitor (60/90/120 FPS).
+> - **1% Low FPS:** >= 80% dari average FPS (tidak drop drastis saat pindah scene/efek berat).
+> - **P99 Frame Time:** < 20 ms (target 60 FPS) atau < 12 ms (target 120 FPS).
+> - **Lag Spike (> 33 ms / > 50 ms):** turun drastis mendekati 0 saat gameplay normal.
 
 ---
 
-## Tahap 1 — Modul Profil Perangkat & Kustomisasi Properties (`build.prop`)
+## Guardrails Wajib (`AGENTS.md`)
 
-**Tujuan**: Menghilangkan seluruh string `"Tinydroid"` / `"qemu."` dari identitas perangkat dan menyediakan mekanisme konfigurasi yang konsisten untuk perangkat fisik ARM64 Android 11.
-
-1. **Membuat `core/src/profile.rs`** (diekspor lewat `core/src/lib.rs`):
-   - Struct `DeviceProfile` dengan 2 preset ARM64 Android 11 realistis:
-     - `mi11` (default): **Xiaomi Mi 11 (`M2011K2G` / `venus`, Snapdragon 888 `lahaina`, Adreno 660, Android 11 `RKQ1.201112.002`)**.
-     - `pixel5`: **Google Pixel 5 (`Pixel 5` / `redfin`, Snapdragon 765G `lito`, Adreno 620, Android 11 `RQ3A.211001.001`)**.
-   - Memuat konfigurasi dari:
-     - Env var `TINYDROID_DEVICE_PROFILE=mi11|pixel5`
-     - File config `key=value` lewat `--device-config <file>`, env var `TINYDROID_DEVICE_CONFIG=<file>`, atau otomatis dari `<data>/data/system/device.prop` bila ada.
-   - Menyimpan profil aktif global (`profile::active()`) agar semua subsistem (`machine`, `a64/proc`, `a64/cpu`, `a64/gl`, `gl/api`, `gl/host`, `natives/io`, `adb/cmds`) membaca sumber kebenaran tunggal.
-2. **Integrasi ke `core/src/machine.rs` & `host/src/main.rs`**:
-   - Menyetel semua properti Android 11 secara konsisten (`ro.product.*`, `ro.product.system.*`, `ro.product.vendor.*`, `ro.build.*`, `ro.system.build.*`, `ro.vendor.build.*`, `ro.hardware`, `ro.board.platform`, `ro.bootloader`, `ro.serialno`, `ro.zygote=zygote64`, `ro.boot.hardware`, `ro.boot.verifiedbootstate=green`, `ro.boot.flash.locked=1`, `gsm.*.operator.alpha`, dll.) tanpa `Tinydroid` dan tanpa `qemu.sf.lcd_density`.
-   - Mensintesis `/system/build.prop` dan `/vendor/build.prop` langsung ke `vm.ext.files.synth` dari `vm.props` sehingga `openat("/system/build.prop")` selalu sinkron dengan `SystemProperties` (tidak lagi membocorkan `emulator_arm64` / `test-keys` dari image disk).
-   - Menyelaraskan default `global/device_name` dan `secure/bluetooth_name` ke `ro.product.model` di `<data>/data/system/settings` (sebagai fallback langsung jika `tinydroid.dex` belum di-rebuild) sekaligus memperbarui source Java (`java/tinydroid/Settings.java`, `Egl.java`, `Misc.java`, `Small.java`).
+Setiap tahap di bawah ini **WAJIB** menjaga seluruh invarian di [AGENTS.md](AGENTS.md):
+1. Jangan menimpa memori `.text` `libc.so` secara langsung; fetch instruksi JIT dan interpreter tetap melalui `hle::shadow(pc)` / `hle::fetch(pc)`.
+2. Jangan merusak virtualisasi `/proc`, VMA anonim, `st_ino`/`st_dev`, `DeviceProfile`, `TINYDROID_TRACE_SYSCALL`, modul `sandbox/`, maupun `one::claim()`.
+3. Jangan memblokir/menekan sinyal `SIGKILL` atau memodifikasi binary game.
+4. Setiap fase wajib diukur **before vs after** memakai skenario game yang sama (mis. Honkai: Star Rail atau game 3D berat lainnya) dan lolos build/test (`cargo build --profile quick -p tinydroid` dan `cargo test --profile quick -p tinydroid -- --test-threads=1`).
 
 ---
 
-## Tahap 2 — Penyelarasan Identitas Kernel & GL/EGL
+## Fase 0: Instrumentasi Frame Time & Diagnosis Sumber Spike
 
-**Tujuan**: Memastikan tidak ada string `"Tinydroid"` maupun nama GPU desktop host yang bocor lewat `uname`, `/proc/version`, `eglQueryString`, atau `glGetString`.
+Sebelum mengubah banyak kode, pastikan kita bisa melihat **penyebab pasti** setiap frame yang melebihi budget (> 16.6 ms atau > 33 ms).
 
-1. **Kernel & Hostname**:
-   - `core/src/a64/proc.rs`: `/proc/version` dan syscall `uname` (`160`) menggunakan `profile.kernel_release` dan `profile.kernel_version`.
-   - `core/src/natives/io.rs`: `Os.uname()` memakai `DeviceProfile`.
-   - `core/src/adb/cmds.rs`: `uname` dan `hostname` memakai `DeviceProfile` (`localhost`).
-2. **OpenGL ES & EGL**:
-   - `core/src/a64/gl.rs`: `eglQueryString(EGL_VENDOR/EGL_VERSION)` menggunakan `Android` / `1.4 Android META-EGL`.
-   - `core/src/gl/api.rs`: `glGetString(GL_VENDOR/GL_RENDERER/GL_VERSION)` software path memakai `profile.gl_vendor` dan `profile.gl_renderer`.
-   - `core/src/gl/host.rs`: `glGetString(GL_VENDOR/GL_RENDERER/GL_VERSION)` hardware path memakai `profile.gl_vendor` dan `profile.gl_renderer` (tetap mempertahankan deteksi GPU host asli secara internal untuk workaround driver seperti `amd_sw_astc` dan `bin_sig`; dapat dinonaktifkan dengan `TINYDROID_GL_PASSTHROUGH_STRINGS=1`).
+### Langkah Kerja
+1. **Pencatat Metrik Frame Time (Avg, P95, P99, 1% Low, Spike Count)**
+   - File: `host/src/prof.rs`, `host/src/win/gl.rs`, `core/src/gl/host.rs`.
+   - Catat durasi tiap frame di jalur `present()` / `SwapBuffers` dan laporkan ringkasan per 5-10 detik saat mode profiling/log aktif.
+2. **Tagging Penyebab Spike Otomatis (> 25 ms)**
+   - Ukur kontribusi waktu per frame untuk 6 sumber stutter utama:
+     1. `fault()` + `super::quiet()` di `host/src/win/mem.rs` (SuspendThread/ResumeThread).
+     2. `reclaim()` & `cold.rs` (page eviction / repacking).
+     3. `Alone::new()` & `Jit::translate()` / `Jit::unlink()` di `core/src/a64/jit/mod.rs`.
+     4. `astc::decode_into()` di `core/src/gl/host.rs` & `core/src/gl/astc.rs`.
+     5. `glCompileShader` / `glLinkProgram` / `glProgramBinary` di `core/src/gl/host.rs`.
+     6. Antrian `BIG` lock (`WAITED` / `TIMES`) di `core/src/hands.rs`.
+3. **Kumpulkan Profiling Hotspot Instruksi JIT (`--features trace`)**
+   - Ambil daftar top `left to the interpreter` (`self.slow`) dan `hot stops` (`STOP_SAMP`) dari sesi gameplay 3-5 menit (bukan hanya menu).
 
----
-
-## Tahap 3 — Audit & Perbaikan Virtualisasi `/proc` dan CPU ARM64
-
-**Tujuan**: Menjamin output `/proc/*` konsisten sebagai perangkat ARM64 fisik tanpa kebocoran host x86_64/Windows.
-
-1. **`/proc/cpuinfo` & `MIDR_EL1`**:
-   - `/proc/cpuinfo` di `core/src/a64/proc.rs` menampilkan blok per core yang konsisten (`processor`, `BogoMIPS`, `Features` sinkron dengan `GUEST_HWCAP`, `CPU implementer`, `CPU architecture: 8`, `CPU variant`, `CPU part`, `CPU revision`) serta baris `Hardware\t: <cpu_hardware>` di bagian akhir.
-   - `MIDR_EL1` pada `core/src/a64/cpu.rs` dihitung langsung dari `DeviceProfile` agar identik dengan field `CPU implementer/variant/part/revision` di `/proc/cpuinfo`.
-   - `/proc/stat` menghasilkan baris `cpu0..cpu{N-1}` sesuai jumlah core `cores(vm)`.
-2. **`/proc/self/status`, `/proc/self/comm`, & `/proc/self/task/<tid>/*`**:
-   - Memperbaiki `own()` dan `proc_file()` di `core/src/a64/proc.rs` agar akses `/proc/self/task/<tid>/status` dan `/proc/self/task/<tid>/comm` mengembalikan `Pid: <tid>` dan `Name: <thread_name>` milik thread tersebut (bukan menimpa dengan PID/nama proses utama).
-   - Menggunakan nama proses aplikasi (15 karakter terakhir nama package) alih-alih `"main"`, `vm.uid()` untuk `Uid`/`Gid`, serta menambahkan field Linux standar (`Seccomp: 0`, `NoNewPrivs: 0`, `CapInh/Prm/Eff/Bnd/Amb`, `SigBlk/Ign/Cgt`).
-   - `/proc/self/cgroup` memakai `vm.uid()` dan PID aktual `me`.
-3. **Sanitasi Path Host**:
-   - Memastikan `/proc/self/maps` dan `readlinkat` tidak pernah membocorkan path Windows (`C:\`, `\\?\`) atau path absolut host.
+### Kriteria Selesai Fase 0
+- Ada baseline angka objektif (Avg FPS, 1% Low, P99 ms, jumlah spike > 33 ms & > 50 ms) beserta breakdown sumber spike terbesar.
 
 ---
 
-## Tahap 4 — Diagnostic Syscall Logger (Toggleable, Ring Buffer per Thread)
+## Fase 1: Eliminasi Stop-the-World Pause & Memory Stutter (Windows)
 
-**Tujuan**: Menangkap 30–50 syscall & akses properti terakhir sebelum `kill(pid, SIGKILL)` tanpa membuat aplikasi lag saat berjalan normal, dan tanpa memblokir `SIGKILL`.
+Ini biasanya penyebab nomor 1 dari lag spike tiba-tiba (5-80 ms) saat bermain di Windows.
 
-1. **Kontrol via Environment Variable (`TINYDROID_TRACE_SYSCALL`)**:
-   - Unset / `0`: nonaktif (zero overhead, cek `OnceLock<u8>`).
-   - `1`: **Ring buffer per thread** (kapasitas 64 entri di dalam `Ctx`), zero log spam saat runtime, otomatis di-dump (hingga 50 entri terakhir) ketika thread memicu sinyal fatal (`SIGKILL` / `9`, `SIGABRT` / `6`, `SIGTERM` / `15`).
-   - `2` / `live`: ring buffer + live log per syscall.
-2. **Syscall & Event yang Dicatat**:
-   - File & metadata: `openat` (`56`), `faccessat` (`48`), `faccessat2` (`439`), `readlinkat` (`78`), `newfstatat` (`79`), `statx` (`291`) — lengkap dengan path, flags/mode, return value (fd/errno), dan lokasi pemanggil (`lib+offset`).
-   - Sinyal: `kill` (`129`), `tkill` (`130`), `tgkill` (`131`), `rt_tgsigqueueinfo` (`240`) — lengkap dengan `tid`, nama thread, target `pid`/`tid`, nomor sinyal, dan lokasi pemanggil.
-   - Akses properti native (HLE): `__system_property_get` & `__system_property_find` di `core/src/a64/hle.rs` — mencatat key dan nilai yang dibaca ke ring buffer thread yang sama.
-3. **Kepatuhan Batasan**:
-   - `SIGKILL` tetap diteruskan dan mengakhiri proses secara normal (`Trap::Exit(128 + 9)`).
+### 1.1 Kurangi Re-Fault Akibat `reclaim()` & `cold.rs` di Game Mode
+- **Masalah:** `host/src/win/mem.rs` (`reclaim()`) dan `host/src/cold.rs` secara berkala membuang clean file pages dan memampatkan halaman memori. Saat game menyentuh lagi halaman `.text`/asset `libil2cpp.so` atau `libunity.so` yang dibuang, terjadi page fault baru yang memicu `ReadFile` + `super::quiet()` (membekukan semua thread).
+- **Solusi:**
+  - Naikkan ambang tekanan RAM di Game Mode sebelum `reclaim()` agresif berjalan (sesuaikan dengan RAM fisik host yang tersedia).
+  - Prioritaskan menjaga halaman executable (`PROT_EXEC` / `.text` shared library besar) agar tidak sering dibuang saat game sedang aktif menggambar frame.
+  - Pecah pekerjaan `reclaim()` ke budget mikro (mis. < 1-2 ms per panggilan) agar tidak memblokir thread terlalu lama.
 
----
+### 1.2 Pangkas Pause `super::quiet()` di `host/src/win/mem.rs`
+- **Masalah:** Setiap `Src::File` fault masih memanggil `super::quiet()` (menghentikan seluruh thread lain) untuk `VirtualAlloc` + `copy_nonoverlapping` + `VirtualProtect`.
+- **Solusi:**
+  - Untuk mapping file read-only murni (`!write` & `clean`, misalnya `.so` / asset bundle read-only) yang memenuhi alignment, evaluasi pemakaian file-mapping view Windows / double-mapped section (tulis via alias RW lalu map RO, atau lazy commit tanpa `SuspendThread` global).
+  - Pre-fault / prefetch async halaman berikutnya secara bertahap untuk `.so` besar saat loading scene.
 
-## Tahap 5 — Pengujian & Verifikasi
+### 1.3 Hindari Hitch Verifikasi `Eye::see()` di Present Path
+- **Masalah:** Di `host/src/win/gl.rs`, `Eye::see()` memanggil `DwmFlush()` + `GetPixel()` langsung di jalur `show()` pada frame ke-60 (dan setiap 120 frame jika belum terkonfirmasi), menyebabkan freeze sesaat.
+- **Solusi:**
+  - Pastikan pemeriksaan `Eye` selesai cepat sekali jalan, hindari pengulangan yang tidak perlu saat jendela terhalang, atau pindahkan sampling non-kritis agar tidak menambah stall DWM berulang di tengah gameplay.
 
-- Menambahkan unit test untuk:
-  1. `DeviceProfile` preset, parsing file config override, bebas string `"tinydroid"`/`"qemu."`, sintesis `/system/build.prop`.
-  2. Konsistensi `/proc/cpuinfo` vs `MIDR_EL1` dan `/proc/self/task/<tid>/status`.
-  3. Ring buffer `TINYDROID_TRACE_SYSCALL` (wrap-around 64 entri & dump 50 entri terakhir saat `SIGKILL`).
-- Menjalankan `cargo test --profile quick -p tinydroid-core -p tinydroid` dan memastikan build bersih tanpa error.
-
----
-
-## Status Progres
-- [x] Tahap 0: Audit Codebase selesai
-- [x] Tahap 1: Modul Profil Perangkat & Kustomisasi Properties (`build.prop`) selesai
-- [x] Tahap 2: Penyelarasan Identitas Kernel & GL/EGL selesai
-- [x] Tahap 3: Perbaikan Virtualisasi `/proc` dan CPU ARM64 selesai
-- [x] Tahap 4: Diagnostic Syscall Logger (Toggleable, Ring Buffer per Thread) selesai
-- [x] Tahap 5: Pengujian & Verifikasi selesai
+### Kriteria Selesai Fase 1
+- Jumlah pause `super::quiet()` selama gameplay stabil turun > 80%.
+- Spike berkala tiap beberapa detik akibat memory re-fault hilang.
 
 ---
 
-## Panduan Penggunaan Cepat
+## Fase 2: Eliminasi Shader Stutter & ASTC Texture Lag Spike (GPU / OpenGL ES)
 
-### 1. Memilih atau Mengkustomisasi Profil Perangkat
-- Default: `mi11` (**Xiaomi Mi 11 / `M2011K2G` / Snapdragon 888 / Adreno 660 / Android 11**).
-- Ganti preset lewat environment variable atau CLI:
-  - `TINYDROID_DEVICE_PROFILE=pixel5` atau `--device-profile pixel5`
-- Override key=value bebas (format `build.prop`):
-  - Letakkan file `storage/data/system/device.prop`, atau set `TINYDROID_DEVICE_CONFIG=path/ke/device.prop`, atau `--device-config path/ke/device.prop`.
-  - Contoh isi `device.prop`:
-    ```properties
-    profile=mi11
-    ro.product.model=M2011K2G
-    ro.product.brand=Xiaomi
-    ro.build.fingerprint=Xiaomi/venus_global/venus:11/RKQ1.201112.002/V12.5.7.0.RKBMIXM:user/release-keys
-    cpu.hardware=Qualcomm Technologies, Inc LAHAINA
-    gl.vendor=Qualcomm
-    gl.renderer=Adreno (TM) 660
-    ```
-- Jika ingin mengembalikan string `GL_VENDOR`/`GL_RENDERER` asli GPU host saat debugging driver:
-  - Set `TINYDROID_GL_PASSTHROUGH_STRINGS=1`.
+GPU diskrit desktop (AMD/NVIDIA) tidak mendukung kompresi tekstur mobile **ASTC** secara native dan sangat sensitif terhadap kompilasi shader di render thread.
 
-### 2. Mengaktifkan Diagnostic Syscall Logger
-- **Mode Ring Buffer (direkomendasikan — tanpa lag)**:
-  ```powershell
-  $env:TINYDROID_TRACE_SYSCALL = "1"
-  .\target\quick\tinydroid.exe ...
-  ```
-  Menyimpan 256 event terakhir per thread (`openat`, `faccessat`, `faccessat2`, `readlinkat`, `newfstatat`, `statx`, `getdents64`, `uname`, `ptrace`, `kill`, `tkill`, `tgkill`, `rt_tgsigqueueinfo`, serta `__system_property_get`/`__system_property_find`) dan otomatis men-dump 100 event terakhir (+ snapshot `/proc/self/status`, `/proc/self/fd`, `/proc/self/maps`) tepat sebelum `SIGKILL` / `SIGABRT` / `SIGTERM` dieksekusi (tanpa memblokir sinyal).
-- **Mode Live + Ring Buffer (semua thread)**:
-  ```powershell
-  $env:TINYDROID_TRACE_SYSCALL = "2"
-  ```
-- **Mode Live Terfilter Anti-Cheat / Direct-Syscall (`anogs`)**:
-  ```powershell
-  $env:TINYDROID_TRACE_SYSCALL = "anogs"
-  ```
-  Mencatat secara live khusus thread yang melakukan direct syscall / panggilan dari `libanogs.so` & `libanort.so` (termasuk `connect`, `mprotect`, `prctl`, `prop_get`) sambil menyaring noise asset `.pck`/`.block`/`.bytes`.
+### 2.1 Percepat Dekode Tekstur ASTC (`core/src/gl/astc.rs`, `core/src/gl/host.rs`)
+- **Masalah:** Karena `card().astc == false`, setiap `glCompressedTexImage2D` ASTC didekode secara sinkron di CPU (render thread) menjadi RGBA8 mentah (ukuran 4x-8x lebih besar, memakan CPU 10-100 ms dan bandwidth PCIe saat karakter/efek/area baru muncul).
+- **Solusi bertahap:**
+  1. **Paralelisasi + SIMD (SSE4.1/AVX2) pada `astc::decode_into()`:** pecah blok/row dekode ke worker thread pool untuk tekstur besar (>= 256x256) sehingga waktu dekode turun 4x-8x.
+  2. **Buffer Scratch Reusable (Zero-Allocation):** hindari `Vec::with_capacity(total)` baru dan drop tiap upload tekstur; pakai reusable thread-local staging buffer.
+  3. **Transcode ASTC ke BC7 / BC3 / ETC2 (Opsional Lanjutan):** untuk GPU desktop, upload tekstur terkompresi BC7/BC3 (atau ETC2 jika native di driver) menghemat VRAM 4x dan upload PCIe 4x dibanding RGBA8 mentah.
+
+### 2.2 Persistent Disk Shader / Program Binary Cache (`core/src/gl/host.rs`)
+- **Masalah:** Tidak semua game memanggil `glGetProgramBinary` / `glProgramBinary` sendiri. Saat efek skill/map baru pertama kali muncul, `glCompileShader` + `glLinkProgram` memicu micro-stutter.
+- **Solusi:**
+  - Aktifkan `glMaxShaderCompilerThreadsKHR` secara otomatis saat inisialisasi context GPU (mis. setengah jumlah core host, default 4-6 thread), tidak menunggu game memanggilnya.
+  - Tambahkan **disk cache transparan di level Tinydroid** (di bawah folder cache storage): kunci pakai hash sumber vertex+fragment shader + `d.bin_sig`. Saat `glLinkProgram` dipanggil dan cache cocok, muat langsung via `glProgramBinary` tanpa kompilasi ulang.
+  - Pastikan invalidasi otomatis jika `d.bin_sig` (driver/GPU) berubah (mengikuti mekanisme `BIN_MAGIC`/`bin_sig` yang sudah ada).
+
+### 2.3 State Shadowing & Pengurangan Overhead Panggilan GL (`core/src/gl/host.rs`)
+- **Solusi:**
+  - Cache state GL ringan di `Context`/`Gpu` untuk skip panggilan driver redundan (`glUseProgram`, `glBindFramebuffer`, `glActiveTexture`, `glBindTexture`, `glViewport`, `glScissor` jika nilainya sama dengan state aktif).
+  - Pastikan jalur **direct window presentation** (`direct()`) tetap aktif stabil dan tidak jatuh ke fallback `glReadPixels`/PBO copy yang memaksa sinkronisasi CPU-GPU.
+
+### Kriteria Selesai Fase 2
+- Stutter saat efek skill baru / transisi kamera / load tekstur area baru berkurang signifikan (P99 frame time saat traversal jauh lebih rata).
+- Upload tekstur ASTC besar turun dari puluhan ms menjadi < 3-5 ms.
 
 ---
 
-## Tahap 6 — Uji Langsung Honkai: Star Rail & Perbaikan Akar Masalah `libanogs.so`
+## Fase 3: Tingkatkan Average FPS & Stabilitas via Optimasi ARM64 JIT
 
-Melalui pengujian langsung `target/quick/tinydroid.exe` menggunakan mode `TINYDROID_TRACE_SYSCALL=anogs`, teridentifikasi beberapa ketidaksesuaian lingkungan kritis yang langsung diperiksa oleh thread pemindai `libanogs.so` (`tid=6`):
+Setelah stutter memori dan GPU bersih, batas utama average FPS pada game berat adalah throughput eksekusi CPU ARM64->x86_64 di `core/src/a64/jit/`.
 
-1. **Integritas segmen `.text` `libc.so` (Temuan Utama)**:
-   - Trace membuktikan `tid=6` membuka `/proc/self/maps` lalu membuka `/system/lib64/libc.so` dari disk untuk membandingkan isi `.text` `libc.so` di memori dengan file asli di disk.
-   - Sebelumnya, `hle::mapped()` menimpa langsung 51 fungsi `libc.so` di memori guest dengan `hlt #k; ret`, sehingga terlihat seperti 51 inline-hook.
-   - **Perbaikan**: Mengimplementasikan **shadow instruction overlay** lock-free di [hle.rs](file:///F:/Project/tinydroid/core/src/a64/hle.rs), [cpu.rs](file:///F:/Project/tinydroid/core/src/a64/cpu.rs), dan [mod.rs](file:///F:/Project/tinydroid/core/src/a64/jit/mod.rs). Memori `.text` `libc.so` tetap 100% identik bit-per-bit dengan file disk, sementara fetch instruksi (interpreter + JIT) tetap mengeksekusi HLE stub secara transparan. Halaman stub juga ditandai `r-xp` di `/proc/self/maps`.
-2. **Pemetaan VMA Anonim & `PR_SET_VMA` di `/proc/self/maps`**:
-   - Sebelumnya `/proc/self/maps` hanya memuat file-backed mappings + `[stack]`, sehingga pemetaan anonim (termasuk halaman kode/heap dinamis `libanogs.so` sendiri) hilang sama sekali dan `guest_vma_range_ok` menolak akses `/proc/self/mem` / `process_vm_readv` ke area anonim.
-   - **Perbaikan**: Mencatat semua `mmap` anonim di `vm.proc().maps` ([proc.rs](file:///F:/Project/tinydroid/core/src/a64/proc.rs)) serta mendukung `prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME)` (`0x53564d41`) agar label `[anon:...]` muncul akurat di `/proc/self/maps`.
-3. **Link `/proc/self/fd/0..2`, `/proc/self/cwd`, dan Inode Socket**:
-   - Sebelumnya `readlinkat("/proc/self/fd/0..2")` mengembalikan `anon_inode:[eventpoll]`, `readlinkat("/proc/self/cwd")` mengembalikan `-EINVAL` (`-22`), dan semua socket berbagi inode `socket:[9]`.
-   - **Perbaikan**: Memperbaiki `proc_link` ([proc.rs](file:///F:/Project/tinydroid/core/src/a64/proc.rs)) agar `FKind::Null`/`Log` -> `/dev/null`, `Zero` -> `/dev/zero`, `Random` -> `/dev/urandom`, `Event` -> `anon_inode:[eventfd]`, `Timer` -> `anon_inode:[timerfd]`, `Ear` -> `anon_inode:inotify`, menambahkan `/proc/self/cwd`, serta memberi inode unik untuk setiap socket di [vfs.rs](file:///F:/Project/tinydroid/core/src/vfs.rs).
-4. **Kebocoran `"tinydroid/.Ime"` di `Settings.Secure`**:
-   - Memperbarui `sync_device_settings()` di [machine.rs](file:///F:/Project/tinydroid/core/src/machine.rs) agar `secure/default_input_method` dan `secure/enabled_input_methods` menggunakan identifier IME standar Android (`com.google.android.inputmethod.latin/...`) saat masih berisi `"tinydroid"`.
-5. **Verifikasi**:
-   - Build `target/quick/tinydroid.exe` sukses dan seluruh unit test (`30 passed, 0 failed`).
-   - Uji langsung Honkai: Star Rail (55s & 95s dengan `TINYDROID_TRACE_SYSCALL=anogs`) berjalan lancar tanpa fault, melewati pemindaian awal `tid=6` dengan `readlinkat("/proc/self/cwd") = 1`, `/proc/self/fd/0..2 -> /dev/null`, inode socket unik, dan `.text` `libc.so` identik dengan disk.
+### 3.1 Perbesar Code Cache & Cegah Mid-Game Eviction Spike (`core/src/a64/jit/mod.rs`)
+- **Masalah:** Saat buffer kode JIT penuh, `Jit::unlink()` memanggil `Alone::new()` (stop-the-world semua hand) dan membuang `PART = 384 KiB` kode lama. Kode yang masih panas lalu dikompilasi ulang (JIT thrashing -> FPS drop + lag spike berulang).
+- **Solusi:**
+  - Naikkan kapasitas ruang kode JIT (`Space.len`) di Game Mode (mis. 128-256 MiB di host 64-bit) agar seluruh working set game (`libil2cpp.so` + `libunity.so` + `libanogs.so`) muat tanpa eviction berkala.
+  - Sesuaikan threshold `STEP`/`MOST`/`press` di Game Mode supaya tidak cepat menaikkan `enough()` saat working set game memang besar.
+
+### 3.2 Return Address Prediction (Inline RAS) untuk `BL`/`BLR` -> `RET` (`core/src/a64/jit/gen.rs`)
+- **Masalah:** Setiap `RET` saat ini melompat lewat `goal()` (lookup tabel `NEAR` + potensi fallback `LOOKUP` ke Rust). Pada kode C++/IL2CPP yang penuh panggilan fungsi kecil, `RET` adalah sumber besar `LOOKUP` miss dan branch misprediction x86_64.
+- **Solusi:**
+  - Terapkan **software Return Address Stack (RAS)** kecil (mis. ring 8-16 entri pasangan `(guest_ret_pc, host_ret_ip)` di struct `Cpu`) yang di-push saat `BL`/`BLR` dan dicek inline 1 perbandingan saat `RET` (seperti teknik Rosetta 2 / Berberis). Jika cocok, langsung `jmp host_ret_ip` tanpa sentuh tabel `NEAR` atau `LOOKUP`.
+
+### 3.3 Turunkan Instruksi Hot `slow` / `INTP` ke Native x86_64 (`core/src/a64/jit/gen.rs`, `vec.rs`)
+- **Masalah:** Instruksi yang jatuh ke `slow()` atau `INTP` menanggung biaya keluar dari JIT, sinkronisasi flags/register, penalti `c.left -= 30`, dan eksekusi interpreter.
+- **Solusi:**
+  - Berdasarkan hasil profiling Fase 0 (`self.slow` dan `STOP_SAMP`), implementasikan lowering native untuk instruksi paling panas:
+    - Instruksi NEON/SIMD vektor yang sering dipakai Unity/IL2CPP/physics/skinning (mis. horizontal add/pairwise, permute/TBL, FP convert/round, FMA).
+    - Instruksi atomic LSE (`LDADD`, `SWP`, `CAS`, `LDXR`/`STXR` fast path) memakai x86 `LOCK XADD` / `LOCK CMPXCHG`.
+    - Instruksi kripto ARM64 (`AES`, `SHA1`/`SHA256`, `CRC32`, `PMULL`) jika CPU host mendukung AES-NI / SHA-NI / SSE4.2 / PCLMULQDQ (deteksi via CPUID).
+
+### 3.4 Pengurangan Biaya Boundary & Register Allocation (`core/src/a64/jit/gen.rs`)
+- **Solusi:**
+  - Perbesar batas blok/instruksi per unit (`MOST = 384` -> uji 512-768 untuk hot loop) dan izinkan inlining fungsi leaf super-kecil (<= 8 instruksi) saat target `BL` konstan dan sudah dikenal.
+  - Kurangi spill/reload register antar unit yang sering tersambung (*hot trace / superblock*), dan jaga lazy condition flags agar `jf` hanya ditulis bila benar-benar keluar unit atau dibaca lintas blok.
+
+### 3.5 Persistent Hot-PC Profile Cache (Opsional untuk Boot + Gameplay Awal)
+- Simpan daftar PC panas per library (keyed by build-id/file hash) agar saat game dibuka kembali, blok panas langsung dikompilasi begitu tersentuh pertama kali (`enough = 1` untuk PC terdaftar) tanpa periode lag warmup di 1-2 menit pertama gameplay.
+
+### Kriteria Selesai Fase 3
+- `LOOKUP searches`, `slow()` calls, dan `INTP` exits turun > 50%.
+- `flushes` / `thrown out in parts` selama 15 menit gameplay = 0.
+- Average FPS pada scene CPU-bound naik 15-40% dan 1% low meningkat tajam.
 
 ---
 
-## Tahap 7 — Analisis Trace In-Game (`tinydroid-old.log`) & Perbaikan Konsistensi `/proc` + `stat`
+## Fase 4: Multi-Core Native Scaling & Pengurangan Contention `BIG` Lock
 
-Dari log in-game (`ConfirmEnterGame` -> `LoadMap` -> `kill(4321, 9)` di `tid=114`, `libanogs.so+0x2e2c18` setelah respons `<cp-ret>response:0`), teridentifikasi 6 ketidaksesuaian baru yang langsung terjadi pada pemindaian in-game `tid=6`:
+Game modern (Unity Job System, Wwise audio, physics, rendering worker) menjalankan banyak thread paralel secara bersamaan.
 
-1. **`newfstatat("/proc/self/fd/380") = -2` (`-ENOENT`) gagal 3 kali berturut-turut** saat `libanogs.so` memverifikasi FD hasil `openat("/proc/self/maps")` melalui dirfd `/proc/self/fd`.
-   - **Perbaikan**: Di `stat_path()` ([proc.rs](file:///F:/Project/tinydroid/core/src/a64/proc.rs)) menangani `numbered(&p)` sebelum `behind(&p)` serta menyamakan `st_ino` & `size=0` antara `stat("/proc/...")`, `fstat(fd)`, dan `newfstatat("/proc/self/fd/N")` di [vfs.rs](file:///F:/Project/tinydroid/core/src/vfs.rs).
-2. **Inode & `st_dev` `/proc/self/maps` tidak cocok dengan `stat(path)`**:
-   - Sebelumnya `/proc/self/maps` menghasilkan inode palsu (`hash(path) % 99999`) dan `dev = fd:00`, sementara `newfstatat("/system/lib64/libc.so")` & `newfstatat(".../libanogs.so")` mengembalikan inode asli host dengan `st_dev = 1`.
-   - **Perbaikan**: `/proc/self/maps` kini memakai `st_ino` asli dari `stat_path(vm, &n, true)` (dengan cache per-panggilan), dan `stat_out`/`statx_out` melaporkan `st_dev = 0xfd00` (`major=0xfd, minor=0`) agar cocok 100% dengan `fd:00`.
-3. **Segmen kode `/system/bin/linker64` di `/proc/self/maps` berizin `rw-p` (bukan `r-xp`)**:
-   - **Perbaikan**: `load_elf()` di [proc.rs](file:///F:/Project/tinydroid/core/src/a64/proc.rs) kini menerapkan izin segmen ELF `p_flags` (`PF_R`/`PF_W`/`PF_X`) lewat `protect_maps()`.
-4. **Fragmentasi `/proc/self/maps` hingga 13.631 baris**:
-   - **Perbaikan**: Menggabungkan (coalesce) VMA anonim bersebelahan dengan `(name, prot)` yang sama seperti kernel Linux.
-5. **Kebocoran string internal `tcp 0.0.0.0 1221` di `/proc/self/fd/6`**:
-   - **Perbaikan**: `proc_link()` mengabaikan string `behind()` yang tidak diawali `/` sehingga FD socket loopback tetap melaporkan `socket:[ino]`.
-6. **`FDSize: 256` di `/proc/self/status` saat FD ke-380 terbuka**:
-   - **Perbaikan**: `FDSize` kini dihitung dinamis (`fds.len().next_power_of_two().max(256)`).
-7. **Verifikasi Akhir In-Game**:
-   - Honkai: Star Rail berhasil melewati seluruh alur `app -> loading -> login -> start -> ingame` (`ConfirmEnterGame` + `LoadMap`) dan berjalan normal di dalam game tanpa terpicu `kill(pid, 9)` dari `libanogs.so`.
+### 4.1 Keluarkan Syscall Ringan dari `BIG` Lock (`core/src/hands.rs`, `core/src/a64/proc.rs`)
+- **Masalah:** Semua worker hand harus mengambil `BIG: Mutex<()>` setiap kali keluar dari kode native ke syscall, sehingga ketika Hand 0 sedang sibuk di Java/Binder/OpenGL, thread worker native ikut antre di `take()`.
+- **Solusi:**
+  - Evaluasi jalur lock-free atau lock terpisah (fine-grained) untuk syscall berfrekuensi sangat tinggi yang tidak menyentuh state Java/UI:
+    - `clock_gettime` / `gettimeofday` (pakai monotonic clock host langsung tanpa `BIG` lock).
+    - `getpid` / `gettid` / `sched_yield`.
+    - `futex` (`FUTEX_WAIT` / `FUTEX_WAKE`) dengan tabel futex ber-lock ringan sendiri (terpisah dari `BIG`), karena Unity Job System & IL2CPP memakai futex ribuan kali per detik.
 
+### 4.2 Tuning Penjadwalan Worker Hand (`core/src/hands.rs`)
+- **Solusi:**
+  - Pastikan jumlah worker hand adaptif terhadap core fisik host (hindari oversubscription di CPU 6C/12T agar tidak berebut core dengan driver OpenGL/AMD/NVIDIA dan DWM Windows).
+  - Kurangi thrashing `crowd` on/off (`QUIET` window di Game Mode diperpanjang) agar worker hand tidak bolak-balik tidur dan bangun saat frame rate tinggi.
+  - Uji penyesuaian `AWAKE` spin window dan prioritas thread render/main (`THREAD_PRIORITY_ABOVE_NORMAL` khusus thread utama game jika membantu kestabilan frame time).
 
+### 4.3 Kurangi Pause Java GC & Pengalihan Thread (`core/src/moves.rs`, `core/src/visits.rs`)
+- Sesuai `docs/roadmap.md`, hindari membuka halaman terkompresi (`cold.rs`) saat GC Java mencari referensi pada region yang sedang dikosongkan, agar micro-pause GC di background SDK/Java tidak mengganggu render thread game.
 
+### Kriteria Selesai Fase 4
+- Waktu tunggu `BIG` lock (`WAITED` bucket > 100 us) turun signifikan saat gameplay multi-thread berat.
+- Frame time lebih stabil di area ramai (banyak NPC, partikel, audio, dan job thread).
 
+---
+
+## Fase 5: Frame Pacing, High Refresh Rate, & Jalur Vulkan Desktop
+
+### 5.1 Frame Pacing & VSync Halus di Windows (`host/src/win/gl.rs`, `host/src/win/window.rs`)
+- **Masalah:** `wglSwapIntervalEXT(0)` mencegah blocking di `SwapBuffers`, namun tanpa pacing yang rapi terhadap VBlank/Choreographer dapat menghasilkan micro-stutter (frame delivery tidak merata 8ms-25ms-8ms).
+- **Solusi:**
+  - Sinkronkan interval `Choreographer` / `Display` Android dengan refresh rate aktual monitor host (60 / 90 / 120 / 144 Hz), bukan hardcoded 60 Hz saja.
+  - Tambahkan opsi pacing mode (mis. `vsync` / `mailbox` / `unlocked` / frame limiter akurat berbasis `QueryPerformanceCounter` + spin-tail 0.5 ms terakhir) agar frame time rata (flat frame-time graph).
+
+### 5.2 Akselerasi & Pematangan Jalur Vulkan (`core/src/a64/vk.rs`, `core/src/vk.rs`, `host/src/win/vk.rs`)
+- **Alasan:** Di Windows, driver OpenGL (terutama AMD/Intel) memiliki overhead single-thread driver lebih tinggi dibanding Vulkan. Game Unity/Unreal modern yang mendukung Vulkan bisa mendapatkan lonjakan FPS dan stabilitas jauh lebih baik dengan Vulkan passthrough + pipeline cache disk.
+- **Langkah:**
+  - Audit kelengkapan ekstensi Vulkan mobile vs desktop (swapchain, pipeline cache, descriptor, sync2, ASTC fallback/emulation bila perlu).
+  - Uji coba langsung di 2-3 game Unity/Unreal dengan mode Vulkan vs OpenGL ES dan bandingkan 1% low FPS.
+
+### Kriteria Selesai Fase 5
+- Grafik frame time rata tanpa pola zig-zag (judder).
+- Game yang mendukung 60/90/120 FPS berjalan mulus mengikuti refresh rate monitor.
+
+---
+
+## Fase 6: Validasi Kompatibilitas, Regresi, & Benchmark Final
+
+1. **Audit `AGENTS.md`:**
+   - Pastikan tidak ada perubahan yang merusak `hle::shadow`, `/proc`, VMA, `DeviceProfile`, `TINYDROID_TRACE_SYSCALL`, atau `sandbox/`.
+2. **Build & Test:**
+   - `cargo build --profile quick -p tinydroid`
+   - `cargo test --profile quick -p tinydroid -- --test-threads=1`
+   - `cargo build --release -p tinydroid` (LTO untuk benchmark final)
+3. **Matrix Benchmark Final (Before vs After per Fase):**
+   - Uji minimal 3 skenario di build `--release`:
+     - **Game 3D berat (Honkai: Star Rail):** boot time, idle town FPS, combat/skill heavy 1% low FPS, jumlah spike > 33 ms dalam 3 menit.
+     - **Game 2D/action cepat (Geometry Dash Lite / Soul Knight):** konsistensi frame pacing & input latency.
+     - **App non-game (Aurora Store / microG):** pastikan tidak ada regresi konsumsi RAM atau stabilitas.
+
+---
+
+## Ringkasan Urutan Eksekusi Rekomendasi (ROI Tertinggi ke Lanjutan)
+
+| Urutan | Fokus | Dampak Utama |
+|---|---|---|
+| **1** | **Fase 0** (Frame time profiler + spike tagger + trace `slow`/`STOP_SAMP`) | Menemukan bottleneck nyata dengan data, bukan tebak-tebakan |
+| **2** | **Fase 1.1 & 1.3** (Throttle `reclaim()`/`cold.rs` di Game Mode + rapikan `Eye::see()`) | Hilangkan lag spike mendadak akibat `quiet()` re-fault |
+| **3** | **Fase 2.1 & 2.2** (ASTC SIMD/paralel + auto `glMaxShaderCompilerThreadsKHR` + disk shader cache) | Hilangkan stutter saat load map, karakter, dan efek skill baru |
+| **4** | **Fase 3.1, 3.2, 3.3** (Code cache lebih besar + inline RAS untuk `RET` + lowering hot `slow` opcodes) | Naikkan Average FPS & 1% Low FPS secara drastis |
+| **5** | **Fase 4.1 & 4.2** (Lock-free `clock_gettime`/fine-grained `futex` + tuning worker hand) | Stabilkan FPS di scene ramai multi-thread |
+| **6** | **Fase 5** (High refresh rate pacing + pematangan Vulkan desktop) | Frame time super rata & lonjakan performa game modern |

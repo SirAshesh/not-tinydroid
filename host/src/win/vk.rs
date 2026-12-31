@@ -1489,7 +1489,7 @@ mod test {
     #[test]
     fn a64_jit_rsb_edge_cases() {
         use tinydroid_core::a64::cpu::{Cpu, Stop};
-        let _ = crate::os::code::provide(128 << 20, false, 0);
+        let _ = if !tinydroid_core::a64::jit::on() { crate::os::code::provide(256 << 20, false, 0) } else { Ok(()) };
         tinydroid_core::a64::jit::game(true);
         let sentinel = [0xd440_0000u32, 0]; // hlt #0
 
@@ -1588,5 +1588,249 @@ mod test {
         ];
         let c = run(&mismatch, &|c| { c.x[0] = 2000; c.x[1] = 0; });
         assert_eq!(c.x[1], 2000 * 7, "modified x30 RSB mismatch fallback failed");
+    }
+
+    #[test]
+    fn fase3_jit_lse_atomics_native() {
+        use tinydroid_core::a64::cpu::{Cpu, Stop};
+        let _ = if !tinydroid_core::a64::jit::on() { crate::os::code::provide(256 << 20, false, 0) } else { Ok(()) };
+        tinydroid_core::a64::jit::game(true);
+        let sentinel = [0xd440_0000u32, 0]; // hlt #0
+
+        let run = |code: &[u32], init: &dyn Fn(&mut Cpu)| -> Cpu {
+            let mut stack = vec![0u64; 4096];
+            let mut c = Cpu::default();
+            c.x[30] = sentinel.as_ptr() as u64;
+            c.sp = (stack.as_mut_ptr() as u64 + 4096 * 8 - 64) & !15;
+            c.pc = code.as_ptr() as u64;
+            init(&mut c);
+            loop {
+                let (s, _) = c.run(500_000);
+                if s == Stop::Hle(0) { break; }
+                assert_eq!(s, Stop::Budget, "unexpected stop: {s:?} at pc={:#x}", c.pc);
+            }
+            c
+        };
+
+        let slow_before: u32 = tinydroid_core::a64::jit::jit().unwrap().slow.values().sum();
+
+        // Loop executing native LSE atomics (LDADDAL, LDSETAL, LDCLRAL, LDEORAL, SWPAL, CASAL, LDAPR)
+        // x0 = ptr to u64 slot, x9 = loop count
+        let lse_loop: [u32; 16] = [
+            0xf8e1_0002, // 0: ldaddal x1, x2, [x0]     (slot += 3, x2 = old)
+            0xf8e3_3004, // 1: ldsetal x3, x4, [x0]     (slot |= 0x100, x4 = old)
+            0xf8e3_1005, // 2: ldclral x3, x5, [x0]     (slot &= !0x100, x5 = old)
+            0xf8e6_2007, // 3: ldeoral x6, x7, [x0]     (slot ^= 0x20, x7 = old)
+            0xf8e6_2007, // 4: ldeoral x6, x7, [x0]     (slot ^= 0x20 -> restores)
+            0xf8e8_800a, // 5: swpal   x8, x10, [x0]    (slot = x8, x10 = old)
+            0xf8ea_800b, // 6: swpal   x10, x11, [x0]   (slot = old, x11 = x8)
+            0xf8bf_c00c, // 7: ldapr   x12, [x0]        (x12 = slot)
+            0xaa0c_03ed, // 8: mov     x13, x12         (expected = slot)
+            0x9100_058e, // 9: add     x14, x12, #1     (desired = slot + 1)
+            0xc8ed_fc0e, // 10: casal  x13, x14, [x0]   (if slot==x13 { slot=x14 }; x13 = old)
+            0xf100_0529, // 11: subs   x9, x9, #1
+            0x54ff_fe81, // 12: b.ne   -48 (idx 0)
+            0xd65f_03c0, // 13: ret
+            0xd503_201f,
+            0xd503_201f,
+        ];
+        let mut slot = 10u64;
+        let ptr = &mut slot as *mut u64 as u64;
+        let c = run(&lse_loop, &|c| {
+            c.x[0] = ptr;
+            c.x[1] = 3;
+            c.x[3] = 1u64 << 40;
+            c.x[6] = 1u64 << 41;
+            c.x[8] = 0xdead_beef;
+            c.x[9] = 5000;
+        });
+        // Each iteration: +3 (LDADDAL), +1 (CASAL) => +4 * 5000 = +20000
+        assert_eq!(slot, 10 + 5000 * 4, "LSE 64-bit atomic loop mismatch");
+        assert_eq!(c.x[11], 0xdead_beef, "SWPAL roundtrip mismatch");
+        assert_eq!(c.x[13], slot - 1, "CASAL 64-bit returned wrong old value");
+
+        // Verify 32-bit CASAL zero-extends upper 32 bits of Rs on BOTH success and failure!
+        let cas32_prog: [u32; 6] = [
+            0x88e1_fc02, // 0: casal w1, w2, [x0]  (expected=w1, desired=w2, out -> w1)
+            0x88e3_fc04, // 1: casal w3, w4, [x0]  (mismatch case: out -> w3)
+            0xd65f_03c0, // 2: ret
+            0xd503_201f, 0xd503_201f, 0xd503_201f,
+        ];
+        let mut slot32 = 0x1234_5678u32;
+        let ptr32 = &mut slot32 as *mut u32 as u64;
+        let c2 = run(&cas32_prog, &|c| {
+            c.x[0] = ptr32;
+            c.x[1] = 0xffff_ffff_1234_5678; // dirty upper 32 bits!
+            c.x[2] = 0x8765_4321;
+            c.x[3] = 0xffff_ffff_0000_0001; // dirty upper 32 bits, won't match!
+            c.x[4] = 0x9999_9999;
+        });
+        assert_eq!(slot32, 0x8765_4321);
+        assert_eq!(c2.x[1], 0x1234_5678, "32-bit CASAL success must zero-extend upper 32 bits of Rs");
+        assert_eq!(c2.x[3], 0x8765_4321, "32-bit CASAL failure must return zero-extended old value");
+
+        // Confirm zero instructions fell back to `slow()` for these LSE opcodes
+        let slow_after: u32 = tinydroid_core::a64::jit::jit().unwrap().slow.values().sum();
+        assert_eq!(slow_after, slow_before, "LSE atomics must lower natively without falling back to slow()");
+    }
+
+    #[test]
+    fn fase4_lockless_getpid_and_futex_fastpaths() {
+        use tinydroid_core::a64::cpu::{Cpu, Stop};
+        use tinydroid_core::a64::proc::futex_fast_stats;
+        let _ = if !tinydroid_core::a64::jit::on() { crate::os::code::provide(256 << 20, false, 0) } else { Ok(()) };
+        tinydroid_core::a64::jit::game(true);
+        let sentinel = [0xd440_0000u32, 0]; // hlt #0
+
+        // 1. Lock-free getpid (nr=172), FUTEX_WAKE (op=0x81, 0 waiters), FUTEX_WAIT EAGAIN (op=0x80, *addr != val)
+        let prog: [u32; 16] = [
+            0xd280_1588, // 0: mov x8, #172 (getpid)
+            0xd400_0001, // 1: svc #0
+            0xaa00_03ea, // 2: mov x10, x0 (save pid)
+            0xd280_0c48, // 3: mov x8, #98 (futex)
+            0xaa13_03e0, // 4: mov x0, x19 (uaddr)
+            0xd280_1021, // 5: mov x1, #0x81 (FUTEX_WAKE_PRIVATE)
+            0xd280_0022, // 6: mov x2, #1
+            0xd400_0001, // 7: svc #0 -> must be lock-free 0!
+            0xaa00_03eb, // 8: mov x11, x0
+            0xaa13_03e0, // 9: mov x0, x19 (uaddr)
+            0xd280_1001, // 10: mov x1, #0x80 (FUTEX_WAIT_PRIVATE)
+            0xd280_0042, // 11: mov x2, #2 (*uaddr is 1 != 2 -> EAGAIN!)
+            0xd400_0001, // 12: svc #0 -> must be lock-free -11!
+            0xaa00_03ec, // 13: mov x12, x0
+            0xd65f_03c0, // 14: ret
+            0xd503_201f,
+        ];
+        let (w0, e0) = futex_fast_stats();
+        let mut word = 1u32;
+        let mut stack = vec![0u64; 1024];
+        let mut c = Cpu::default();
+        c.x[30] = sentinel.as_ptr() as u64;
+        c.sp = (stack.as_mut_ptr() as u64 + 1024 * 8 - 64) & !15;
+        c.pc = prog.as_ptr() as u64;
+        c.x[19] = &mut word as *mut u32 as u64;
+        c.tid = 42;
+        c.pid = 777;
+        c.futex_ok = true;
+        let (s, _) = c.run(50_000);
+        assert_eq!(s, Stop::Hle(0), "all 3 syscalls must complete lock-free without Stop::Svc");
+        assert_eq!(c.x[10], 777, "lock-free getpid mismatch");
+        assert_eq!(c.x[11], 0, "lock-free FUTEX_WAKE with 0 waiters must return 0");
+        assert_eq!(c.x[12] as i64, -11, "lock-free FUTEX_WAIT mismatch must return -EAGAIN");
+        let (w1, e1) = futex_fast_stats();
+        assert_eq!(w1, w0 + 1);
+        assert_eq!(e1, e0 + 1);
+
+        // 2. When *uaddr == expected on FUTEX_WAIT, it MUST trap to Stop::Svc so the thread blocks properly!
+        let wait_block: [u32; 4] = [
+            0xd280_0c48, // mov x8, #98
+            0xd400_0001, // svc #0
+            0xd65f_03c0, // ret
+            0xd503_201f,
+        ];
+        let mut c2 = Cpu::default();
+        c2.x[30] = sentinel.as_ptr() as u64;
+        c2.sp = c.sp;
+        c2.pc = wait_block.as_ptr() as u64;
+        c2.x[0] = &mut word as *mut u32 as u64;
+        c2.x[1] = 0x80; // FUTEX_WAIT_PRIVATE
+        c2.x[2] = 1;    // matches *uaddr == 1!
+        c2.tid = 42;
+        c2.futex_ok = true;
+        let (s2, _) = c2.run(10_000);
+        assert_eq!(s2, Stop::Svc, "matching FUTEX_WAIT must exit to kernel Stop::Svc to sleep");
+    }
+
+    #[test]
+    fn fase5_frame_pacer_high_refresh_and_vk_pipeline_cache() {
+        use std::time::Instant;
+        use tinydroid_core::fw::pulse;
+
+        // 1. High refresh rate dynamic Game Mode fit() across 60/90/120/144/165/240/360 Hz monitors
+        for (hz, exp) in [(60.0, 1), (90.0, 1), (120.0, 1), (144.0, 1), (165.0, 1), (240.0, 1), (360.0, 2)] {
+            let fine = (1e9 / hz) as u64;
+            assert_eq!(pulse::fit(fine, 0, true), Some(exp), "dynamic Game Mode fit failed at {hz} Hz");
+        }
+
+        // 2. QPC FramePacer with 0.5ms spin-tail at 120 Hz (8.333 ms/frame)
+        let mut pacer = crate::os::window::FramePacer::new();
+        let period_ns = 1_000_000_000u64 / 120; // 8_333_333 ns
+        pacer.pace(period_ns); // prime phase
+        let t0 = Instant::now();
+        let mut dts_ms = Vec::with_capacity(10);
+        let mut prev = t0;
+        for _ in 0..10 {
+            pacer.pace(period_ns);
+            let now = Instant::now();
+            dts_ms.push((now - prev).as_secs_f64() * 1000.0);
+            prev = now;
+        }
+        let avg_ms = dts_ms.iter().sum::<f64>() / dts_ms.len() as f64;
+        assert!(
+            (avg_ms - 8.333).abs() < 2.0,
+            "120 Hz QPC FramePacer avg={avg_ms:.2} ms out of tolerance (samples={dts_ms:?})"
+        );
+        eprintln!("Fase 5 QPC 120 Hz FramePacer: avg={avg_ms:.2} ms (target 8.33 ms)");
+
+        // 3. Vulkan dynamic vkGetRefreshCycleDurationGOOGLE + transparent persistent disk VkPipelineCache
+        if open().is_err() { return; }
+        let mut vm = Vm::new(Box::new(TestHost));
+        let tid = vm.new_thread("vk-fase5");
+        vm.cur = &mut **vm.threads[tid as usize].as_mut().unwrap();
+
+        let tmp_dir = std::env::temp_dir().join(format!("td_vk_pcache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        vk::set_pipeline_cache_dir(Some(tmp_dir.clone()));
+
+        #[repr(C)] struct AppInfo { s_type: u32, p_next: *const c_void, app: *const c_char, app_v: u32, eng: *const c_char, eng_v: u32, api_v: u32 }
+        #[repr(C)] struct InstInfo { s_type: u32, p_next: *const c_void, flags: u32, app: *const AppInfo, lc: u32, l: *const *const c_char, ec: u32, e: *const *const c_char }
+        let app = AppInfo { s_type: 0, p_next: ptr::null(), app: c"td-fase5".as_ptr(), app_v: 1, eng: c"td".as_ptr(), eng_v: 1, api_v: 1 << 22 | 1 << 12 };
+        let ici = InstInfo { s_type: 1, p_next: ptr::null(), flags: 0, app: &app, lc: 0, l: ptr::null(), ec: 0, e: ptr::null() };
+        let mut inst = 0u64;
+        assert_eq!(call(&mut vm, 0, 0, "vkCreateInstance", &[&ici as *const InstInfo as u64, 0, &mut inst as *mut u64 as u64]) as i32, 0);
+
+        let mut pc = 0u32;
+        call(&mut vm, inst, 0, "vkEnumeratePhysicalDevices", &[inst, &mut pc as *mut u32 as u64, 0]);
+        if pc > 0 {
+            let mut pdevs = vec![0u64; pc as usize];
+            call(&mut vm, inst, 0, "vkEnumeratePhysicalDevices", &[inst, &mut pc as *mut u32 as u64, pdevs.as_mut_ptr() as u64]);
+            let pdev = pdevs[0];
+
+            #[repr(C)] struct QInfo { s_type: u32, p_next: *const c_void, flags: u32, family: u32, count: u32, prio: *const f32 }
+            #[repr(C)] struct DevInfo { s_type: u32, p_next: *const c_void, flags: u32, qc: u32, q: *const QInfo, lc: u32, l: *const *const c_char, ec: u32, e: *const *const c_char, feat: *const c_void }
+            let prio = 1.0f32;
+            let qi = QInfo { s_type: 2, p_next: ptr::null(), flags: 0, family: 0, count: 1, prio: &prio };
+            let dci = DevInfo { s_type: 3, p_next: ptr::null(), flags: 0, qc: 1, q: &qi, lc: 0, l: ptr::null(), ec: 0, e: ptr::null(), feat: ptr::null() };
+            let mut dev = 0u64;
+            assert_eq!(call(&mut vm, inst, 0, "vkCreateDevice", &[pdev, &dci as *const DevInfo as u64, 0, &mut dev as *mut u64 as u64]) as i32, 0);
+
+            // Dynamic refresh duration reflects pulse rate (144 Hz -> ~6.944 ms)
+            vm.ext.fw.pulse.set(144, true);
+            let mut dur144 = 0u64;
+            assert_eq!(call(&mut vm, inst, dev, "vkGetRefreshCycleDurationGOOGLE", &[dev, 1, &mut dur144 as *mut u64 as u64]) as i32, 0);
+            assert!(dur144.abs_diff(6_944_444) < 10_000, "expected ~6.944ms at 144Hz, got {dur144} ns");
+
+            // Cold create + destroy persists pipeline cache blob to disk
+            let (hits0, saves0) = vk::pipeline_cache_stats();
+            #[repr(C)] struct PCacheCi { s_type: u32, p_next: *const c_void, flags: u32, size: usize, data: *const c_void }
+            let pci = PCacheCi { s_type: 17, p_next: ptr::null(), flags: 0, size: 0, data: ptr::null() };
+            let mut pc1 = 0u64;
+            assert_eq!(call(&mut vm, inst, dev, "vkCreatePipelineCache", &[dev, &pci as *const PCacheCi as u64, 0, &mut pc1 as *mut u64 as u64]) as i32, 0);
+            call(&mut vm, inst, dev, "vkDestroyPipelineCache", &[dev, pc1, 0]);
+            let (_, saves1) = vk::pipeline_cache_stats();
+            assert!(saves1 > saves0, "destroying pipeline cache must persist blob to disk");
+
+            // Second empty create must transparently seed from persisted disk cache!
+            let mut pc2 = 0u64;
+            assert_eq!(call(&mut vm, inst, dev, "vkCreatePipelineCache", &[dev, &pci as *const PCacheCi as u64, 0, &mut pc2 as *mut u64 as u64]) as i32, 0);
+            let (hits1, _) = vk::pipeline_cache_stats();
+            assert!(hits1 > hits0, "second empty vkCreatePipelineCache must hit persistent disk cache");
+            call(&mut vm, inst, dev, "vkDestroyPipelineCache", &[dev, pc2, 0]);
+
+            call(&mut vm, inst, dev, "vkDestroyDevice", &[dev, 0]);
+        }
+        call(&mut vm, inst, 0, "vkDestroyInstance", &[inst, 0]);
+        vk::set_pipeline_cache_dir(None);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

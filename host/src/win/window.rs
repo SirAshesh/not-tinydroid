@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 /// What the window wants from the program
 #[derive(Debug, Clone, PartialEq)]
-pub enum Ask { Install(String), Say(String), /* an address from the browser */ Link(String), Net, Fps(u32), /* hold it another way */ Turn, /* count pictures */ Meter, /* fill the monitor */ Full(bool), Game(&'static str), Close }
+pub enum Ask { Install(String), Say(String), /* an address from the browser */ Link(String), Net, Controls, KeymapReload(bool), Screen(Option<(i32, i32, i32)>), Fps(u32), /* hold it another way */ Turn, /* count pictures */ Meter, /* fill the monitor */ Full(bool), Game(&'static str), Close }
 enum In { Touch(i32, f32, f32), /* where the mouse is, how far to go, whether that is a notch of a wheel */ Wheel(f32, f32, f32, f32, bool), /* down or up, code, shift and the like */ Key(bool, i32, i32), Text(String), /* what an input method is working on */ Half(String) }
 struct State {
     wnd: H, tick: H, dev: (i32, i32), dots: i32, bar: i32, client: (i32, i32), at: Rect,
@@ -45,6 +45,8 @@ const DARK: u32 = 0x1c0f0a; // colours are 0xBBGGRR here
 const LIGHT: u32 = 0xffe7db;
 const DIM: u32 = 0x8f7d6b;
 const LIT: u32 = 0x432418;
+const ACCENT: u32 = 0xc3571f; // #1f57c3 (Tinydroid KeyEditor Browse.BLUE)
+const WHITE: u32 = 0xffffff;
 /// The successor shows itself: this process is not needed any more.
 const GONE: u32 = 0x8001;
 
@@ -151,6 +153,7 @@ unsafe fn follow() {
     if !t.big && IsZoomed(t.wnd) == 0 && IsIconic(t.wnd) == 0 { let mut r = Rect::default(); GetWindowRect(t.wnd, &mut r); shape(r); }
     layout();
     InvalidateRect(t.wnd, std::ptr::null(), 0);
+    super::keymap::sync_bounds();
 }
 /// The whole monitor for the picture, or a window again. The device stays as it is.
 unsafe fn fill(on: bool) {
@@ -172,6 +175,7 @@ unsafe fn fill(on: bool) {
     }
     layout();
     InvalidateRect(t.wnd, std::ptr::null(), 0);
+    super::keymap::sync_bounds();
 }
 /// As it was left the last time this app ran
 pub fn full(on: bool) { let t = s(); if t.shown { unsafe { fill(on); } } else { t.wish = on; } }
@@ -314,31 +318,88 @@ pub fn show(all: &IRect, part: &IRect, px: &[u8], stride: usize, more: bool) {
     if parts.all().contains(&IRect::new(0, 0, w, h)) { t.whole = true; }
     if t.shown && (t.whole || fits()) { carry::go(job(Some(parts)), t.when); }
 }
-const BUTTONS: usize = 6;
-/// Where they begin, in hundredths of the width
-const PARTS: [i32; BUTTONS + 1] = [0, 13, 26, 41, 63, 81, 100];
-/// The rates to choose from (tinydroid.Prefs has the same ones)
-const RATES: [u32; 5] = [0, 30, 60, 90, 120];
+const BUTTONS: usize = 8;
+/// Where they begin, in hundredths of the width (Back=0 and Home=1 keep their indices for check.rs)
+const PARTS: [i32; BUTTONS + 1] = [0, 9, 18, 30, 44, 56, 72, 86, 100];
+/// The rates to choose from (including 144 Hz high-refresh desktop monitors)
+const RATES: [u32; 6] = [0, 30, 60, 90, 120, 144];
 /// The middle of a button, in hundredths of the width (check.rs presses them)
 pub fn middle(i: i32) -> i32 { (PARTS[i as usize] + PARTS[i as usize + 1]) / 2 }
+/// Queue an action from child UI overlays (such as the control-mapping editor).
+pub fn push_ask(a: Ask) { s().asks.push(a); wake(); }
 fn button(x: i32, y: i32) -> i32 { let t = s(); if y < bar_top() || y >= t.client.1 || x < 0 || x >= t.client.0 { -1 } else { let p = x * 100 / t.client.0.max(1); PARTS.iter().rposition(|q| *q <= p).unwrap_or(0).min(BUTTONS - 1) as i32 } }
 unsafe fn draw_bar(dc: H) {
     let t = s();
     // smaller letters in a window that is not so wide
-    if t.font == 0 { t.font = CreateFontW(-(15 * t.bar / 44).min(t.client.0 / 40).max(9), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr()); }
-    let (dark, lit) = (CreateSolidBrush(DARK), CreateSolidBrush(LIT));
+    if t.font == 0 { t.font = CreateFontW(-(15 * t.bar / 44).min(t.client.0 / 50).max(9), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr()); }
+    let (dark, lit, accent) = (CreateSolidBrush(DARK), CreateSolidBrush(LIT), CreateSolidBrush(ACCENT));
     let old = SelectObject(dc, t.font);
     SetBkMode(dc, 1);
     let rate = if t.fps == 0 { tr!("Dynamic FPS").to_string() } else { format!("{} FPS", t.fps) };
-    for (i, n) in [tr!("Back"), tr!("Home"), tr!("Open APK"), if t.net { tr!("Network on") } else { tr!("Network off") }, &rate, if t.big { tr!("Window") } else { tr!("Full screen") }].iter().enumerate() {
+    let res = format!("{}x{}", t.dev.0, t.dev.1);
+    let mapping = super::keymap::is_open();
+    for (i, n) in [tr!("Back"), tr!("Home"), tr!("Open APK"), if t.net { tr!("Network on") } else { tr!("Network off") }, tr!("Controls"), &res, &rate, if t.big { tr!("Window") } else { tr!("Full screen") }].iter().enumerate() {
         let mut r = Rect { l: t.client.0 * PARTS[i] / 100, t: bar_top(), r: t.client.0 * PARTS[i + 1] / 100, b: t.client.1 };
-        FillRect(dc, &r, if t.hover == i as i32 { lit } else { dark });
-        SetTextColor(dc, if i == 3 && !t.net { DIM } else { LIGHT });
+        let bg = if i == 4 && mapping { accent } else if t.hover == i as i32 { lit } else { dark };
+        FillRect(dc, &r, bg);
+        SetTextColor(dc, if i == 4 && mapping { WHITE } else if i == 3 && !t.net { DIM } else { LIGHT });
         DrawTextW(dc, wide(n).as_ptr(), -1, &mut r, 0x8025);
     }
     SelectObject(dc, old);
     DeleteObject(dark);
     DeleteObject(lit);
+    DeleteObject(accent);
+}
+/// Fill a popup menu with Tinydroid's screen resolution presets + Custom resolution dialog entry.
+unsafe fn fill_screen_menu(sub: H) {
+    let saved = super::screen_ui::load_saved(&data());
+    let mut matched_preset = false;
+    for (idx, &(pw, ph, pd, label)) in super::screen_ui::PRESETS.iter().enumerate() {
+        if idx == 1 || idx == 6 {
+            AppendMenuW(sub, 0x800, 0, wide("").as_ptr());
+        }
+        let is_cur = match saved {
+            None => pw == 0,
+            Some((sw, sh, sd)) => (sw, sh, sd) == (pw, ph, pd),
+        };
+        if is_cur { matched_preset = true; }
+        let text = if idx == 0 { tr!("Auto (fits monitor)").to_string() } else { label.to_string() };
+        AppendMenuW(sub, if is_cur { 8 } else { 0 }, 30 + idx, wide(&text).as_ptr());
+    }
+    AppendMenuW(sub, 0x800, 0, wide("").as_ptr());
+    let custom_label = match saved {
+        Some((sw, sh, sd)) if !matched_preset => format!("{} ({sw}x{sh}, {sd} DPI)", tr!("Custom resolution...")),
+        _ => tr!("Custom resolution...").to_string(),
+    };
+    AppendMenuW(sub, if saved.is_some() && !matched_preset { 8 } else { 0 }, 49, wide(&custom_label).as_ptr());
+}
+/// Handle a chosen screen resolution menu ID (`30..=39` presets or `49` custom dialog).
+unsafe fn handle_screen_choice(i: i32) {
+    let t = s();
+    match i {
+        30..=39 => {
+            let (pw, ph, pd, _) = super::screen_ui::PRESETS[i as usize - 30];
+            t.asks.push(Ask::Screen(if pw == 0 { None } else { Some((pw, ph, pd)) }));
+        }
+        49 => {
+            if let Some(spec) = super::screen_ui::prompt_custom(t.wnd, t.dev.0, t.dev.1, t.dots) {
+                t.asks.push(Ask::Screen(Some(spec)));
+            }
+        }
+        _ => {}
+    }
+}
+/// Direct popup menu over the resolution button on the bottom bar.
+unsafe fn choose_screen() {
+    let t = s();
+    let m = CreatePopupMenu();
+    if m == 0 { return; }
+    fill_screen_menu(m);
+    let mut p = Point { x: t.client.0 * PARTS[6] / 100, y: bar_top() - 8 };
+    ClientToScreen(t.wnd, &mut p);
+    let i = TrackPopupMenu(m, 0x128, p.x, p.y, 0, t.wnd, 0);
+    DestroyMenu(m);
+    handle_screen_choice(i);
 }
 /// Which rate, and what else there is to choose: a menu over the button
 unsafe fn choose() {
@@ -350,19 +411,162 @@ unsafe fn choose() {
     more(0x800, 0, "");
     for (i, x) in [tr!("Game mode: automatic"), tr!("Game mode: on"), tr!("Game mode: off")].iter().enumerate() { more(if t.how == i as u8 { 8 } else { 0 }, 20 + i, x); }
     more(0x800, 0, "");
-    for (id, x, key) in [(10, tr!("Rotate screen"), "Ctrl+R"), (11, tr!("Show FPS"), "F10"), (12, if t.big { tr!("Exit full screen") } else { tr!("Full screen") }, "F11")] { more(0, id, &format!("{x}\t{key}")); }
-    let mut p = Point { x: t.client.0 * PARTS[5] / 100, y: bar_top() - 8 };
+    let sub = CreatePopupMenu();
+    if sub != 0 {
+        fill_screen_menu(sub);
+        AppendMenuW(m, 0x10, sub as usize, wide(tr!("Screen resolution")).as_ptr());
+    }
+    more(0x800, 0, "");
+    for (id, x, key) in [(13, tr!("Keys for games"), "Ctrl+Shift+F9"), (10, tr!("Rotate screen"), "Ctrl+R"), (11, tr!("Show FPS"), "F10"), (12, if t.big { tr!("Exit full screen") } else { tr!("Full screen") }, "F11")] { more(0, id, &format!("{x}\t{key}")); }
+    let mut p = Point { x: t.client.0 * PARTS[7] / 100, y: bar_top() - 8 };
     ClientToScreen(t.wnd, &mut p);
     // it answers when something was chosen; meanwhile the device goes on with a timer
     let i = TrackPopupMenu(m, 0x128, p.x, p.y, 0, t.wnd, 0);
     DestroyMenu(m);
-    match i { 1..=5 => t.asks.push(Ask::Fps(RATES[i as usize - 1])), 10 => t.asks.push(Ask::Turn), 11 => t.asks.push(Ask::Meter), 12 => toggle(), 20..=22 => t.asks.push(Ask::Game(["auto", "on", "off"][i as usize - 20])), _ => {} }
+    match i {
+        1..=6 => t.asks.push(Ask::Fps(RATES[i as usize - 1])),
+        10 => t.asks.push(Ask::Turn),
+        11 => t.asks.push(Ask::Meter),
+        12 => toggle(),
+        13 => t.asks.push(Ask::Controls),
+        20..=22 => t.asks.push(Ask::Game(["auto", "on", "off"][i as usize - 20])),
+        30..=39 | 49 => handle_screen_choice(i),
+        _ => {}
+    }
 }
 /// Which of the three was chosen for games: 0 as the app is, 1 always, 2 never
 pub fn chosen(n: u8) { s().how = n; }
 unsafe fn toggle() { let on = !s().big; fill(on); s().asks.push(Ask::Full(on)); }
 /// What the device runs with now
 pub fn fps(n: u32) { let t = s(); if t.fps != n { t.fps = n; if t.shown { bar_changed(); } } }
+/// Current UI/CLI target FPS (`0` = dynamic/uncapped).
+pub fn current_fps() -> u32 { s().fps }
+
+/// Frame pacing policy configured via `TINYDROID_PACING`:
+/// - `auto` (default): `wglSwapIntervalEXT(0)` + QPC spin-tail when a fixed FPS target is set, uncapped when Dynamic.
+/// - `unlocked` / `off`: zero pacing sleep, `wglSwapIntervalEXT(0)`.
+/// - `vsync` / `fifo`: `wglSwapIntervalEXT(1)` (driver VSync).
+/// - `mailbox` / `paced`: `wglSwapIntervalEXT(0)` + QPC monitor-synced pacing.
+/// - `<N>` / `limit:<N>`: fixed `<N>` FPS limiter using high-res waitable timer + 0.5 ms QPC spin-tail.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PaceMode {
+    Auto,
+    Unlocked,
+    Vsync,
+    Mailbox,
+    Limit(u32),
+}
+
+pub fn pace_mode() -> PaceMode {
+    static MODE: std::sync::OnceLock<PaceMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let Ok(v) = std::env::var("TINYDROID_PACING") else { return PaceMode::Auto };
+        let s = v.trim().to_ascii_lowercase();
+        match s.as_str() {
+            "" | "auto" => PaceMode::Auto,
+            "unlocked" | "off" | "0" => PaceMode::Unlocked,
+            "vsync" | "fifo" | "1" => PaceMode::Vsync,
+            "mailbox" | "paced" => PaceMode::Mailbox,
+            _ => {
+                let num = s.strip_prefix("limit:").unwrap_or(&s);
+                num.parse::<u32>()
+                    .map(|n| if n == 0 { PaceMode::Unlocked } else { PaceMode::Limit(n.clamp(10, 360)) })
+                    .unwrap_or(PaceMode::Auto)
+            }
+        }
+    })
+}
+
+/// Target frame period in nanoseconds for direct-present OpenGL (`0` = no software pacing).
+pub fn direct_gl_period_ns() -> u64 {
+    match pace_mode() {
+        PaceMode::Unlocked | PaceMode::Vsync => 0,
+        PaceMode::Limit(n) => 1_000_000_000 / n.clamp(10, 360) as u64,
+        PaceMode::Mailbox => {
+            let f = current_fps();
+            if f > 0 { 1_000_000_000 / f.clamp(10, 360) as u64 }
+            else { monitor().map_or(0, |(_, e)| e) }
+        }
+        PaceMode::Auto => {
+            let f = current_fps();
+            if f > 0 { 1_000_000_000 / f.clamp(10, 360) as u64 } else { 0 }
+        }
+    }
+}
+
+/// Drift-free frame pacer using Windows high-resolution waitable timer + 0.5 ms QPC spin-tail.
+pub struct FramePacer {
+    tick: H,
+    hz: i64,
+    next_qpc: i64,
+    last_period_ns: u64,
+}
+impl FramePacer {
+    pub fn new() -> Self {
+        let mut hz = 0i64;
+        let tick = unsafe {
+            QueryPerformanceFrequency(&mut hz);
+            let t = CreateWaitableTimerExW(0, 0, 2, 0x1f_0003);
+            if t != 0 { t } else { CreateWaitableTimerExW(0, 0, 0, 0x1f_0003) }
+        };
+        Self { tick, hz: hz.max(1), next_qpc: 0, last_period_ns: 0 }
+    }
+    #[inline]
+    fn qpc() -> i64 {
+        let mut t = 0i64;
+        unsafe { QueryPerformanceCounter(&mut t); }
+        t
+    }
+    /// Sleep until the next frame boundary (`period_ns` ns), spinning for the final 0.5 ms for flat frame times.
+    pub fn pace(&mut self, period_ns: u64) {
+        if period_ns == 0 {
+            self.next_qpc = 0;
+            self.last_period_ns = 0;
+            return;
+        }
+        let now = Self::qpc();
+        let period_ticks = (period_ns as i128 * self.hz as i128 / 1_000_000_000).max(1) as i64;
+        if self.next_qpc == 0 || self.last_period_ns != period_ns {
+            self.last_period_ns = period_ns;
+            self.next_qpc = now + period_ticks;
+            return;
+        }
+        let rem = self.next_qpc - now;
+        if rem > 0 {
+            let clamped = rem.min(self.hz / 2);
+            let target = now + clamped;
+            // Wake the OS timer 500 us early, then QPC spin-tail to eliminate Windows timer jitter.
+            let spin_ticks = (self.hz as i128 * 500 / 1_000_000).max(1) as i64;
+            if clamped > spin_ticks {
+                let wait_ticks = clamped - spin_ticks;
+                let due = -((wait_ticks as i128 * 10_000_000 / self.hz as i128).max(1) as i64);
+                unsafe {
+                    if self.tick == 0 || SetWaitableTimer(self.tick, &due, 0, 0, 0, 0) == 0 || WaitForSingleObject(self.tick, 200) != 0 {
+                        Sleep((-due / 10_000) as u32);
+                    }
+                }
+            }
+            while Self::qpc() < target {
+                std::hint::spin_loop();
+            }
+        }
+        let after = Self::qpc();
+        if after >= self.next_qpc + period_ticks {
+            // Frame overran by more than one full period: resync phase instead of burst catch-up.
+            self.next_qpc = after + period_ticks;
+        } else {
+            self.next_qpc += period_ticks;
+        }
+    }
+}
+impl Drop for FramePacer {
+    fn drop(&mut self) {
+        if self.tick != 0 {
+            unsafe { CloseHandle(self.tick); }
+            self.tick = 0;
+        }
+    }
+}
 /// Something has happened on another thread.
 pub fn wake() { unsafe { PostMessageW(s().wnd, 0, 0, 0); } }
 /// The beat of the monitor: how long ago it began with a picture, and the time from one to the next, in ns. Windows puts
@@ -464,11 +668,16 @@ unsafe extern "system" fn message(w: H, m: u32, a: usize, b: isize) -> isize {
             return 0;
         }
         0x14 => return 1,
+        0x03 => {
+            super::keymap::sync_bounds();
+            return 0;
+        }
         0x05 => {
             // the size it had before it was maximized may be that of a device that stood
             if a == 0 && t.wide && !t.big { t.askew = true; }
             if a != 1 { t.wide = a == 2; }
             if a != 1 && t.wnd != 0 { if t.font != 0 { DeleteObject(t.font); t.font = 0; } layout(); InvalidateRect(w, std::ptr::null(), 0); }
+            super::keymap::sync_bounds();
             return 0;
         }
         0x201 | 0x203 => {
@@ -504,13 +713,16 @@ unsafe extern "system" fn message(w: H, m: u32, a: usize, b: isize) -> isize {
             let (d, p) = (std::mem::take(&mut t.down), std::mem::replace(&mut t.press, -1));
             ReleaseCapture();
             if d { let p = point(at.0, at.1); t.input.push(In::Touch(1, p.0, p.1)); }
-            if p >= 0 && p == i { match i { 0 => key(4), 1 => key(3), 2 => pick(None), 3 => t.asks.push(Ask::Net), 4 => choose(), _ => toggle() } }
+            if p >= 0 && p == i { match i { 0 => key(4), 1 => key(3), 2 => pick(None), 3 => t.asks.push(Ask::Net), 4 => t.asks.push(Ask::Controls), 5 => choose_screen(), 6 => choose(), _ => toggle() } }
             return 0;
         }
         0x215 => { if t.down { t.down = false; t.input.push(In::Touch(3, 0., 0.)); } return 0; }
         0x2a3 => { if t.hover >= 0 { t.hover = -1; bar_changed(); } if t.up { bar_changed(); t.up = false; } return 0; }
-        // a mouse that rests is in the way of a film or a game
-        0x20 => { if t.gone && b as u16 == 1 { SetCursor(0); return 1; } }
+        // a mouse that rests is in the way of a film or a game; bottom bar buttons show a pointer hand
+        0x20 => {
+            if t.gone && b as u16 == 1 { SetCursor(0); return 1; }
+            if b as u16 == 1 && t.hover >= 0 { SetCursor(LoadCursorW(0, 32649)); return 1; }
+        }
         0x08 => { release(); return 0; }
         0x205 | 0x20c => { key(4); return if m == 0x20c { 1 } else { 0 }; }
         // the wheel is a finger that drags (Wm.wheel); a touchpad sends the same in small steps, and to the side as well
@@ -532,7 +744,8 @@ unsafe extern "system" fn message(w: H, m: u32, a: usize, b: isize) -> isize {
             if a == 0x52 && ctrl && !alt { if !again { t.asks.push(Ask::Turn); } t.mute = true; return 0; }
             if a == 0x7a || a == 13 && alt { if !again { toggle(); } return 0; }
             if a == 0x79 { if !again { t.asks.push(Ask::Meter); } return 0; }
-            // (Ctrl+Shift+F9 is for the keys of a game and never a text: core/src/keymap.rs)
+            // Ctrl+Shift+F9 opens/closes Tinydroid's native control-mapping overlay (works above Direct GL/Vulkan)
+            if a == 0x78 && ctrl && GetKeyState(0x10) < 0 { if !again { t.asks.push(Ask::Controls); } t.mute = true; return 0; }
             let k = which(a, b);
             let (c, down) = match t.held.iter().find(|h| h.0 == k) { Some(h) => (h.1, true), None => (code(a, b, t.typing && !(a == 0x78 && ctrl && GetKeyState(0x10) < 0)), false) };
             t.mute = c != 0 && !alt;
@@ -649,6 +862,7 @@ pub fn pump(m: &mut Machine) {
         return;
     }
     if t.big && !t.gone && !t.up && t.moved.is_some_and(|m| m.elapsed() > Duration::from_secs(3)) { t.gone = true; unsafe { SetCursor(0); } }
+    super::keymap::sync_bounds();
     // nothing moves any more
     let still = |t: Option<Instant>| t.map_or(true, |n| n.elapsed() > Duration::from_millis(1500));
     if still(t.need) { if still(t.alone) { super::quick(false); } if carry::bytes() != 0 && fits() { carry::free(); t.whole = false; } }
@@ -691,15 +905,22 @@ fn reveal() {
         if IsIconic(o) != 0 { shape(r); ShowWindow(t.wnd, 7); }
         else if IsZoomed(o) != 0 && !t.wish { ShowWindow(t.wnd, 3); }
         else {
-            let (edge, lies) = (frame(0, 0), t.dev.0 > t.dev.1);
-            let (ow, oh) = ((r.r - r.l - edge.0) as f32, (r.b - r.t - edge.1 - t.bar) as f32);
-            if !was && IsZoomed(o) == 0 {
-                // as big as it was, whichever way the device was held
-                let (w, h) = if (ow > oh) == lies { t.dev } else { (t.dev.1, t.dev.0) };
-                let k = (ow / w as f32).min(oh / h as f32);
-                if k > 0.1 && (k < 0.98 || k > 1.02) { t.zoom = k; } else { t.zoom = 1.; }
+            let resized = std::env::var_os("TINYDROID_RESIZE").is_some();
+            std::env::remove_var("TINYDROID_RESIZE");
+            if resized {
+                t.zoom = 1.;
+                shape(r);
+            } else {
+                let (edge, lies) = (frame(0, 0), t.dev.0 > t.dev.1);
+                let (ow, oh) = ((r.r - r.l - edge.0) as f32, (r.b - r.t - edge.1 - t.bar) as f32);
+                if !was && IsZoomed(o) == 0 {
+                    // as big as it was, whichever way the device was held
+                    let (w, h) = if (ow > oh) == lies { t.dev } else { (t.dev.1, t.dev.0) };
+                    let k = (ow / w as f32).min(oh / h as f32);
+                    if k > 0.1 && (k < 0.98 || k > 1.02) { t.zoom = k; } else { t.zoom = 1.; }
+                }
+                if !was && (ow > oh) == lies { SetWindowPos(t.wnd, 0, r.l, r.t, r.r - r.l, r.b - r.t, 0x14); } else { shape(r); }
             }
-            if !was && (ow > oh) == lies { SetWindowPos(t.wnd, 0, r.l, r.t, r.r - r.l, r.b - r.t, 0x14); } else { shape(r); }
             if t.wish { fill(true); }
             SetWindowPos(t.wnd, 0, 0, 0, 0, 0, 0x43);
         }
@@ -736,7 +957,7 @@ pub fn say(q: &[&str]) { unsafe { ask(q, 0x30); } }
 /// The last message. Its window belongs to nobody, because the one of the device does not answer any more.
 pub fn farewell() { unsafe { ask(&[tr!("Tinydroid stopped because of an error."), crate::details()], 0x5_0030); } }
 /// The end. Libraries are not asked: some of them wait for threads that are gone already.
-pub fn quit() -> ! { super::sound::stop(); end(0) }
+pub fn quit() -> ! { super::keymap::close_all(); super::sound::stop(); end(0) }
 /// The same for a run without a window. At the end of a process Windows stops its threads first, and whoever waits for one of them afterwards fails.
 pub fn end(code: u32) -> ! { use std::io::Write; let _ = std::io::stdout().flush(); unsafe { TerminateProcess(GetCurrentProcess(), code); } std::process::exit(code as i32) }
 pub fn shown() -> bool { s().shown }
@@ -834,6 +1055,7 @@ unsafe fn back(code: u32) -> H {
 /// Start the next process and hand the window over.
 pub fn next(args: &[String]) -> ! {
     let t = s();
+    super::keymap::close_all();
     super::sound::stop();
     let from = if t.shown { t.wnd } else { t.old };
     let exe = std::env::current_exe();

@@ -357,7 +357,7 @@ impl Heap {
     }
     /// `base_size` for an object of which `at` knows the words
     #[inline(always)]
-    pub(crate) fn size_by(&self, o: Ref, l: Layout, at: impl Fn(Ref) -> u32) -> u32 {
+    pub(crate) fn size_by(&self, o: Ref, l: Layout, mut at: impl FnMut(Ref) -> u32) -> u32 {
         match l.kind {
             K_OBJ | K_REF => l.size,
             K_STR => { let n = at(o + self.str_count_off); (self.str_data_off + ((n >> 1) << (n & 1)) + 3) & !3 }

@@ -484,6 +484,10 @@ impl Machine {
     }
     /// Calls a static method with one string on the main thread, for tools.
     pub fn tell(&mut self, class: &'static str, method: &'static str, s: &str) { tell(&mut self.vm, class, method, s) }
+    /// Package name of the active foreground app (empty or `id.tinydroid.home` on the home screen).
+    pub fn package(&self) -> &str { &self.vm.ext.fw.pkg }
+    /// Reload `/data/system/keys/<package>` immediately (`edit`: pause key triggers while mapping).
+    pub fn reload_keymap(&mut self, edit: bool) { crate::keymap::begin(&mut self.vm, edit); }
     /// Width and height of the screen as the device is held now
     pub fn size(&self) -> (i32, i32) { let s = &self.vm.ext.fw.screen; (s.w, s.h) }
     /// Hold the device another way: 0 to 3 quarters of a turn; "" for the other one of upright and lying. It counts for apps that do not ask for

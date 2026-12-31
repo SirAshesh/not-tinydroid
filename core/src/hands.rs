@@ -136,6 +136,7 @@ fn take() {
         since.store(clock().max(1), SeqCst);
         let g = spent(1, || off(|| { WANT.fetch_add(1, SeqCst); let g = queue(); WANT.fetch_sub(1, SeqCst); g }));
         let ns = clock().saturating_sub(since.swap(0, SeqCst));
+        crate::perf::add(crate::perf::Source::BigWait, ns);
         #[cfg(feature = "trace")]
         WAITED[(jit::me() != 0) as usize][(64 - (ns / 1000).leading_zeros()).min(15) as usize].fetch_add(1, Relaxed);
         g
@@ -300,7 +301,8 @@ fn start(vm: &mut Vm, n: usize) {
 }
 /// The first hand looks between two turns: is one enough again? Then there is no lock any more from now on. Threads that are out only wait, and wake up at home.
 pub fn over(vm: &mut Vm, now: u64) -> bool {
-    if THERE.load(SeqCst) != IDLE.load(SeqCst) || when(When::Always) || now < LAST.load(SeqCst) + if when(When::Needed) { QUIET } else { HASTE } { return false; }
+    let quiet = if when(When::Needed) { if vm.ext.fw.game { 3_000_000_000 } else { QUIET } } else { HASTE };
+    if THERE.load(SeqCst) != IDLE.load(SeqCst) || when(When::Always) || now < LAST.load(SeqCst) + quiet { return false; }
     if vm.threads.iter().flatten().any(|t| t.on != 0 || t.out && !t.dead && !t.held && (t.wait == Wait::None || t.wake_at <= now)) { return false; }
     for t in vm.threads.iter_mut().flatten() { if t.out { t.out = false; t.slept = true; } }
     SPAN.fetch_add(now.saturating_sub(BEGAN.load(SeqCst)), SeqCst);
@@ -475,8 +477,12 @@ fn turn(vm: &mut Vm, t: &'static mut Thread, k: u8, until: u64) {
     let start = vm.host.now();
     vm.since = start;
     let c = vm.ctx().unwrap();
+    if c.futex_addr.0 != 0 { proc::clear_futex_wait(c); }
+    let tracing = crate::a64::trace::enabled() || vm.trace & T_SVC != 0;
     c.cpu.tid = t.id;
+    c.cpu.pid = if tracing || t.realm != 0 { 0 } else { crate::a64::child::me(vm) };
     let p = vm.proc();
+    c.cpu.futex_ok = !tracing && c.pend == Pend::None && p.aside.is_empty();
     let told = &mut unsafe { &mut *(&mut vm.ext.fw as *mut crate::fw::Fw) }.ledger;
     use crate::fw::ledger::{self, ticks};
     let mut calls = 0u32;
@@ -490,6 +496,7 @@ fn turn(vm: &mut Vm, t: &'static mut Thread, k: u8, until: u64) {
         calls += 1;
         if calls & 15 == 0 { let now = vm.host.now(); if now - start > turn_limit || now >= until || k == FIRST && CALL.load(Relaxed) { break; } }
         c.cpu.yields = 0;
+        c.cpu.futex_ok = !tracing && c.pend == Pend::None && p.aside.is_empty();
         let from = if told.on { ticks() } else { 0 };
         let mut vk_fast_calls = 0u64;
         let (s, used) = if many() {

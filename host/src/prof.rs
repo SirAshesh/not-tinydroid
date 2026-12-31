@@ -262,3 +262,8 @@ pub fn java(name: &dyn Fn(u32) -> String, top: usize) {
         println!("java, {what}, of {n}:\n{}", v.iter().take(top).map(|(m, k)| format!("  {:5.1}% {}", *k as f64 * 100. / n.max(1) as f64, name(*m))).collect::<Vec<_>>().join("\n"));
     }
 }
+
+/// Current frame-time & lag-spike profiler summary (from `tinydroid_core::perf`).
+pub fn frame_summary() -> String {
+    tinydroid_core::perf::snapshot().format_line()
+}

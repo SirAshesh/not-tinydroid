@@ -21,12 +21,13 @@ ok "it shows the home screen" "till 90 '[ \$(colours $W) -gt 20 ]'"
 ok "its title says how much memory it takes" "till 10 'xdotool getwindowname $W | grep -qE \"^Tinydroid, [0-9]+ MB RAM\"'"
 rest() { local s=$((C + 45 - SECONDS)); [ $s -le 0 ] || sleep $s; }
 rest
-mem() { awk '/^(Rss|Pss|Private_Dirty):/ { printf "%s %.1f MB  ", $1, $2 / 1024 }' /proc/$1/smaps_rollup; }
+mem() { awk '/^(Rss|Pss|Private_Dirty):/ { printf "%s %.1f MB  ", $1, $2 / 1024 }' /proc/$1/smaps_rollup 2> /dev/null || awk '/^VmRSS:/ { printf "Rss: %.1f MB  ", $2 / 1024 }' /proc/$1/status; }
+rss_kb() { awk '/^Rss:/ { print $2 }' /proc/$1/smaps_rollup 2> /dev/null || awk '/^VmRSS:/ { print $2 }' /proc/$1/status; }
 echo "the home screen in a window, at rest: $(mem $P)"
-R=$(awk '/^Rss:/ { print $2 }' /proc/$P/smaps_rollup)
+R=$(rss_kb $P)
 kill $P; wait $P 2> /dev/null
 # the same without a window, to compare
-begin --serve 8093; C=$SECONDS; rest; echo "the same without a window: $(mem $P)"; S=$(awk '/^Rss:/ { print $2 }' /proc/$P/smaps_rollup); kill $P; wait $P 2> /dev/null
+begin --serve 8093; C=$SECONDS; rest; echo "the same without a window: $(mem $P)"; S=$(rss_kb $P); kill $P; wait $P 2> /dev/null
 ok "a window takes less than 2 MB more ($R KiB, without it $S)" "[ $R -lt $((S + 2048)) ]"
 
 begin --offline --open '/data/app/suite.apk intent:#Intent;component=id.tinydroid.suite/.Touches;end'

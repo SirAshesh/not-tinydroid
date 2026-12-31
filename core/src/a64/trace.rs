@@ -135,7 +135,8 @@ mod tests {
     #[test]
     fn ring_buffer_caps_and_dumps_last_entries_in_order() {
         let mut ring = SyscallRing::default();
-        for i in 0..160u64 {
+        let total = RING_CAP as u64 + 64;
+        for i in 0..total {
             ring.record(
                 i * 10,
                 84,
@@ -148,8 +149,10 @@ mod tests {
         assert_eq!(ring.len(), RING_CAP);
         let lines = ring.last_lines(DUMP_LAST);
         assert_eq!(lines.len(), DUMP_LAST);
-        assert!(lines.first().unwrap().contains("#80)"));
-        assert!(lines.last().unwrap().contains("#159)"));
+        let first_expected = format!("#{})", total - DUMP_LAST as u64);
+        let last_expected = format!("#{})", total - 1);
+        assert!(lines.first().unwrap().contains(&first_expected));
+        assert!(lines.last().unwrap().contains(&last_expected));
         assert!(lines.last().unwrap().contains("[tid=84] openat("));
         assert!(lines.last().unwrap().contains("@ libanogs.so+0x1234"));
     }

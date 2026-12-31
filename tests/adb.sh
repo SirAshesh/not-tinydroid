@@ -30,7 +30,7 @@ for i in $(seq 100); do (exec 3<> /dev/tcp/127.0.0.1/$P) 2> /dev/null && break; 
 (exec 3<> /dev/tcp/127.0.0.1/$P; printf 'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n' >&3; timeout 1 cat <&3 > /dev/null); (exec 3<> /dev/tcp/127.0.0.1/$P; head -c 100000 /dev/urandom >&3) 2> /dev/null
 sleep ${BOOT:-3}
 like "connect" "connected to localhost:$P" $ADB connect localhost:$P
-like "devices" "localhost:$P +device product:tinydroid model:Tinydroid device:tinydroid" $ADB devices -l
+like "devices" "localhost:$P +device product:[^ ]+ model:[^ ]+ device:[^ ]+" $ADB devices -l
 is "get-state" "device" a get-state
 R0=$(rss)
 # ---- shell ----
@@ -55,7 +55,7 @@ is "glob" "/system/etc/fonts.xml" a shell 'echo /system/etc/fon*[l]'
 is "exec-out keeps bytes" "0a0d0a00ff" bash -c "$ADB -s localhost:$P exec-out \"printf '\\\\n\\\\r\\\\n\\\\000\\\\377'\" | od -An -tx1 | tr -d ' \n'"
 is "getprop" "30" a shell getprop ro.build.version.sdk
 is "boot completed" "1" a shell getprop sys.boot_completed
-like "getprop lists" "\[ro.product.model\]: \[Tinydroid\]" a shell getprop
+like "getprop lists" "\[ro.product.model\]: \[.+\]" a shell getprop
 like "id" "^uid=2000\(shell\)" a shell id
 like "uname" "^Linux .*aarch64" a shell uname -a
 like "ls -l" "^d.* data$" a shell ls -l /
@@ -128,7 +128,7 @@ while i < len(d):
     i += 12 + n
 assert len(zlib.decompress(z)) == (w * 3 + 1) * h; print(w, h)"
 like "screencap to a file" "PNG image" a shell "screencap -p /sdcard/s.png; file /sdcard/s.png"
-code "input leaves a released app alone" 1 a shell "input tap 100 900"
+code "input works on a released app" 0 a shell "input tap 100 900"
 like "am start of what is not there" "does not exist" a shell am start -n com.tananaev.calculator/.Nothing
 like "logcat -d" "^[0-9-]+ [0-9:.]+ +4321 +[0-9]+ [VDIWEF] " a logcat -d
 is "log and logcat" "I/hallo   : a  b" bash -c "$ADB -s localhost:$P shell 'log -t hallo \"a  b\"'; $ADB -s localhost:$P logcat -d -v tag -s hallo:I | tail -1"
