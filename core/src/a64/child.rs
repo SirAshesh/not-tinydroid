@@ -521,6 +521,9 @@ pub fn fork(vm: &mut Vm, c: &mut Ctx, a: &[u64; 6]) -> NRes {
     let cow_on = if allow_coop { cow_arm(vm, stack_lo, stack_lo + stack.len() as u64, &cow_pages) } else { false };
     let step = child_run(vm, c, pid, parent_who.pid, &mut over, &mut trace, &mut allocs, &mut mmaps, &mut mprot_orig, allow_coop, LONG, None);
     let step = match step { Step::Abort if over.is_some() => Step::Done(End::Over(over.unwrap())), s => s };
+    if matches!(step, Step::Abort) {
+        vm.log(5, "fork-child", &format!("child(pid={pid}) aborted pc=0x{:x} x8={} a0=0x{:x} a1=0x{:x} a2=0x{:x}", c.cpu.pc, c.cpu.x[8], c.cpu.x[0], c.cpu.x[1], c.cpu.x[2]));
+    }
     if let Step::Blocked(wake_at, wait_io) = step {
         if allow_coop {
             if cow_on { cow_disarm(vm, Some(&mut cow_pages), &mprot_orig); }

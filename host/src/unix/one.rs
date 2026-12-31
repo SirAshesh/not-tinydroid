@@ -90,13 +90,18 @@ pub fn child() -> bool {
     let Ok(me) = file("self") else { return false };
     let Some(owner) = whose() else { return false };
     let my_uid = unsafe { libc::getuid() };
+    let proc_ruid = |p: i32| -> Option<u32> {
+        std::fs::read_to_string(format!("/proc/{p}/status")).ok()?.lines()
+            .find_map(|l| l.strip_prefix("Uid:"))?
+            .split_whitespace().next()?.parse().ok()
+    };
     let same_prog = |p: i32| match file(&p.to_string()) {
         Ok(id) => id == me,
         // Linux PR_SET_DUMPABLE(0) (sandbox::enter_default / enter) blocks non-root stat of /proc/<pid>/exe
-        // even for child processes of the same user. Verify UID and either lock-holder PID or --program cmdline.
+        // and sets /proc/<pid>/* inode uid to root (0). Check real Uid: in /proc/<pid>/status and either
+        // lock-holder PID or --program cmdline.
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            let same_uid = std::fs::metadata(format!("/proc/{p}/stat")).map_or(false, |m| m.uid() == my_uid);
-            same_uid && (p == owner || std::fs::read(format!("/proc/{p}/cmdline")).map_or(false, |b| b.split(|&c| c == 0).any(|a| a == b"--program")))
+            proc_ruid(p) == Some(my_uid) && (p == owner || std::fs::read(format!("/proc/{p}/cmdline")).map_or(false, |b| b.split(|&c| c == 0).any(|a| a == b"--program")))
         }
         Err(_) => false,
     };

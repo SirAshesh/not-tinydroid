@@ -126,8 +126,11 @@ impl Heap {
                 while o < end {
                     let h = self.peek_u32_cold(o, &mut cold_pg, &mut cold_buf);
                     let l = self.layouts[(h >> H_CLASS_SHIFT) as usize];
-                    let n = self.size_by(o, l, |a| self.peek_u32_cold(a, &mut cold_pg, &mut cold_buf))
-                        + if h & H_HASHED != 0 { 4 } else { 0 };
+                    let n = match l.kind {
+                        K_OBJ | K_REF => l.size,
+                        K_STR => { let len = self.peek_u32_cold(o + self.str_count_off, &mut cold_pg, &mut cold_buf); (self.str_data_off + ((len >> 1) << (len & 1)) + 3) & !3 }
+                        _ => (8 + (self.peek_u32_cold(o + 4, &mut cold_pg, &mut cold_buf) << l.shift) + 3) & !3,
+                    } + if h & H_HASHED != 0 { 4 } else { 0 };
                     match l.kind {
                         K_PRIM | K_STR => {}
                         K_ARR => {

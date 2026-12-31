@@ -35,9 +35,9 @@ const OFTEN: u32 = 60;
 const STEP: usize = 256 << 10;
 const MOST: u32 = 3;
 /// What the longest unit can take (sized for MOST = 640 ARM64 instructions)
-const LONGEST: usize = 160 << 10;
+const LONGEST: usize = 96 << 10;
 /// When there is no room for that any more, so many bytes of code go at once: the oldest ones. What is still in use of them comes back soon.
-const PART: usize = 384 << 10;
+const PART: usize = 256 << 10;
 const COUNTS: usize = 1 << 14;
 /// The first bytes of the space are for what every unit uses.
 const FIXED: usize = 4096;

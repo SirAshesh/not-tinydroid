@@ -160,7 +160,10 @@ class Crowd {
         // somebody is interrupted while he waits for what is read on another thread
         s.test("crowd: an interrupted thread does not forget the accounts", () -> {
             AccountManager m = AccountManager.get(s); Account a = new Account("crowd", Logins.TYPE); m.addAccountExplicitly(a, "x", null);
-            Object acc = service("account"); Field af = acc.getClass().getDeclaredField("allByPkg"); af.setAccessible(true); ((Map<?, ?>) af.get(acc)).clear();
+            Object acc = service("account");
+            for (Class<?> c = acc.getClass(); c != null; c = c.getSuperclass()) {
+                try { Field af = c.getDeclaredField("allByPkg"); af.setAccessible(true); ((Map<?, ?>) af.get(acc)).clear(); break; } catch (NoSuchFieldException e) { }
+            }
             boolean[] hit = { false }; many(1, k -> { Thread.currentThread().interrupt(); m.getAccountsByType(Logins.TYPE); hit[0] = Thread.interrupted(); });
             eq(hit[0], true); eq(Arrays.asList(m.getAccountsByType(Logins.TYPE)).contains(a), true); eq(m.removeAccountExplicitly(a), true);
         });
