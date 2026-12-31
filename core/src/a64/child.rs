@@ -521,13 +521,6 @@ pub fn fork(vm: &mut Vm, c: &mut Ctx, a: &[u64; 6]) -> NRes {
     let cow_on = if allow_coop { cow_arm(vm, stack_lo, stack_lo + stack.len() as u64, &cow_pages) } else { false };
     let step = child_run(vm, c, pid, parent_who.pid, &mut over, &mut trace, &mut allocs, &mut mmaps, &mut mprot_orig, allow_coop, LONG, None);
     let step = match step { Step::Abort if over.is_some() => Step::Done(End::Over(over.unwrap())), s => s };
-    if matches!(step, Step::Abort) && c.cpu.x[8] != 117 {
-        vm.log(5, "fork-child", &format!("child(pid={pid}) aborted pc=0x{:x} x8={} a0=0x{:x} a1=0x{:x} a2=0x{:x}", c.cpu.pc, c.cpu.x[8], c.cpu.x[0], c.cpu.x[1], c.cpu.x[2]));
-    } else if let Step::Done(End::Over(k)) = step {
-        if k < 0 && k != -6 {
-            vm.log(5, "fork-child", &format!("child(pid={pid}) ended with sig={} pc=0x{:x} x8={}", -k, c.cpu.pc, c.cpu.x[8]));
-        }
-    }
     if let Step::Blocked(wake_at, wait_io) = step {
         if allow_coop {
             if cow_on { cow_disarm(vm, Some(&mut cow_pages), &mprot_orig); }
@@ -849,6 +842,10 @@ fn child_run(vm: &mut Vm, c: &mut Ctx, pid: u32, ppid: u32, over: &mut Option<i3
     impl Drop for ForkGuard { fn drop(&mut self) { super::hle::IN_FORK_CHILD.store(false, std::sync::atomic::Ordering::Relaxed); } }
     super::hle::IN_FORK_CHILD.store(true, std::sync::atomic::Ordering::Relaxed);
     let _guard = ForkGuard;
+    // Ensure lock-free getpid(172)/gettid(178) fast paths in cpu::walk() return the child's own PID/TID,
+    // not the parent process PID or worker pthread TID inherited in `c.cpu`.
+    c.cpu.pid = pid;
+    c.cpu.tid = pid;
     let t0 = vm.host.now();
     let [exit, flush] = ["exit", "fflush"].map(|n| vm.proc().fns.get(n).copied());
     loop {
@@ -1408,6 +1405,8 @@ pub fn split(vm: &mut Vm, c: &mut Ctx, a: &[u64; 6]) -> NRes {
     let p = vm.proc();
     p.aside.push(q);
     p.who = Who { pid, of: p.who.pid, group: p.who.group, turned: 0, since: vm.host.now() };
+    c.cpu.pid = pid;
+    c.cpu.tid = 0;
     if a[1] != 0 { c.cpu.sp = a[1]; }
     if a[0] & 0x100_0000 != 0 && a[4] != 0 { w32(a[4], pid); }
     c.sigpend = 0;
