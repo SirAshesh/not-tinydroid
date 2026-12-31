@@ -470,7 +470,7 @@ pub fn register(n: &mut Nats) {
         Ok(vm.arr_refs(c, &[n, v]) as u64)
     });
     n.n("named", |vm, a| { let (n, at) = (vm.str_get(a.r(0)), vm.str_get(a.r(1))); vm.ext.files.fs.name(&n, &at); Ok(0) });
-    n.n("setPackage", |vm, a| { vm.ext.fw.pkg = vm.str_get(a.r(0)); *vm.ext.files.watch.who.borrow_mut() = vm.ext.fw.pkg.clone(); let (p, f) = (vm.ext.fw.pkg.clone(), vm.str_get(a.r(2))); crate::robot::begin(vm, &p, &f); crate::keymap::begin(vm, false); let (v, own) = (if a.r(1) == 0 { String::new() } else { vm.str_get(a.r(1)) }, crate::robot::own(vm)); vm.host.runs(&p, &v, own); Ok(0) });
+    n.n("setPackage", |vm, a| { vm.ext.fw.pkg = vm.str_get(a.r(0)); *vm.ext.files.watch.who.borrow_mut() = vm.ext.fw.pkg.clone(); let (p, f) = (vm.ext.fw.pkg.clone(), vm.str_get(a.r(2))); crate::robot::begin(vm, &p, &f); crate::keymap::begin(vm, false); let (v, own) = (if a.r(1) == 0 { String::new() } else { vm.str_get(a.r(1)) }, crate::robot::own(vm, &p, &f)); vm.host.runs(&p, &v, own); Ok(0) });
     n.n("thrown", |vm, a| { crate::fall::thrown(vm, a.r(0)); Ok(0) });
     n.n("robot", |vm, _| Ok(crate::robot::refused(vm).map_or(0, |s| vm.str_new(&s)) as u64));
     n.n("eager", |vm, a| { vm.ext.files.watch.eager.set(a.i(0) != 0); Ok(0) });

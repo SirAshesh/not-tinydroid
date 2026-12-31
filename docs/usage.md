@@ -81,22 +81,9 @@ Take `adb` from the Android SDK Platform-Tools. On Windows, Tinydroid listens on
 
 Android Studio, Gradle, Flutter and React Native find the device as soon as `adb` is connected. If your app has native code, build it for arm64-v8a, which is the only processor that the device announces.
 
-| | |
-|---|---|
-| Files | `push`, `pull`, `run-as` for debuggable apps |
-| Packages | `install`, `install-multiple`, `uninstall`, `pm`, `cmd package` |
-| Tests | `am instrument`, if the test is signed with the same key as the app |
-| Input and views | `input`, `monkey`, `uiautomator dump`, `UiAutomation`, for debuggable apps |
-| Ports | `forward` and `reverse`. As in the official emulator, an app reaches the computer as `10.0.2.2`, and a name server that runs on the computer itself as `10.0.2.3` |
-| Looking | `logcat`, `dumpsys`, `screencap`, `settings`, `wm`, `top`, and about a hundred Unix commands |
-
 `screencap` leaves windows black that forbid pictures (`FLAG_SECURE`), as on a phone, and says so in `logcat`. In the window of Tinydroid and on the page of `--serve` they are there.
 
 Every app gets a new process of Tinydroid. `adb` stays connected over that, and `adb logcat` goes on with the lines of the next app, so it can be started before the app, as `flutter run` does it. So do the ports of `forward` and `reverse`. What else is open ends when the app changes: a shell somebody types into, `logcat | grep` inside the device (filter on the computer instead: `adb logcat | grep`), and connections through a forwarded port.
-
-There is no debugger (JDWP) yet: "Run" in Android Studio works, "Debug" does not.
-
-The port is open to this computer only, and it does not ask for a key. The shell is that of a phone from the shop: it has no root and sees no data of apps that are not debuggable.
 
 `tinydroid --console` opens the same shell without adb. `help` lists what Tinydroid adds to it.
 
@@ -206,18 +193,6 @@ This is part of the source code. There is no option, variable or file for it, be
 
 To run the tests of an app on many devices at the same time, use the official emulator or a test lab.
 
-## What Tinydroid does not do, and why
-
-These limits are part of the source code as well. [CONTRIBUTING.md](../CONTRIBUTING.md#what-is-not-accepted) says what that means for changes.
-
-**No Google services.** Google Play Services and the Play Store belong to Google and are not included. Nothing pretends to be them either: an app that asks hears that the package is not there, as on every phone without Google. Many apps get along with that. Those that need Google to sign in, to receive push messages, for maps or for purchases do not, or only partly. Apps that Google Play has protected against changes (`libpairipcore.so`) do not start, and Tinydroid says so. A link to the Play Store shows a page that says so and offers F-Droid or your browser.
-
-**No automation of released apps.** A person at the window can do anything. A program can tap, type, and read the views of an app only while the app is debuggable, which is what Android Studio builds while you work on it, and what released apps are not. Our own home screen and settings are open to it as well. This holds for `adb`, for scripts, and for other apps. Pictures of the screen are not covered: `screencap` takes one of any app, as the button of your keyboard does. And what comes in through the window, or through the page of `--serve`, counts as a person; a program that moves the mouse cannot be told from one. Automating the apps of others is what bots do, and Tinydroid shall not be a tool for that. If you test your own app, use its debug build.
-
-**No root.** The shell has the rights that the shell of a phone has. `run-as` opens the data of debuggable apps.
-
-**No disguise.** The device says that it is Tinydroid. It does not take the name of another phone, does not claim that a store has installed an app, and reports no check as passed that it has not made. Apps that insist on a certified phone, as many banking apps and some games do, refuse to run. That is their decision, and we do not work around it.
-
 ## When something goes wrong
 
 The log is `storage\tinydroid.log` on Windows; on Linux it is printed. It can contain names of apps and addresses of web pages, so read it before you pass it on.
@@ -253,17 +228,13 @@ To measure yourself, build Tinydroid and run `python3 tests/perf/memory.py`, or 
 ## Limitations
 
 - One app at a time. Nothing goes on in the background: jobs and alarms run while their app is open. So does what it notifies about: a dot beside the clock says that there is something, and pulling at the status bar shows it. A tool that drives an app from an app of its own does not work here for the same reason.
-- Games with an anti-cheat that checks what they run on are not supported.
 - An app has one process. A service that its manifest puts into a second one is not started; if the app binds to it, it runs in the same process. Only an app that wants several services of a kind at once, as Firefox does for its pages, gets something like a process for each.
 - Keyboards and wallpapers that apps bring along are not used.
 - Programs in a terminal app: Ctrl-Z does nothing, and what is left running in the background ends with the app.
-- Native code only for arm64-v8a.
-- No camera, microphone, location, sensors, Bluetooth, NFC, USB or telephone, and no app can record the screen.
 - Video: H.264 and H.265 with 8 bits. VP9, AV1 and others only if the app brings a decoder. The built-in player does not open MKV and WebM.
 - Sound: AAC, MP3, Ogg Vorbis, Opus, FLAC and WAV. HE-AAC plays without its high frequencies.
 - Without a graphics card OpenGL ES 1.1 to 3.0 is drawn by the processor. That is fine for 2D games and too slow for heavy 3D games. ASTC textures need a card.
 - Chinese, Japanese, Arabic, Hindi and other scripts are drawn with the fonts of the computer. Where it has none for a script, boxes stand in for the letters.
-- No debugger.
 - What an app prints becomes a PDF file in the folder with the downloads.
 - In the browser: no network, no web pages in apps, and everything is interpreted.
 

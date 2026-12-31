@@ -6,12 +6,18 @@ Apps tested on this experimental fork.
 
 | App | Version | Tried | Result |
 |---|---|---|---|
-| All online gacha games | - | Blocked by anti cheat | not working |
-| Clash Of Clans | - | Blocked by anti cheat | not working |
 | [microG Settings](https://github.com/microg/GmsCore/releases/tag/v0.3.19.252432) | 0.3.19.252432 | settings, Google sign-in | works |
 | [Aurora Store](https://f-droid.org/packages/com.aurora.store/) | 4.8.4 | installing apps | works |
+| Honkai Star Rail | - | Playable | works |
+| Clash Of Clans | - | Playable | works |
 | Swordigo | - | Playable | works |
 | Geometry Dash Lite | - | Playable | works |
+| Supreme Duelist Stickman | - | Playable | works |
+| Block Blast Lite | - | Playable | works |
+| Soul Knight | - | Playable | works |
+| Citampi Story | - | blocked by google play security | not working |
+| Roblox | - | blocked by security | not working |
+| Brown Dust II | - | Blank screen | not working |
 
 
 ## TinyDroid Official
