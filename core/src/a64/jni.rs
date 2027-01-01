@@ -594,17 +594,45 @@ pub fn load(vm: &mut Vm, path: &str, loader: u32) -> NRes {
     if loader == 0 { return Ok(0); }
     open(vm, path, loader)
 }
+fn clear_load(vm: &mut Vm, path: &str, realm: u16) { vm.proc().loading.retain(|l| l.0 != path || l.1 != realm); }
+/// The library this thread is loading, innermost first. `JNI_OnLoad` of one library loads the next.
+fn loading_top(vm: &mut Vm) -> Option<(String, u16)> {
+    let me = vm.t().id;
+    vm.proc().loading.iter().rev().find(|l| l.2 == me).map(|l| (l.0.clone(), l.1))
+}
+fn end_load(vm: &mut Vm, keep: bool) {
+    let Some((path, realm)) = loading_top(vm) else { return };
+    if !keep { vm.proc().libs.retain(|l| l.0 != path || l.2 != realm); }
+    clear_load(vm, &path, realm);
+}
 fn open(vm: &mut Vm, path: &str, loader: u32) -> NRes {
     if let Err(e) = start(vm) { vm.log(6, "native", &e); return Ok(vm.str_new(&e) as u64); }
     let fp = vm.t().fp;
     if let Some(c) = vm.ctx() { if c.frames.last().map_or(false, |f| f.vmfp == fp) { return pump(vm, SLICE); } }
     let realm = if loader == 0 { 0 } else { vm.t().realm };
-    if vm.proc().libs.iter().any(|l| l.0 == path && l.2 == realm) { return Ok(0); }
-    let dl = match lookup_dl(vm) { Some(d) => d, None => return Ok(vm.str_new("no dlopen") as u64) };
+    let me = vm.t().id;
+    // `libs` gains the library before JNI_OnLoad registers its methods. A second thread that treats that as success calls them and dies (UnsatisfiedLinkError). This thread may re-enter from JNI_OnLoad.
+    if let Some(who) = vm.proc().loading.iter().find(|l| l.0 == path && l.1 == realm).map(|l| l.2) {
+        if who != me {
+            let gone = vm.threads.get(who as usize).map_or(true, |t| t.as_ref().map_or(true, |t| t.dead));
+            if !gone { vm.t().wake_at = vm.host.now() + 300_000; return Err(Trap::Block(Wait::Sleep)); }
+            clear_load(vm, path, realm);
+            vm.proc().libs.retain(|l| l.0 != path || l.2 != realm);
+        } else {
+            return Ok(0);
+        }
+    } else if vm.proc().libs.iter().any(|l| l.0 == path && l.2 == realm) {
+        return Ok(0);
+    }
+    vm.proc().loading.push((path.to_string(), realm, me));
+    let dl = match lookup_dl(vm) { Some(d) => d, None => { clear_load(vm, path, realm); return Ok(vm.str_new("no dlopen") as u64); } };
     vm.log(4, "native", &format!("dlopen {path}"));
     let p = wish(path, 0);
     let st = [0x4c4f_4144, loader as u64, p, dl.1, realm as u64];
-    if realm == 0 { super::proc::call(vm, dl.0, &[p + EXT, 2], opened, &st) } else if vm.realms.all[realm as usize].space == 0 { space(vm, st, dl.0) } else { within(vm, &st, dl.0) }
+    let r = if realm == 0 { super::proc::call(vm, dl.0, &[p + EXT, 2], opened, &st) } else if vm.realms.all[realm as usize].space == 0 { space(vm, st, dl.0) } else { within(vm, &st, dl.0) };
+    // Block and Yield mean dlopen or JNI_OnLoad is still on the stack. Anything else has finished, including an error string.
+    if !matches!(r, Err(Trap::Block(_) | Trap::Yield | Trap::Init(..) | Trap::Call(_))) { clear_load(vm, path, realm); }
+    r
 }
 /// The library of `st`, for a realm that has its namespace. `by`: an address in one of the system
 fn within(vm: &mut Vm, st: &[u64], by: u64) -> NRes {
@@ -676,7 +704,71 @@ fn begin_of(vm: &mut Vm, path: &str, realm: u16) -> u64 {
         }
         None => (path, None),
     };
-    vm.proc().maps.iter().filter(|m| m.2 == file && off.map_or(true, |o| m.3 == o)).min_by_key(|m| (m.5 != realm, m.0)).map_or(0, |m| m.0)
+    let bias = off.unwrap_or(0);
+    // A plain read of the file is another ELF, and the linker sometimes leaves the executable segment with an empty path. The load base is the ELF whose dynamic segment sits on this file at the offset the header names. An empty path is the relocated image only when its init array already points back into itself; the file still has zeros there. Anything else is not entered: the last such guess jumped off the end of the mapping.
+    let (base, anon) = {
+        let maps = &vm.proc().maps;
+        let holds = |a: u64, n: u64| n > 0 && maps.iter().any(|m| m.4 & 1 != 0 && m.0 <= a && a + n <= m.1);
+        let named = |m: &super::proc::Map| m.2 == file && off.map_or(true, |o| m.3 == o);
+        let elf: Vec<u64> = maps.iter().filter(|m| m.1 - m.0 >= 64 && m.4 & 1 != 0 && (named(m) || m.2.is_empty() && m.4 & 4 != 0) && r32(m.0) == 0x464c_457f).map(|m| m.0).collect();
+        let dynamic_at = |b: u64| -> Option<u64> {
+            let phoff = r64(b + 32);
+            let phnum = unsafe { ((b + 56) as usize as *const u16).read_unaligned() } as u64;
+            if phoff > 0x1000 || phnum == 0 || phnum > 64 || !holds(b + phoff, phnum * 56) { return None; }
+            let mut at = None;
+            for i in 0..phnum {
+                let p = b + phoff + i * 56;
+                if r32(p) != 2 { continue; }
+                let (poff, addr) = (r64(p + 8), b + r64(p + 16));
+                if maps.iter().any(|m| named(m) && m.0 <= addr && addr + 16 <= m.1 && m.3 + (addr - m.0) == bias + poff) { at = Some(addr); }
+            }
+            at
+        };
+        // `tag` 25 is DT_INIT_ARRAY, 27 is its size. A zero slot is still the file.
+        let relocated = |b: u64, at: u64| -> bool {
+            let (mut arr, mut sz, mut i, mut end) = (0u64, 0u64, 0u64, false);
+            while i < 256 && holds(at + i * 16, 16) {
+                let (t, v) = (r64(at + i * 16), r64(at + i * 16 + 8));
+                if t == 0 { end = true; break; }
+                if t == 25 { arr = v; }
+                if t == 27 { sz = v; }
+                i += 1;
+            }
+            if !end { return false; }
+            if arr == 0 || sz < 8 { return true; }
+            let slot = b.saturating_add(arr);
+            if !holds(slot, 8) { return false; }
+            let p = r64(slot);
+            p != 0 && (p >= b && p.saturating_sub(b) < 0x1000_0000 || maps.iter().any(|m| m.4 & 4 != 0 && m.0 <= p && p < m.1))
+        };
+        let tables = |b: u64, at: u64| -> bool {
+            let (mut sym, mut strs, mut i, mut end) = (0u64, 0u64, 0u64, false);
+            while i < 256 && holds(at + i * 16, 16) {
+                let (t, v) = (r64(at + i * 16), r64(at + i * 16 + 8));
+                if t == 0 { end = true; break; }
+                if t == 6 { sym = v; }
+                if t == 5 { strs = v; }
+                i += 1;
+            }
+            end && (sym == 0 || holds(b.saturating_add(sym), 24)) && (strs == 0 || holds(b.saturating_add(strs), 1))
+        };
+        let picked = elf.iter().copied().filter(|&b| dynamic_at(b).is_some_and(|at| {
+            let anon = maps.iter().find(|m| m.0 == b).is_some_and(|m| m.2.is_empty());
+            tables(b, at) && (!anon || relocated(b, at))
+        })).min_by_key(|&b| {
+            let m = maps.iter().find(|m| m.0 == b);
+            (m.is_some_and(|m| m.5 != realm), m.is_some_and(|m| m.2.is_empty()), m.is_none_or(|m| m.4 & 4 == 0), b)
+        });
+        (picked.unwrap_or(0), picked.is_some_and(|b| maps.iter().any(|m| m.0 == b && m.2.is_empty())))
+    };
+    if anon {
+        if let Some(m) = vm.proc().maps.iter_mut().find(|m| m.0 == base) {
+            m.2 = file.to_string();
+            m.3 = bias;
+        }
+        vm.log(5, "native", &format!("{path} code had no path, loaded at {base:#x}"));
+    }
+    base
 }
 fn lookup_dl(vm: &mut Vm) -> Option<(u64, u64)> {
     let b = loaded_base(vm, "/libdl.so")?;
@@ -685,22 +777,22 @@ fn lookup_dl(vm: &mut Vm) -> Option<(u64, u64)> {
 fn opened(vm: &mut Vm, h: u64, st: &[u64]) -> NRes {
     let (path, realm) = (unsafe { cstr(st[2] + EXT) }, st[4] as u16);
     g_free(st[2]);
-    if h == 0 { return super::proc::call(vm, st[3], &[], |vm, e, _| { let s = unsafe { cstr(e) }; vm.log(5, "native", &format!("dlopen failed: {s}")); Ok(vm.str_new(&s) as u64) }, &[0]); }
+    if h == 0 { clear_load(vm, &path, realm); return super::proc::call(vm, st[3], &[], |vm, e, _| { let s = unsafe { cstr(e) }; vm.log(5, "native", &format!("dlopen failed: {s}")); Ok(vm.str_new(&s) as u64) }, &[0]); }
     let base = begin_of(vm, &path, realm);
-    if base == 0 { vm.log(5, "native", &format!("{path} was loaded, but nobody knows where to")); return Ok(0); }
-    vm.proc().libs.push((path, base, realm));
+    if base == 0 { clear_load(vm, &path, realm); let s = format!("{path} was loaded, but nobody knows where to"); vm.log(5, "native", &s); return Ok(vm.str_new(&s) as u64); }
+    vm.proc().libs.push((path.clone(), base, realm));
     // dlsym looks into what a library needs, too: some apps have small ones in front of a big one
     let all = needed(vm, base, realm);
     let near = &mut vm.proc().near;
     for b in &all[1..] { if !near.contains(&(*b, realm)) { near.push((*b, realm)); } }
-    match all.iter().find_map(|b| lookup(*b, "JNI_OnLoad")) {
+    match all.iter().find_map(|b| lookup(*b, "JNI_OnLoad")).filter(|&f| vm.proc().maps.iter().any(|m| m.4 & 4 != 0 && m.0 <= f && f < m.1)) {
         Some(f) => { let j = vm.proc().jvm; super::proc::call(vm, f, &[j, 0], |vm, v, _| {
-            let c = vm.ctx().unwrap();
-            if c.exc != 0 { let e = std::mem::take(&mut c.exc); return Err(Trap::Throw(e)); }
-            if v as i32 == -1 { return Ok(vm.str_new("JNI_ERR returned from JNI_OnLoad") as u64); }
+            if vm.ctx().is_some_and(|c| c.exc != 0) { let e = std::mem::take(&mut vm.ctx().unwrap().exc); end_load(vm, false); return Err(Trap::Throw(e)); }
+            if v as i32 == -1 { end_load(vm, false); return Ok(vm.str_new("JNI_ERR returned from JNI_OnLoad") as u64); }
+            end_load(vm, true);
             Ok(0)
         }, &[0x4c4f_4144, st[1]]) }
-        None => Ok(0),
+        None => { clear_load(vm, &path, realm); Ok(0) }
     }
 }
 

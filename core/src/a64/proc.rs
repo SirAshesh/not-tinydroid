@@ -72,6 +72,8 @@ pub struct Proc {
     pub sigs: HashMap<u32, [u64; 4]>, pub sigret: u64, pub linker: (u64, u64),
     pub brk: u64,
     pub libs: Vec<(String, u64, u16)>, // opened libraries, where they are, and whose (realm.rs)
+    /// path, realm, thread: dlopen has started and `JNI_OnLoad` has not returned. `libs` gets the library first, so another thread can see it and must wait here.
+    pub loading: Vec<(String, u16, u32)>,
     pub near: Vec<(u64, u16)>, // those that came with them
     pub fns: HashMap<String, u64>, // guest addresses looked up by name
     /// variables of the process, if somebody has changed them before there was native code
@@ -538,7 +540,12 @@ fn born(vm: &mut Vm, by: u32, id: u32) -> Result<&'static mut Ctx, Trap> {
     mc.cpu = save;
     mc.sigmask = mask;
     mc.frames.truncate(deep);
-    if let Ok(x) = r { r = if x == 0 { Ok(0) } else { Err(Trap::New("Ljava/lang/OutOfMemoryError;", format!("pthread_create failed: {x}"))) }; }
+    if let Ok(x) = r {
+        // 0, or a small errno. A cloned thread is already in the table: a garbage x0 there is not a failure, and reporting it as one aborts the Java caller (MMKV's first JNI call).
+        let made = vm.proc().ctx.contains_key(&id);
+        if x != 0 && made { vm.log(5, "native", &format!("pthread_create returned {x} for thread {id}, which exists")); }
+        r = if x == 0 || made { Ok(0) } else { Err(Trap::New("Ljava/lang/OutOfMemoryError;", format!("pthread_create failed: {x}"))) };
+    }
     // let the new thread reach its parking place
     vm.cur = vm.thread(id);
     if r.is_ok() {
@@ -632,7 +639,8 @@ fn go(vm: &mut Vm, budget: u32, nudged: bool) -> NRes {
         }
         if c.futex_addr.0 != 0 { clear_futex_wait(c); }
         let tracing = super::trace::enabled() || vm.trace & T_SVC != 0;
-        if c.cpu.tid == 0 && c.tid != vm.main_tid { c.cpu.tid = c.tid; }
+        // Lock-free gettid returns Cpu.tid. clone copies the parent's Cpu, so leave a non-zero tid and this thread answers with its parent's id: __cxa_guard_acquire then aborts as recursive init. The main thread stays 0, and gettid stays the process pid.
+        if c.tid != vm.main_tid { c.cpu.tid = c.tid; }
         c.cpu.pid = if tracing || vm.t().realm != 0 { 0 } else { super::child::me(vm) };
         c.cpu.futex_ok = !tracing && c.pend == Pend::None && p.aside.is_empty();
         let from = if told.on { ticks() } else { 0 };
@@ -1121,6 +1129,8 @@ fn clone_thread(vm: &mut Vm, c: &mut Ctx, a: &[u64; 6]) -> NRes {
     let mut cpu = c.cpu.clone();
     cpu.sp = stack;
     cpu.x[0] = 0;
+    // Before the first turn: the fast gettid must not still be the parent's. go() repeats this.
+    cpu.tid = id;
     if flags & 0x80000 != 0 { cpu.tpidr = tls; }
     let mut n = Box::new(Ctx::new(cpu, id));
     if flags & 0x20_0000 != 0 { n.clear_tid = ctid; }
