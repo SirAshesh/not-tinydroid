@@ -55,7 +55,7 @@ struct Slice {
 struct Entry { f: Rc<Frame>, num: i32, long: i32, short: bool }
 /// What the slice headers said about keeping the current picture.
 #[derive(Default)]
-struct Mark { refd: bool, idr: bool, long_idr: bool, b: bool, ops: Vec<(u32, i32, i32)>, fnum: i32, fnum_bits: u32, refs: usize, reorder: usize, ids: Vec<u32> }
+struct Mark { refd: bool, idr: bool, long_idr: bool, ops: Vec<(u32, i32, i32)>, fnum: i32, fnum_bits: u32, refs: usize, reorder: usize, ids: Vec<u32> }
 const INTRA4: u8 = 1;
 const INTRA8: u8 = 2;
 const INTRA16: u8 = 4;
@@ -249,7 +249,7 @@ impl State {
                 }
             }
         }
-        let mut m = Mark { refd: s.refd, idr, b: !matches!(sp.profile, 66), fnum: s.fnum, fnum_bits: sp.fnum_bits, refs: sp.refs.max(1), reorder: sp.reorder.unwrap_or(sp.dpb.min(2)), ids: self.dpb.iter().map(|e| e.f.id).collect(), ..Default::default() };
+        let mut m = Mark { refd: s.refd, idr, fnum: s.fnum, fnum_bits: sp.fnum_bits, refs: sp.refs.max(1), reorder: sp.reorder.unwrap_or(sp.dpb.min(2)), ids: self.dpb.iter().map(|e| e.f.id).collect(), ..Default::default() };
         if s.refd {
             if idr { b.u(1); m.long_idr = b.u(1) != 0; }
             else if b.u(1) != 0 { loop { let op = b.ue(); if op == 0 || op > 6 || m.ops.len() > 64 { break; } let x = if op != 5 { b.ue() as i32 } else { 0 }; let y = if op == 3 { b.ue() as i32 } else { 0 }; m.ops.push((op, x, y)); } if m.ops.is_empty() { m.ops.push((0, 0, 0)); } }

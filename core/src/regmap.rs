@@ -11,7 +11,7 @@
 //!
 //! `Flow` knows which registers are needed after a place, those and what is still read; the translator (dj) uses it, too.
 use crate::class::*;
-use crate::dex::{rd16, rd32, Dex};
+use crate::dex::{rd16, rd32};
 use crate::vm::*;
 use std::rc::Rc;
 

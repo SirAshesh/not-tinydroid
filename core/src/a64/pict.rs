@@ -21,7 +21,7 @@ fn at(p: u64) -> &'static Hard { unsafe { &*(p as usize as *const Hard) } }
 fn desc(p: u64) -> (i32, i32, i32, i32, u64) { (r32(p) as i32, r32(p + 4) as i32, r32(p + 8) as i32, r32(p + 12) as i32, r64(p + 16)) }
 
 /// A picture for AImageDecoder. The memory it lies in belongs to the app, or is a copy of a file.
-struct Dec { d: &'static [u8], own: Option<Box<[u8]>>, i: image::Info, held: u8, /* what is wanted: size, part of it, format, colours not multiplied with alpha */ w: i32, h: i32, crop: Option<[i32; 4]>, fmt: i32, plain: bool }
+struct Dec { d: &'static [u8], #[allow(dead_code)] own: Option<Box<[u8]>>, i: image::Info, held: u8, /* what is wanted: size, part of it, format, colours not multiplied with alpha */ w: i32, h: i32, crop: Option<[i32; 4]>, fmt: i32, plain: bool }
 fn dec(p: u64) -> &'static mut Dec { unsafe { &mut *(p as usize as *mut Dec) } }
 fn decoder(d: &'static [u8], own: Option<Box<[u8]>>, out: u64) -> NRes {
     let Some(mut i) = image::info(d) else { return no(9) };

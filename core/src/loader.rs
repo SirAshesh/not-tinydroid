@@ -76,7 +76,7 @@ fn answered(vm: &mut Vm, v: Ref, l: u32, name: Ref, by_name: bool) -> NRes {
 enum Found { Yes(ClassId), No, Ask(Ref) }
 /// A class in the files of a loader and of those above it, as long as all of them are Android's own: no code of the app is asked. None, too, if it cannot be loaded; whoever
 /// loads it says why.
-pub fn stock(vm: &mut Vm, desc: &[u8], h: u32, loader: u32) -> Result<Option<ClassId>, Trap> {
+pub fn stock(vm: &mut Vm, desc: &[u8], _h: u32, loader: u32) -> Result<Option<ClassId>, Trap> {
     if desc[0] != b'L' || !ours(vm, vm.loaders[loader as usize].obj, 0) { return Ok(None); }
     match vm.load_class(desc, loader) { Ok(c) => Ok(Some(c)), Err(Trap::New(..) | Trap::Throw(_)) => Ok(None), Err(t) => Err(t) }
 }

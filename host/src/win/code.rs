@@ -11,6 +11,7 @@ extern "system" {
     fn VirtualAlloc(a: usize, n: usize, t: u32, p: u32) -> usize;
     fn VirtualFree(a: usize, n: usize, t: u32) -> i32;
     fn VirtualUnlock(a: usize, n: usize) -> i32;
+    #[cfg(not(tinydroid_host))]
     fn AddVectoredExceptionHandler(f: u32, h: unsafe extern "system" fn(*mut [usize; 2]) -> i32) -> usize;
 }
 static mut RW: usize = 0;
@@ -83,7 +84,15 @@ pub fn catch() {
         // with an access that failed comes its address
         if ours(code) && resume(c, if code == 0xc000_0005 { *((r + 40) as *const usize) } else { 0 }) { -1 } else { 0 }
     }
-    unsafe { AddVectoredExceptionHandler(1, fault); }
+    unsafe {
+        #[cfg(tinydroid_host)]
+        {
+            let add: unsafe extern "system" fn(u32, unsafe extern "system" fn(*mut [usize; 2]) -> i32) -> usize = std::mem::transmute(super::api::AddVectoredExceptionHandler as unsafe extern "system" fn(u32, unsafe extern "system" fn(*mut super::api::Ptrs) -> i32) -> usize);
+            add(1, fault);
+        }
+        #[cfg(not(tinydroid_host))]
+        AddVectoredExceptionHandler(1, fault);
+    }
 }
 
 // ---- the same for code made from Java (dj in the core), in a place of its own ----

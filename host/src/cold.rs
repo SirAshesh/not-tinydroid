@@ -235,7 +235,7 @@ struct Cold {
 }
 /// Since the start: faults on locked pages, pages packed, unpacked, lent to the collector, lent to others, dropped as empty, not worth it; steps of the hands; back before anybody asked, at the end of a rest; pressed, taken out of the middle of what was pressed, us that pressing took.
 #[derive(Clone, Copy, Default, Debug)]
-pub struct Count { pub faults: u64, pub packed: u64, pub unpacked: u64, pub scanned: u64, /* seen by the collector, but not opened */ pub looked: u64, pub lent: u64, pub empty: u64, pub hard: u64, pub steps: u64, pub slow: u64, pub woken: u64, pub read: u64, pub pressed: u64, pub apart: u64, pub pressing: u64, /* ms of the thread that packs */ pub toil: u64, /* us that all of this has cost whoever uses the memory: faults, and the steps */ pub pain: u64 }
+pub struct Count { pub faults: u64, pub packed: u64, pub unpacked: u64, pub scanned: u64, /* seen by the collector, but not opened */ pub looked: u64, pub lent: u64, pub empty: u64, pub hard: u64, pub steps: u64, #[allow(dead_code)] pub slow: u64, pub woken: u64, pub read: u64, pub pressed: u64, pub apart: u64, pub pressing: u64, /* ms of the thread that packs */ #[allow(dead_code)] pub toil: u64, /* us that all of this has cost whoever uses the memory: faults, and the steps */ pub pain: u64 }
 
 static mut C: *mut Cold = std::ptr::null_mut();
 static ON: AtomicBool = AtomicBool::new(false);
@@ -1644,7 +1644,7 @@ pub fn exact(kinds: &[u8], names: &[&str]) -> String {
         release();
         while i < c.n[r] {
             let k = (c.n[r] - i).min(512);
-            let ok = unsafe { if r < 2 { page::there(c.lo[r] + i * PAGE, k, c.inc) } else { page::written(c.lo[r] + i * PAGE, k, c.inc) } };
+            let ok = if r < 2 { page::there(c.lo[r] + i * PAGE, k, c.inc) } else { page::written(c.lo[r] + i * PAGE, k, c.inc) };
             for j in 0..k {
                 let (s, there) = unsafe { (*c.st.add(r * RANGE + i + j), ok && *c.inc.add(j) & 1 != 0) };
                 if r == 1 { if let Some(t) = kinds.get((i + j) / 16).and_then(|x| sorts.get_mut(*x as usize)) { t[0] += there as usize; t[1] += (s & 3 == PACKED) as usize; } }
@@ -1656,7 +1656,7 @@ pub fn exact(kinds: &[u8], names: &[&str]) -> String {
         o.push_str(&format!("{name}: hot {} cool {} lent {} locked {}, packed {} zero {}, takes {:.1}\n", mb(n[0]), mb(n[1]), mb(n[2]), mb(n[3]), mb(n[4]), mb(n[5]), size as f64 / 1048576.0));
         if r == 1 { for (t, name) in sorts.iter().zip(names) { if t[0] + t[1] != 0 { o.push_str(&format!("  {name}: {} there, {} packed\n", mb(t[0]), mb(t[1]))); } } }
     }
-    let pressed = (0..RANGES).flat_map(|r| (r * RANGE..r * RANGE + c.n[r])).filter(|i| unsafe { c.has(*i) && c.store.head(*c.at.add(*i)).n() > 1 }).count();
+    let pressed = (0..RANGES).flat_map(|r| r * RANGE..r * RANGE + c.n[r]).filter(|i| unsafe { c.has(*i) && c.store.head(*c.at.add(*i)).n() > 1 }).count();
     let kinds = (RANGE..RANGE + c.n[1]).filter(|i| unsafe { c.has(*i) }).fold([[0usize; 2]; 3], |mut a, i| { let at = unsafe { *c.at.add(i) }; let h = unsafe { c.store.head(at) }; let k = if unsafe { heap::ours(c.store.place(at).add(4 + 4 * h.n())) } && h.n() == 1 { 1 + h.tried() as usize } else { 0 }; a[k][0] += 1; a[k][1] += h.size() / h.n(); a });
     if kinds[1][0] + kinds[2][0] > 0 { o.push_str(&format!("java heap: {}\n", ["the general way", "with the dictionary", "with it, as small as it gets"].iter().zip(kinds).map(|(n, k)| format!("{n} {} in {:.1} MB ({} bytes a page)", k[0], k[1] as f64 / 1048576.0, k[1] / k[0].max(1))).collect::<Vec<_>>().join(", "))); }
     o.push_str(&format!("store {:.1} ({:.1} used, {:.1} holes; {} pages pressed), all of these {}", c.store.held as f64 / 1048576.0, c.store.bytes as f64 / 1048576.0, c.store.dead as f64 / 1048576.0, pressed, mb(sum + c.store.held / PAGE)));
@@ -1685,7 +1685,7 @@ pub fn dump(folder: &str) {
         b.clear(); at.clear();
         for i in (0..c.n[r]).step_by(512) {
             let (k, a) = ((c.n[r] - i).min(512), c.lo[r] + i * PAGE);
-            if !unsafe { if r < 2 { page::there(a, k, c.inc) } else { page::written(a, k, c.inc) } } { continue; }
+            if !(if r < 2 { page::there(a, k, c.inc) } else { page::written(a, k, c.inc) }) { continue; }
             for j in 0..k {
                 if unsafe { *c.inc.add(j) & 1 == 0 || *c.st.add(r * RANGE + i + j) & (3 | HOT) != OPEN } { continue; }
                 b.extend_from_slice(unsafe { std::slice::from_raw_parts((a + j * PAGE) as *const u8, PAGE) });
@@ -1745,6 +1745,7 @@ pub fn state(a: usize) -> Option<(usize, u8)> { if !on() { return None; } unsafe
 pub fn open_pages() -> std::collections::HashSet<usize> { if !on() { return Default::default(); } unsafe { let c = &*C; let v = (0..c.n[0]).filter(|i| *c.st.add(*i) & 3 == OPEN).map(|i| c.addr(i) >> 12); v.collect() } }
 /// The places whose pages are packed, and the store: address, bytes
 #[cfg(feature = "trace")]
+#[cfg(all(feature = "trace", target_os = "linux"))]
 pub fn grounds() -> Vec<(usize, usize)> { if !on() { return vec![]; } unsafe { let c = &*C; (0..RANGES).map(|r| (c.lo[r], c.n[r] * PAGE)).chain([(c.store.mem as usize, CHUNKS * CHUNK)]).collect() } }
 /// How much of these bytes takes memory as it is?
 pub fn open_bytes(a: usize, n: usize) -> usize {

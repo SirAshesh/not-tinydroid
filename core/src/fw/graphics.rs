@@ -299,7 +299,7 @@ pub fn np_device(n: &[u8]) -> Vec<u8> {
 }
 fn np_scale(v: &mut [u8], s: f32, w: i32, h: i32) {
     let g = |v: &[u8], o: usize| i32::from_le_bytes(v[o..o + 4].try_into().unwrap());
-    let mut p = |v: &mut [u8], o: usize, max: i32| { let x = ((g(v, o) as f32 * s + 0.5) as i32).min(max); v[o..o + 4].copy_from_slice(&x.to_le_bytes()); };
+    let p = |v: &mut [u8], o: usize, max: i32| { let x = ((g(v, o) as f32 * s + 0.5) as i32).min(max); v[o..o + 4].copy_from_slice(&x.to_le_bytes()); };
     for o in [12, 16, 20, 24] { p(v, o, i32::MAX); }
     let (nx, ny) = (v[1] as usize, v[2] as usize);
     for k in 0..nx { p(v, 32 + k * 4, w); }
@@ -843,7 +843,7 @@ pub fn register(n: &mut Nats) {
     n.n("nativeGetAllocationByteCount", |_, a| { let b = bmp(a.j(0)); Ok(b.px.len().max(b.room.get()) as u64) });
     n.n("nativeIsSRGB", |_, a| { let b = bmp(a.j(0)); Ok((b.fmt != Fmt::A8 && b.space.get() == space::SRGB) as u64) });
     n.n("nativeIsSRGBLinear", |_, a| Ok((bmp(a.j(0)).space.get() == space::LINEAR) as u64));
-    n.n("nativeSetColorSpace", |vm, a| { 
+    n.n("nativeSetColorSpace", |vm, a| {
         // the numbers stay, and mean something else now
         let (b, k) = (bmp(a.j(0)), super::decoder::space_at(vm, a.j(2)));
         let was = b.space.replace(k);

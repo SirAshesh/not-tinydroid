@@ -1147,8 +1147,8 @@ extern "sysv64" fn nativev(vm: *mut Vm, rec: *const Rec, regs: u64) -> Pair {
     }
 }
 /// A native method that is a leaf, or nearly: nobody else can look meanwhile. The second result: it fails, or wants something, and has to be called again as others are.
-extern "sysv64" fn leaf(vm: *mut Vm, f: NativeFn, args: *const u32) -> Pair { match f(unsafe { &mut *vm }, crate::vm::A(args)) { Ok(v) => Pair(v, 0), Err(_) => Pair(0, 1) } }
-extern "sysv64" fn leafq(vm: *mut Vm, f: NativeFn, args: *const u32) -> Pair { let vm = unsafe { &mut *vm }; match f(vm, crate::vm::A(args)) { Ok(v) => Pair(v, (vm.late() as u64) << 32), Err(_) => Pair(0, 1) } }
+extern "sysv64" fn leaf(vm: *mut Vm, f: *const (), args: *const u32) -> Pair { let f: NativeFn = unsafe { std::mem::transmute(f) }; match f(unsafe { &mut *vm }, crate::vm::A(args)) { Ok(v) => Pair(v, 0), Err(_) => Pair(0, 1) } }
+extern "sysv64" fn leafq(vm: *mut Vm, f: *const (), args: *const u32) -> Pair { let f: NativeFn = unsafe { std::mem::transmute(f) }; let vm = unsafe { &mut *vm }; match f(vm, crate::vm::A(args)) { Ok(v) => Pair(v, (vm.late() as u64) << 32), Err(_) => Pair(0, 1) } }
 extern "sysv64" fn hash(vm: *mut Vm, s: u32) -> u32 { let vm = unsafe { &mut *vm }; let h = vm.str_hash(s); vm.heap.w32(s, vm.heap.str_count_off + 4, h); h }
 /// 0: somebody else has it
 extern "sysv64" fn lock(vm: *mut Vm, o: u32) -> u32 { let vm = unsafe { &mut *vm }; let id = unsafe { (*(vm.dj.t as *const Thread)).id }; vm.lock(id, o) as u32 }
@@ -1425,13 +1425,13 @@ fn stubs(rx: u64, count: u32, data: u32) -> (Vec<u8>, Stubs) {
     // the function in rsi, where its arguments are in rdx. Not equal: it has to be called again in another way
     s.leaf = a.here();
     a.mov(true, RDI, 15);
-    call(&mut a, leaf as extern "sysv64" fn(*mut Vm, NativeFn, *const u32) -> Pair as usize);
+    call(&mut a, leaf as extern "sysv64" fn(*mut Vm, *const (), *const u32) -> Pair as usize);
     a.test(false, RDX, RDX);
     a.ret();
     // for those that may take long: if the turn is over by the clock, the next jump back or call finds that nothing is left of it
     s.leafq = a.here();
     a.mov(true, RDI, 15);
-    call(&mut a, leafq as extern "sysv64" fn(*mut Vm, NativeFn, *const u32) -> Pair as usize);
+    call(&mut a, leafq as extern "sysv64" fn(*mut Vm, *const (), *const u32) -> Pair as usize);
     a.mov(true, RCX, RDX);
     a.shift_i(SHR, true, RCX, 32);
     let on = a.jcc8(E);

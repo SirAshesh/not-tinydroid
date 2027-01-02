@@ -4,6 +4,7 @@
 extern crate self as tinydroid_core;
 /// A log that cannot be written (the disk is full, whoever read it is gone) is no reason to end: those of the standard library panic then.
 macro_rules! eprintln { ($($a:tt)*) => {{ use std::io::Write as _; let _ = writeln!(std::io::stderr(), $($a)*); }} }
+#[allow(unused_macros)]
 macro_rules! println { ($($a:tt)*) => {{ use std::io::Write as _; let _ = writeln!(std::io::stdout(), $($a)*); }} }
 pub mod a64;
 pub mod adb;

@@ -105,7 +105,7 @@ pub fn compile(s: &Stage, outs: &[V], names: &Names) -> Code {
     }
     // ---- registers ----
     let mut free: Vec<bool> = vec![];
-    let mut take = |free: &mut Vec<bool>| -> u16 { let k = free.iter().position(|f| *f).unwrap_or_else(|| { free.push(true); free.len() - 1 }); free[k] = false; k as u16 };
+    let take = |free: &mut Vec<bool>| -> u16 { let k = free.iter().position(|f| *f).unwrap_or_else(|| { free.push(true); free.len() - 1 }); free[k] = false; k as u16 };
     let mut reg = vec![NOWHERE; nn];
     let mut ends: Vec<Vec<V>> = vec![vec![]; end + 2];
     for v in 0..nn { if live[v] && !s.u[v] && last[v] > 0 { ends[last[v]].push(v as V); } }

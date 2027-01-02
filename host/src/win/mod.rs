@@ -204,6 +204,7 @@ fn hand(k: usize) {
 }
 /// Total stop-the-world `quiet()` invocations that actually suspended/synced peer threads.
 static QUIET_CALLS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
 pub fn quiet_calls() -> u64 { QUIET_CALLS.load(Ordering::Relaxed) }
 
 /// Windows cannot put a page with its contents into a process at once: first it is there, with zeros, and then somebody fills it. While `f` does

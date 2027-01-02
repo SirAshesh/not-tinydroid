@@ -1,7 +1,6 @@
 // Parts follow bionic (BSD-2-Clause and BSD-3-Clause), see NOTICE
 //! libcore.io.Linux, java.io and java.util.zip.
 use super::lang::err;
-use crate::class::*;
 use crate::heap::*;
 use crate::vfs::*;
 use crate::vm::*;
@@ -89,7 +88,7 @@ fn path(vm: &Vm, r: Ref) -> Result<String, Trap> { if r == 0 { err(NPE, "path ==
 
 fn stat_obj(vm: &mut Vm, s: Stat) -> Ref {
     let tc = vm.boot("Landroid/system/StructTimespec;");
-    let mut ts = |vm: &mut Vm, ms: i64| { let o = vm.heap.new_obj(tc); vm.set_field(o, "tv_sec", (ms / 1000) as u64); vm.set_field(o, "tv_nsec", (ms % 1000 * 1_000_000) as u64); o };
+    let ts = |vm: &mut Vm, ms: i64| { let o = vm.heap.new_obj(tc); vm.set_field(o, "tv_sec", (ms / 1000) as u64); vm.set_field(o, "tv_nsec", (ms % 1000 * 1_000_000) as u64); o };
     let t = ts(vm, s.mtime);
     // everything belongs to who asks: some look whether a folder is their own before they put code there
     let me = vm.ext.uid() as u64;

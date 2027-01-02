@@ -8,7 +8,6 @@
 //! forgotten. Only the stacks and the few other roots that anybody may change without a word are looked at in each step.
 //!
 //! In the browser everything moves at once, as in `Vm::gc(true)`.
-use crate::class::*;
 use crate::heap::*;
 use crate::steps::*;
 use crate::vm::*;

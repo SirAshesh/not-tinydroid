@@ -2,7 +2,6 @@
 //! The keyboard: the names of the keys, what they write, and what a key stands for when nobody wanted it.
 //! There is one layout, the one that Android has for its virtual keyboard.
 use super::os::pc;
-use crate::heap::*;
 use crate::vm::*;
 
 const SHIFT: i32 = 1;

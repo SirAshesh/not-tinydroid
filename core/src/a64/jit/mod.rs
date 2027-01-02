@@ -264,7 +264,7 @@ fn more(x: &AtomicU64, n: u64) { x.store(x.load(Relaxed) + n, Relaxed); }
 struct Lone(Mutex<()>);
 static LOCK: Lone = Lone(Mutex::new(()));
 fn lock() -> Option<MutexGuard<'static, ()>> { if many() { Some(LOCK.0.lock().unwrap_or_else(|e| e.into_inner())) } else { None } }
-/// Which of them am I? 0 is the one that everything began in.
+// Which of them am I? 0 is the one that everything began in.
 thread_local! { static ME: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 #[inline(always)]
 pub fn me() -> usize { ME.with(|m| m.get()) }
@@ -338,7 +338,7 @@ static mut GAME: bool = false;
 pub fn game(on: bool) { unsafe { GAME = on; } if let Some(j) = jit() { j.room(on); } }
 /// Interpret from now on.
 pub fn off() { unsafe { ON = 1; } }
-pub fn again() { unsafe { if J.is_some() { ON = 2; } } }
+pub fn again() { unsafe { if (*std::ptr::addr_of!(J)).is_some() { ON = 2; } } }
 
 fn field(o: usize) -> Mem { at(RBP, o as i32 - BIAS) }
 /// What the processor does with numbers inside of translated code: `invalid` is not masked, so that we hear of it

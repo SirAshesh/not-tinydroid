@@ -589,9 +589,9 @@ fn turn(vm: &mut Vm, t: &'static mut Thread, k: u8, until: u64) {
                         }
                     }
                     // a signal that came before it began to wait ends that: the first hand sees to it
-                    Err(Trap::Block(w)) => { ystreak = 0; c.cpu.pc -= 4; if c.sigpend & !c.sigmask != 0 { home(vm, t); } else { t.wait = w; } break; }
+                    Err(Trap::Block(w)) => { c.cpu.pc -= 4; if c.sigpend & !c.sigmask != 0 { home(vm, t); } else { t.wait = w; } break; }
                     // it was done meanwhile (`errand`): ask again
-                    Err(Trap::Yield) => { ystreak = 0; c.cpu.pc -= 4; break; }
+                    Err(Trap::Yield) => { c.cpu.pc -= 4; break; }
                     Err(x) => { c.trap = Some(x); home(vm, t); break; }
                 }
             }

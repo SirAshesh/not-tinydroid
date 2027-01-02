@@ -185,7 +185,7 @@ pub fn fault(r: &mut Regs, a: u64) -> bool {
     AT[me].store(a, Relaxed);
     r.gp[4] = l;
     r.gp[0] = FELL;
-    r.ip = tinydroid_land as usize as u64;
+    r.ip = tinydroid_land as *const () as usize as u64;
     r.flags &= !0x400;
     true
 }

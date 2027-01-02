@@ -969,7 +969,7 @@ impl Heap {
     fn fix<const ON: bool>(&mut self, r: Ref) {
         let l = self.layouts[self.class_of(r) as usize];
         let (special, find) = (self.special(r), self.moves.on);
-        let mut one = |h: &mut Heap, off: u32| {
+        let one = |h: &mut Heap, off: u32| {
             let v = h.r32(r, off);
             let n = h.fwd(v);
             if n != v { h.w32(r, off, n); }

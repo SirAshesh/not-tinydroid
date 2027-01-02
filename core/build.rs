@@ -1,5 +1,7 @@
 //! Compiles SQLite, the only C code in here, and makes a list of the languages in `lang/`.
 fn main() {
+    // host/src/win/code.rs is also compiled in here. The host crate sets this cfg; this crate only names it.
+    println!("cargo:rustc-check-cfg=cfg(tinydroid_host)");
     println!("cargo:rerun-if-changed=sqlite");
     println!("cargo:rerun-if-changed=../lang");
     // src/lang.rs takes this list in: every file there is a language, so that nothing else has to change for a new one

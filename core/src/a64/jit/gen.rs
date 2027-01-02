@@ -234,7 +234,7 @@ impl Gen {
         self.flow((!0, !0));
         // general registers and then vectors: how often each is used, and how often it would be loaded and stored on the ways in and out
         let (mut uses, mut ways) = ([0u32; 64], [0u32; 64]);
-        let mut add = |t: &mut [u32; 64], g: u64, v: u32, w: u32| { let mut m = g & 0xffff_ffff | (v as u64) << 32; while m != 0 { t[m.trailing_zeros() as usize] += w; m &= m - 1; } };
+        let add = |t: &mut [u32; 64], g: u64, v: u32, w: u32| { let mut m = g & 0xffff_ffff | (v as u64) << 32; while m != 0 { t[m.trailing_zeros() as usize] += w; m &= m - 1; } };
         for b in &self.bl {
             // the start of a loop is reached from outside only now and then
             if b.entry { add(&mut ways, b.live.0, b.live.1, if b.head != 0 { b.w / 8 + 1 } else { b.w }); }

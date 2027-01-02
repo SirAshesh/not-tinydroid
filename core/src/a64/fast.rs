@@ -214,6 +214,7 @@ macro_rules! clamp { ($f:ident |$a:ident, $s:ident| $e:expr; $($w:ident $t:ident
                 let x: [$w; $n] = v(c, rn(i));
                 #[allow(unused_variables)] let $s = ($w::BITS as u32).wrapping_sub(i >> 16 & 127) & 63;
                 let mut r = [0 as $t; $n];
+                #[allow(unused_comparisons)]
                 for k in 0..$n { let $a = x[k]; let y = $e; r[k] = (if y < $lo { $lo } else if y > $hi { $hi } else { y }) as $t; }
                 let z: u64 = unsafe { std::mem::transmute_copy(&r) };
                 let d = rd(i);
@@ -305,7 +306,6 @@ one! {
     abs |a| a.wrapping_abs(); i8 16 0 i16 8 1 i32 4 2 i64 2 3;
     rev16 |a| a.swap_bytes(); u16 8 0;
     rev32b |a| a.swap_bytes(); u32 4 0;
-    rev64b |a| a.swap_bytes(); u64 2 0;
     cmgt0 |a| t!(a > 0); i8 16 0 i16 8 1 i32 4 2 i64 2 3;
     cmge0 |a| t!(a >= 0); i8 16 0 i16 8 1 i32 4 2 i64 2 3;
     cmeq0 |a| t!(a == 0); u8 16 0 u16 8 1 u32 4 2 u64 2 3;

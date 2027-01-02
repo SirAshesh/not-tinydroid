@@ -31,7 +31,6 @@ pub mod view;
 pub mod web;
 use crate::class::*;
 use crate::gfx::font::{Face, Font, Shaper};
-use crate::gfx::geom::IRect;
 use crate::heap::*;
 use crate::vm::*;
 use std::cell::RefCell;

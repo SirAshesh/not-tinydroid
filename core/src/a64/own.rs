@@ -1,7 +1,6 @@
 //! What libc has once for a process, and each realm (realm.rs) needs for itself: the variables, and the keys under which a thread keeps something (pthread_key_create). There are 128
 //! of these. A browser alone needs most of them, and again for each of its pages. So in a realm the linker looks into a library of ours before it looks into libc: that has a table of
 //! keys and a list of variables, and each realm has a copy of it. What a thread keeps there lies beside what the libraries of the system keep for it.
-use super::cpu::*;
 use super::elfw::{self, Sym};
 use super::hle::{g_alloc, g_alloc_zeroed, g_free, hlt, id, Table};
 use super::proc::*;

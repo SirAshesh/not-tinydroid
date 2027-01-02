@@ -784,7 +784,7 @@ fn next(vm: &mut Vm) -> bool {
     let Some(u) = u.filter(|_| !vm.dj.book.as_ref().unwrap().bad) else { vm.dj.kept.stats.refused += 1; return true };
     // the methods inside have names already, those that nobody may override get theirs now
     let links = vm.dj.book.as_ref().unwrap().used.clone();
-    let mut of = |vm: &mut Vm, m: MethodId| { name(vm, Method, m, 0); vm.dj.book.as_ref().unwrap().map.get(&(Method, m, 0)).copied() };
+    let of = |vm: &mut Vm, m: MethodId| { name(vm, Method, m, 0); vm.dj.book.as_ref().unwrap().map.get(&(Method, m, 0)).copied() };
     let inner: Option<Vec<u16>> = u.more.inner.iter().map(|i| of(vm, i.m)).collect();
     let sure: Option<Vec<u16>> = u.more.sure.iter().map(|m| of(vm, *m)).collect();
     let b = vm.dj.book.as_mut().unwrap();

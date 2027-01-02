@@ -397,7 +397,6 @@ fn enclosing_method(vm: &mut Vm, c: ClassId, ctor: bool) -> NRes {
     Ok(0)
 }
 fn fields_of(vm: &mut Vm, c: ClassId, public: bool) -> NRes {
-    let k = vm.cls(c);
     let mut v = Vec::new();
     for f in vm.fields_of(c) {
         if public && vm.faccess(f) & ACC_PUBLIC == 0 { continue; }

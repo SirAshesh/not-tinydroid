@@ -148,7 +148,7 @@ impl Maps {
     /// The pages of a piece are not needed any more.
     fn drop_pages(&self, k: usize, m: &M) {
         if m.view { return; }
-        if m.clean && m.src != Src::Zero { let mut n = 0; each(k, m.end, |_, l| n += l / PAGE); let _ = FILLED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(n))); }
+        if m.clean && m.src != Src::Zero { let mut n = 0; each(k, m.end, |_, l| n += l / PAGE); let _ = FILLED.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(n))); }
         // the packer hears about it first: another hand may be getting one of these pages back from it at this moment
         if kept(k) { crate::cold::gone(k, m.end - k); }
         unsafe { VirtualFree(k, m.end - k, 0x4000); }
@@ -349,7 +349,7 @@ pub fn mprotect(a: u64, n: usize, p: i32) {
         let mut o = 0;
         each(k, m.end, |q, l| unsafe { VirtualProtect(q, l, prot(p), &mut o); });
         // now somebody may write to it: the file does not have it any more
-        if m.clean && p & 2 != 0 && m.src != Src::Zero && !m.view { let mut n = 0; each(k, m.end, |_, l| n += l / PAGE); let _ = FILLED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(n))); }
+        if m.clean && p & 2 != 0 && m.src != Src::Zero && !m.view { let mut n = 0; each(k, m.end, |_, l| n += l / PAGE); let _ = FILLED.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(n))); }
         let m = M { clean: m.clean && p & 2 == 0, prot: p, ..m };
         t.m.insert(k, m);
         tell(k, &m);

@@ -88,7 +88,7 @@ pub async fn run(sh: &mut Sh, a: &[String], name: &str, fd: &Fds) -> Option<i32>
             0
         }
         "free" => { let (all, used) = (cx.vm().ext.fw.ram_mb as u64 * 1024, cx.vm().host.resident().0); let (h, u) = if a.iter().any(|x| x == "-h" || x == "-m") { (1024, "M") } else { (1, "") }; let f = |n: u64| if h > 1 { format!("{}{u}", n / h) } else { (n * 1024).to_string() }; say(format!("\t\ttotal        used        free      shared     buffers\nMem:   {:>12}{:>12}{:>12}{:>12}{:>12}\n-/+ buffers/cache:  {:>12}{:>12}\nSwap:  {:>12}{:>12}{:>12}\n", f(all), f(used), f(all.saturating_sub(used)), 0, 0, f(used), f(all.saturating_sub(used)), 0, 0, 0)).await }
-        "logcat" => logcat(cx, a, fd, sh.stays, sh.vars.get("ANDROID_LOG_TAGS").filter(|v| sh.exported.contains("ANDROID_LOG_TAGS")).cloned()).await,
+        "logcat" => logcat(cx, a, fd, sh.stays, sh.vars.get("ANDROID_LOG_TAGS").filter(|_| sh.exported.contains("ANDROID_LOG_TAGS")).cloned()).await,
         "log" => { let (o, r) = opts(a, "tpb"); let g = |c| o.iter().find(|x| x.0 == c).map(|x| x.1.clone()); let p = g('p').and_then(|p| p.to_lowercase().chars().next().and_then(|c| "vdiwef".find(c))).map_or(4, |i| i as i32 + 2); let t = g('t').unwrap_or("log".into()); cx.vm().log(p, &t, &r.join(" ")); 0 }
         "screencap" => {
             let (o, r) = opts(a, "d");

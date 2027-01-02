@@ -145,7 +145,6 @@ impl<'a> Out<'a> {
         self.b.put(v, n);
         (self.pm, self.po) = (q.min(15), c);
     }
-    unsafe fn size(&self) -> usize { self.b.p as usize - self.o as usize + (self.lb.p as usize - self.l0 as usize) }
     unsafe fn end(mut self, most: usize) -> Option<usize> {
         self.b.put(0, 8);
         self.lb.put(0, 8);

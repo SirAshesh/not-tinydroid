@@ -31,7 +31,7 @@ pub fn roam(m: &mut Machine, w: &[&str], spots: &RefCell<String>, run: &mut dyn 
         // (x, y, one can write there)
         let list: Vec<(f32, f32, bool)> = spots.borrow().split_whitespace().skip(2).filter_map(|s| { let (a, b) = s.split_once(',')?; Some((a.parse().ok()?, b.trim_end_matches('e').parse().ok()?, b.ends_with('e'))) }).collect();
         let (sw, sh) = (m.vm.ext.fw.screen.w as f32, m.vm.ext.fw.screen.h as f32);
-        let mut at = |any: &mut dyn FnMut(u32) -> u32| if list.is_empty() || any(5) == 0 { (any(sw as u32) as f32, any(sh as u32) as f32, false) } else { list[any(list.len() as u32) as usize] };
+        let at = |any: &mut dyn FnMut(u32) -> u32| if list.is_empty() || any(5) == 0 { (any(sw as u32) as f32, any(sh as u32) as f32, false) } else { list[any(list.len() as u32) as usize] };
         let what = match any(100) { 86..=92 if w.len() > 3 => 0, k => k };
         let say = |s: String| println!("{:7.3} roam {}: {s}", t0.elapsed().as_secs_f64(), w.get(1).copied().unwrap_or(""));
         match what {

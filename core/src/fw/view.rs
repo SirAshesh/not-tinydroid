@@ -13,7 +13,6 @@ use crate::gfx::damage::*;
 use crate::gfx::geom::*;
 use crate::gfx::paint::*;
 use crate::heap::*;
-use crate::natives::lang::err;
 use crate::vm::*;
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -544,7 +543,7 @@ pub fn part_ways(vm: &mut Vm, now: u64) -> u64 {
     u64::MAX
 }
 /// What a part of the screen consists of, written down: for each window where it is, what is below its holes, and what is in it
-struct Sheet { r: IRect, l: Vec<(IRect, Vec<(IRect, Shader)>, Tape)> }
+struct Sheet { l: Vec<(IRect, Vec<(IRect, Shader)>, Tape)> }
 /// While several read it nobody counts, and whoever wrote it waits.
 unsafe impl Sync for Sheet {}
 impl Sheet {
@@ -568,7 +567,7 @@ impl Sheet {
         let mut q = new(*r);
         super::sysui::draw(vm, &mut q, r);
         l.push((*r, vec![], q.tape()));
-        l.iter().all(|t| t.2.ready()).then_some(Sheet { r: *r, l })
+        l.iter().all(|t| t.2.ready()).then_some(Sheet { l })
     }
     /// Paint a part of it. `p`: where the corner of the screen would be
     fn paint(&self, part: &IRect, t: impl Fn() -> Target) {

@@ -1343,7 +1343,7 @@ fn keep(vm: &mut Vm, c: &Ctx) -> Option<Box<Task>> {
     super::trap::catch(|| for (f, t, _) in &live { for p in (*f..*t).step_by(PAGE as usize) { if !empty(p) { at.push(p); was.extend_from_slice(sl(p, PAGE)); } } })?;
     let (main, p) = (vm.main_tid, vm.proc());
     let ids: Vec<u32> = p.ctx.keys().copied().filter(|i| *i != main).collect();
-    let mut still = |i: u32| { let t = vm.thread(i); (t.wait, t.wake_at) };
+    let still = |i: u32| { let t = vm.thread(i); (t.wait, t.wake_at) };
     let wait = still(main);
     let more: Vec<_> = ids.into_iter().filter_map(|i| Some((i, p.ctx.remove(&i)?, still(i)))).collect();
     for (i, ..) in &more { let t = vm.thread(*i); (t.held, t.wait, t.wake_at) = (true, Wait::Never, u64::MAX); }
@@ -1380,7 +1380,7 @@ fn resume(vm: &mut Vm, c: &mut Ctx, q: Task) -> Areas {
     (p.who, p.cwd, p.sigs, p.ends) = (Who { since: vm.host.now(), ..q.who }, q.cwd, q.sigs, q.ends);
     (c.cpu, c.pend, c.held, c.sigmask, c.oldmask, c.sigpend, c.altstack) = (q.cpu, q.pend, q.held, q.mask, q.old, q.late, q.alt);
     // whoever waits for a word in memory goes on with that, and everybody else asks once more for what he wants
-    let mut wakes = |i: u32, c: &Ctx, was: (Wait, u64)| { let (t, hit) = (vm.thread(i), c.sigpend & !c.sigmask != 0); t.held = false; t.signaled |= hit; (t.wait, t.wake_at) = if c.pend == Pend::Futex(false) && !hit { was } else { (Wait::None, u64::MAX) }; };
+    let wakes = |i: u32, c: &Ctx, was: (Wait, u64)| { let (t, hit) = (vm.thread(i), c.sigpend & !c.sigmask != 0); t.held = false; t.signaled |= hit; (t.wait, t.wake_at) = if c.pend == Pend::Futex(false) && !hit { was } else { (Wait::None, u64::MAX) }; };
     wakes(c.tid, c, q.wait);
     for (i, x, was) in q.more { wakes(i, &x, was); p.ctx.insert(i, x); }
     before

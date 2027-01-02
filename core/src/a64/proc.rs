@@ -1031,7 +1031,7 @@ fn futex(vm: &mut Vm, c: &mut Ctx, a: &[u64; 6]) -> NRes {
             let x = if how >> 31 != 0 { 1i32.wrapping_shl(x as u32) } else { x };
             let new = |v: i32| Some(match how >> 28 & 7 { 0 => x, 1 => v.wrapping_add(x), 2 => v | x, 3 => v & !x, 4 => v ^ x, _ => return None });
             let (w, all) = (unsafe { &*(to as usize as *const std::sync::atomic::AtomicI32) }, std::sync::atomic::Ordering::SeqCst);
-            let Ok(was) = w.fetch_update(all, all, new) else { return Ok(ENOSYS as u64) };
+            let Ok(was) = w.try_update(all, all, new) else { return Ok(ENOSYS as u64) };
             let more = match how >> 24 & 15 { 0 => was == y, 1 => was != y, 2 => was < y, 3 => was <= y, 4 => was > y, 5 => was >= y, _ => return Ok(ENOSYS as u64) };
             let n = wake_futex(vm, addr, val);
             Ok(n + if more { wake_futex(vm, to, a[3] as u32) } else { 0 })
@@ -2235,7 +2235,7 @@ fn syscall(vm: &mut Vm, c: &mut Ctx, nr: u64, mut a: [u64; 6]) -> NRes {
             if h.is_some_and(|h| h[0] == 1) && sig != 9 && sig != 19 { ok!(0) }
             // a collector that stops the world sends them all the time
             static SAID: [std::sync::atomic::AtomicU8; 65] = [const { std::sync::atomic::AtomicU8::new(0) }; 65];
-            let much = SAID.get(sig as usize).map_or(false, |s| s.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |v| (v < 3).then_some(v + 1)).is_err());
+            let much = SAID.get(sig as usize).map_or(false, |s| s.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |v| (v < 3).then_some(v + 1)).is_err());
             vm.log(if much { 3 } else { 5 }, "native", &format!("signal {sig} to {who}, handler {:x?}", h.map(|h| h[0])));
             let to = if nr == 129 { super::signal::any(vm, c.tid, sig as u32) } else if who == super::child::me(vm) as u64 { vm.main_tid } else { who as u32 };
             if sig < 65 && super::signal::send(vm, c.tid, to, sig as u32) { ok!(0) }

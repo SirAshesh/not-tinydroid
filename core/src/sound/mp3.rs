@@ -479,7 +479,7 @@ fn short_blocks(x: &mut [f32], lap: &mut [f32]) {
     const T: [f32; 6] = [0.793_353_34, 0.923_879_53, 0.991_444_86, 0.608_761_43, 0.382_683_43, 0.130_526_19];
     let t: [f32; 18] = x[..].try_into().unwrap();
     let dct3 = |a: f32, b: f32, c: f32| { let (m, n) = (b * 0.866_025_4, a - c * 0.5); [n + m, a + c, n - m] };
-    let mut two = |k: usize, over: &mut [f32]| -> [f32; 6] {
+    let two = |k: usize, over: &mut [f32]| -> [f32; 6] {
         let x = &t[k..];
         let co = dct3(-x[0], x[6] + x[3], x[12] + x[9]);
         let mut si = dct3(x[15], x[12] - x[9], x[6] - x[3]);

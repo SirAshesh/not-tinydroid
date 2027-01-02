@@ -2,6 +2,8 @@
 //! `zig rc /:auto-includes none /:output-format coff /:target x64 tinydroid.rc tinydroid.o`.
 //! And with TINYDROID_OWN=<file.zip> those parts of the image that belong to this very version: see `own.rs`.
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(tinydroid_host)");
+    println!("cargo:rustc-cfg=tinydroid_host");
     println!("cargo:rerun-if-changed=win/tinydroid.o");
     if std::env::var("CARGO_CFG_WINDOWS").is_ok() {
         let win = format!("{}/win", std::env::var("CARGO_MANIFEST_DIR").unwrap());

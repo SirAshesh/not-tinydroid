@@ -69,7 +69,7 @@ fn solid_line(s: &[u8], o: &mut [u32]) { for (o, p) in o.iter_mut().zip(s.chunks
 /// Pixels -> 565
 pub fn thin(s: &[u8]) -> Vec<u8> {
     let mut v = vec![0u8; s.len() / 4 * 2];
-    #[allow(unused_mut)]
+    #[allow(unused_mut, unused_assignments)]
     let mut n = 0;
     #[cfg(target_arch = "x86_64")]
     unsafe {

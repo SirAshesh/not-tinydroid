@@ -21,7 +21,7 @@ fn ilog(v: u32) -> u32 { 32 - v.leading_zeros() }
 /// How many bits the short way of finding a code takes
 const FAST: u32 = 8;
 struct Book {
-    dims: usize, entries: usize,
+    dims: usize,
     /// by the next bits: entry and length, 0 for those that are longer
     fast: Vec<(u16, u8)>,
     /// the longer ones, sorted: code from the top bit, entry, length
@@ -72,7 +72,7 @@ impl Book {
             if l as u32 <= FAST { let r = code.reverse_bits() as usize; for k in (r..1 << FAST).step_by(1 << l) { fast[k] = (e as u16, l as u8); } } else { long.push((code, e as u16, l as u8)); }
         }
         long.sort_unstable();
-        Some(Book { dims, entries, fast, long, kind, vals, digits, sum })
+        Some(Book { dims, fast, long, kind, vals, digits, sum })
     }
     fn code(&self, b: &mut Bits) -> Option<usize> {
         let v = b.peek();

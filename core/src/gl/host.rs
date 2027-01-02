@@ -93,7 +93,7 @@ macro_rules! own { ($($n:ident($($a:ident: $t:ty),*) $(-> $r:ty)?;)*) => {
     /// Functions that are called from here
     #[allow(non_snake_case)] #[derive(Default)] struct Own { $($n: usize),* }
     impl Own { fn load(f: &mut dyn FnMut(&str) -> usize) -> Result<Own, String> { let o = Own { $($n: f(stringify!($n))),* }; $(if o.$n == 0 { return Err(format!("the driver has no {}", stringify!($n))); })* Ok(o) } }
-    #[allow(non_snake_case, clippy::too_many_arguments)] impl Card { $(fn $n(&self, $($a: $t),*) $(-> $r)? { unsafe { std::mem::transmute::<usize, unsafe extern "system" fn($($t),*) $(-> $r)?>(self.o.$n)($($a),*) } })* }
+    #[allow(non_snake_case, dead_code, clippy::too_many_arguments)] impl Card { $(fn $n(&self, $($a: $t),*) $(-> $r)? { unsafe { std::mem::transmute::<usize, unsafe extern "system" fn($($t),*) $(-> $r)?>(self.o.$n)($($a),*) } })* }
 } }
 own! {
     glGetError() -> u32; glGetString(e: u32) -> *const c_char; glGetStringi(e: u32, i: u32) -> *const c_char; glGetIntegerv(e: u32, p: *mut i32); glEnable(e: u32); glDisable(e: u32); glFlush();
@@ -954,7 +954,7 @@ static OWN: &[Named] = &[
     ("glPixelStorei", |c, a| { let v = a.n(1).max(0) as usize; match a.u(0) { 0x0d05 => c.pack.align = v, 0x0cf5 => c.unpack.align = v, 0x0cf2 => c.unpack.row = v, 0x806e => c.unpack.rows = v, 0x0cf4 => c.unpack.skip[0] = v, 0x0cf3 => c.unpack.skip[1] = v, 0x806d => c.unpack.skip[2] = v, 0x0d02 => c.pack.row = v, 0x0d04 => c.pack.skip[0] = v, 0x0d03 => c.pack.skip[1] = v, _ => {} } pass(c, a) }),
     ("glBindBuffer", |c, a| { match a.u(0) { 0x88eb => { c.packb = a.u(1); c.gpu.as_ref().unwrap().packb.set(a.u(1)); } 0x88ec => c.unpackb = a.u(1), _ => {} } pass(c, a) }),
     ("glDeleteBuffers", |c, a| { for n in names(a.p(1), a.n(0)) { if n != 0 && n == c.packb { c.packb = 0; c.gpu.as_ref().unwrap().packb.set(0); } if n == c.unpackb { c.unpackb = 0; } } pass(c, a) }),
-    ("glMapBufferOES", |c, a| { let d = card(); let mut n = 0; d.glGetBufferParameteriv(a.u(0), 0x8764, &mut n); d.glMapBufferRange(a.u(0), 0, n as isize, 2) as usize as u64 }),
+    ("glMapBufferOES", |_c, a| { let d = card(); let mut n = 0; d.glGetBufferParameteriv(a.u(0), 0x8764, &mut n); d.glMapBufferRange(a.u(0), 0, n as isize, 2) as usize as u64 }),
     ("glActiveTexture", |c, a| {
         let k = a.u(0).wrapping_sub(0x84c0) as usize;
         if k >= MANY { return c.fail(INVALID_ENUM); }

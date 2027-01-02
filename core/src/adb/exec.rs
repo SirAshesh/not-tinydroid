@@ -237,7 +237,7 @@ fn start(vm: &mut Vm, a: A) -> NRes {
     let vm = probe.vm;
     if vm.ext.adb.is_none() { vm.ext.adb = Some(Default::default()); }
     // our ends of the three pipes
-    let mut end = |vm: &mut Vm, i: u32, out: bool| -> Result<Io, i32> {
+    let end = |vm: &mut Vm, i: u32, out: bool| -> Result<Io, i32> {
         let at = 8 + i * 4;
         let fd = vm.heap.r32(fds, at) as i32;
         // a file that Java has opened for this stays Java's. The number must not come back: it would be taken for our end of a pipe, and closed a second time

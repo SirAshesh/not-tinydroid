@@ -38,7 +38,7 @@ impl Interp {
 }
 
 // ---- RenderNodeAnimator ----
-enum Tgt { None, Node(Option<Rc<RefCell<Node>>>, i32), Float(Rc<Cell<f32>>), Paint(Rc<RefCell<Paint>>, i32), Reveal(Option<Rc<RefCell<Node>>>, f32, f32) }
+enum Tgt { Node(Option<Rc<RefCell<Node>>>, i32), Float(Rc<Cell<f32>>), Paint(Rc<RefCell<Paint>>, i32), Reveal(Option<Rc<RefCell<Node>>>, f32, f32) }
 struct Ra { t: Tgt, from: Option<f32>, to: f32, dur: u64, delay: u64, it: Interp, start: Option<u64>, lis: u32, done: bool, running: bool, jump: bool }
 type RaRc = Rc<RefCell<Ra>>;
 impl Ra {

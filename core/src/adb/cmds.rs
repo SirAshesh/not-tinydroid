@@ -1059,7 +1059,7 @@ async fn sed(cx: &Cx, sh: &Sh, a: &[String], fd: &Fds) -> i32 {
             let mut b = chop(&t).to_vec();
             let (mut keep, mut tail) = (true, String::new());
             for c in cs.iter_mut() {
-                let mut m = |a: &mut Ad, b: &[u8]| match a { Ad::Line(k) => *k == n, Ad::Last => last, Ad::Re(r) => r.hit(b) };
+                let m = |a: &mut Ad, b: &[u8]| match a { Ad::Line(k) => *k == n, Ad::Last => last, Ad::Re(r) => r.hit(b) };
                 let hit = match (&mut c.a, &mut c.b) {
                     (None, _) => true,
                     (Some(a), None) => m(a, &b),

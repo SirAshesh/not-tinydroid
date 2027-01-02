@@ -11,7 +11,6 @@ use crate::dex::*;
 use crate::heap::*;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::rc::Rc;
 
 #[derive(Default)]
 pub struct Fx(u64);

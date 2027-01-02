@@ -206,9 +206,9 @@ pub fn install(vm: &mut Vm) {
         CLOCK = Some(Box::leak(Box::new(move || (*h).now())));
         WALL = Some(Box::leak(Box::new(move || (*h).wall_ms() as u64 * 1_000_000 + (*h).now() % 1_000_000)));
         #[cfg(feature = "trace")]
-        let _ = holders::ON.get_or_insert_with(|| std::env::var("TINYDROID_NATIVE").is_ok());
+        let _ = (*std::ptr::addr_of_mut!(holders::ON)).get_or_insert_with(|| std::env::var("TINYDROID_NATIVE").is_ok());
         #[cfg(feature = "trace")]
-        let plain = holders::ON != Some(true);
+        let plain = *std::ptr::addr_of!(holders::ON) != Some(true);
         #[cfg(not(feature = "trace"))]
         let plain = true;
         if plain { let mut v: Vec<Option<Leaf>> = vec![None; n]; for (n, f) in SHORT { v[id(n).unwrap() as usize] = Some(*f); } LEAVES = Box::leak(v.into_boxed_slice()); }

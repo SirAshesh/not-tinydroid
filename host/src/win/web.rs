@@ -376,7 +376,6 @@ pub fn said() -> Option<(u32, String)> {
     if m.0 == 0 { tell("quit"); }
     Some(m)
 }
-pub fn end() { tell("quit"); }
 /// Private memory of the browser's processes in KiB
 pub fn kb() -> u64 {
     let Some(w) = &s().web else { return 0 };

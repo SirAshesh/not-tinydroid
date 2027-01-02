@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 /// What `eglCreateWindowSurface` and others gave out. `nat`: the native window with a size of its own
-pub struct Sf { pub rc: SurfaceRc, pub win: Option<SurfRc>, pub nat: crate::a64::ndk::Held, cfg: u32, /* not before this moment the next frame */ at: u64, tries: u32, tex: u32, /* the time that belongs to the next frame, if the app has said it */ pub stamp: Option<i64> }
+pub struct Sf { pub rc: SurfaceRc, pub win: Option<SurfRc>, pub nat: crate::a64::ndk::Held, cfg: u32, /* not before this moment the next frame */ at: u64, tries: u32, /* the time that belongs to the next frame, if the app has said it */ pub stamp: Option<i64> }
 /// What an image of EGL is made of: a texture of our own renderer, one on the graphics card, or a picture from elsewhere
 #[derive(Clone)]
 pub enum Image { Tex(Rc<Common>), Card(host::Of), Hard(Rc<super::hard::Hard>) }
@@ -126,7 +126,7 @@ fn surface(vm: &mut Vm, cfg: u32, win: Option<SurfRc>, nat: u64, w: i32, h: i32)
     let e = egl(vm);
     e.next += 1;
     let h = 0x2000 + e.next * 16;
-    e.surfs.insert(h, Sf { rc, win, nat: crate::a64::ndk::Held::new(nat), cfg, at: 0, tries: 0, tex: 0, stamp: None });
+    e.surfs.insert(h, Sf { rc, win, nat: crate::a64::ndk::Held::new(nat), cfg, at: 0, tries: 0, stamp: None });
     h
 }
 pub fn create_window(vm: &mut Vm, cfg: u32, win: SurfRc, nat: u64) -> u64 {
