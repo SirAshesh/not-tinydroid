@@ -13,12 +13,6 @@ on:
         description: 'Also build and upload the complete Tinydroid image/ directory (includes framework DEX, fonts, ICU data, certs, and all .so)?'
         type: boolean
         default: false
-  push:
-    branches: [main]
-    paths:
-      - 'tools/mkimage.py'
-      - 'tools/dev/sysroot.py'
-      - '.github/workflows/libs.yml'
 
 permissions:
   contents: read
