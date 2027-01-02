@@ -11,15 +11,15 @@ use std::time::{Duration, Instant};
 /// What the window wants from the program
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ask { Install(String), Say(String), /* an address from the browser */ Link(String), Net, Controls, KeymapReload(bool), Screen(Option<(i32, i32, i32)>), Fps(u32), /* hold it another way */ Turn, /* count pictures */ Meter, /* fill the monitor */ Full(bool), Game(&'static str), Close }
-enum In { Touch(i32, f32, f32), /* where the mouse is, how far to go, whether that is a notch of a wheel */ Wheel(f32, f32, f32, f32, bool), /* down or up, code, shift and the like */ Key(bool, i32, i32), Text(String), /* what an input method is working on */ Half(String) }
+enum In { Touch(i32, f32, f32), /* where the mouse is, how far to go, whether that is a notch of a wheel */ Wheel(f32, f32, f32, f32, bool), /* down or up, code, shift and the like */ Key(bool, i32, i32), Text(String), /* what an input method is working on */ Half(String), /* normalized cursor (0..1) for MOBA smart-cast skill aim */ Cursor(f32, f32), /* relative mouse delta for Shooting Mode camera look */ AimMove(f32, f32), /* lift Shooting Mode virtual camera finger */ AimRelease }
 struct State {
     wnd: H, tick: H, dev: (i32, i32), dots: i32, bar: i32, client: (i32, i32), at: Rect,
     input: Vec<In>, asks: Vec<Ask>, down: bool, hover: i32, press: i32, high: u16,
     /// the sheet with the picture (carry.rs), if there is one: whether every part of it is right, when it was needed last
-    whole: bool, need: Option<Instant>, /* when the last picture came */ came: Option<Instant>, /* when the graphics card has last drawn into the window without us */ alone: Option<Instant>, /* what has come of the picture that is on its way */ parts: carry::Parts, /* a part of the window that has to be drawn again */ again: Rect, 
+    whole: bool, need: Option<Instant>, /* when the last picture came */ came: Option<Instant>, /* when the graphics card has last drawn into the window without us */ alone: Option<Instant>, /* what has come of the picture that is on its way */ parts: carry::Parts, /* a part of the window that has to be drawn again */ again: Rect,
     /// the moment of the fine clock before which the next picture is not to be seen
     when: i64, /* the computer has not been described yet */ about: bool,
-    net: bool, fps: u32, shown: bool, old: H, font: H, leaving: bool, modal: bool, busy: bool,
+    net: bool, fps: u32, shown: bool, old: H, font: H, tip_wnd: H, tip_font: H, tip_key_font: H, leaving: bool, modal: bool, busy: bool,
     turn: Option<*mut dyn FnMut() -> u64>, helper: H, first: Option<Instant>, drawn: bool, next: H,
     /// where the window of a process was that has broken, for the one that comes after it
     place: Rect,
@@ -30,23 +30,39 @@ struct State {
     /// keys that are down, whether somebody writes text, whether the character of the last key is not wanted
     /* which keys are down, and what each went down as */ held: Vec<(usize, i32)>, /* an input method works on something; where its list of words belongs, in points of the device */ half: bool, caret: [i32; 4], typing: bool, mute: bool,
     game: bool, how: u8, /* when the mouse has moved last and where, and whether one sees it */ mouse: (i32, i32), moved: Option<Instant>, gone: bool,
+    /// Shooting Mode (Aim Lock): locked cursor, configured toggle keycode, synthetic recenter guard, held LMB/RMB
+    aim_lock: bool, aim_key: Option<i32>, aim_recenter: bool, aim_lmb: bool, aim_rmb: bool, aim_alt_alone: bool,
 }
 static mut S: State = State {
-    wnd: 0, tick: 0, dev: (0, 0), dots: 320, bar: 44, client: (0, 0), at: Rect { l: 0, t: 0, r: 0, b: 0 }, input: Vec::new(), asks: Vec::new(), down: false, hover: -1, press: -1, high: 0,
+    wnd: 0, tick: 0, dev: (0, 0), dots: 320, bar: BAR_W, client: (0, 0), at: Rect { l: 0, t: 0, r: 0, b: 0 }, input: Vec::new(), asks: Vec::new(), down: false, hover: -1, press: -1, high: 0,
     whole: false, need: None, came: None, alone: None, parts: carry::Parts::NONE, again: Rect { l: 0, t: 0, r: 0, b: 0 }, when: 0, about: true,
-    net: true, fps: 0, shown: false, old: 0, font: 0, leaving: false, modal: false, busy: false, turn: None, helper: 0, first: None, drawn: false, next: 0, place: Rect { l: 0, t: 0, r: 0, b: 0 },
+    net: true, fps: 0, shown: false, old: 0, font: 0, tip_wnd: 0, tip_font: 0, tip_key_font: 0, leaving: false, modal: false, busy: false, turn: None, helper: 0, first: None, drawn: false, next: 0, place: Rect { l: 0, t: 0, r: 0, b: 0 },
     big: false, wish: false, up: false, back: Rect { l: 0, t: 0, r: 0, b: 0 }, later: None, zoom: 1., wide: false, askew: false, held: Vec::new(), half: false, caret: [0; 4], typing: false, mute: false, game: false, how: 0, mouse: (0, 0), moved: None, gone: false,
+    aim_lock: false, aim_key: None, aim_recenter: false, aim_lmb: false, aim_rmb: false, aim_alt_alone: false,
 };
 #[allow(static_mut_refs)]
 fn s() -> &'static mut State { unsafe { &mut S } }
 pub const CLASS: &str = "Tinydroid";
+const TIP_CLASS: &str = "TinydroidTip";
 const STYLE: u32 = 0x02cf_0000; // a normal window; what lies in it is left alone (gl.rs)
-const DARK: u32 = 0x1c0f0a; // colours are 0xBBGGRR here
-const LIGHT: u32 = 0xffe7db;
-const DIM: u32 = 0x8f7d6b;
-const LIT: u32 = 0x432418;
-const ACCENT: u32 = 0xc3571f; // #1f57c3 (Tinydroid KeyEditor Browse.BLUE)
-const WHITE: u32 = 0xffffff;
+const BAR_W: i32 = 52;
+const DARK: u32 = 0x1c0f0a; // colours are 0xBBGGRR here (#0a0f1c)
+// Tinydroid midnight-navy RGB palette (matches keymap.rs, WCAG AA verified)
+const C_RAIL: (u8, u8, u8) = (0x0d, 0x14, 0x24);
+const C_DOCK: (u8, u8, u8) = (0x08, 0x0d, 0x18);
+const C_HOVER: (u8, u8, u8) = (0x18, 0x24, 0x43);
+const C_PRESS: (u8, u8, u8) = (0x20, 0x31, 0x59);
+const C_ACCENT: (u8, u8, u8) = (0x1f, 0x57, 0xc3);
+const C_FOCUS: (u8, u8, u8) = (0x7f, 0xb0, 0xff);
+const C_BORDER: (u8, u8, u8) = (0x1e, 0x2d, 0x4d);
+const C_HOVER_BD: (u8, u8, u8) = (0x33, 0x4d, 0x80);
+const C_ICON: (u8, u8, u8) = (0xdb, 0xe7, 0xff);
+const C_WHITE: (u8, u8, u8) = (0xff, 0xff, 0xff);
+const C_MUTED: (u8, u8, u8) = (0x92, 0xa7, 0xc7);
+const C_TIP_BG: (u8, u8, u8) = (0x10, 0x18, 0x2c);
+const C_TIP_BD: (u8, u8, u8) = (0x34, 0x4f, 0x85);
+const C_NET_ON: (u8, u8, u8) = (0x4a, 0xde, 0x80);
+const C_NET_OFF: (u8, u8, u8) = (0xe0, 0x6c, 0x75);
 /// The successor shows itself: this process is not needed any more.
 const GONE: u32 = 0x8001;
 
@@ -58,9 +74,9 @@ fn frame(w: i32, h: i32) -> (i32, i32) { let mut r = Rect { l: 0, t: 0, r: w, b:
 pub fn fit() -> (i32, i32, i32) {
     let mut a = Rect::default();
     unsafe { SystemParametersInfoW(0x30, 0, &mut a, 0); }
-    let bar = 44 * dpi() / 96;
+    let bar = BAR_W * dpi() / 96;
     let l = [(720, 1280, 320), (600, 1066, 266), (540, 960, 240), (480, 854, 213), (432, 768, 192)];
-    l.into_iter().find(|s| { let (w, h) = frame(s.0, s.1 + bar); w <= a.r - a.l && h <= a.b - a.t }).unwrap_or((360, 640, 160))
+    l.into_iter().find(|s| { let (w, h) = frame(s.0 + bar, s.1); w <= a.r - a.l && h <= a.b - a.t }).unwrap_or((360, 640, 160))
 }
 /// Does a picture of this size have to grow a lot to fill the monitor?
 pub fn grows(w: i32, h: i32) -> bool { unsafe { GetSystemMetrics(0) * 5 >= w * 6 && GetSystemMetrics(1) * 5 >= h * 6 } }
@@ -84,7 +100,7 @@ pub fn shows(lies: bool) -> Option<(i32, i32, i32)> {
         if o == 0 || IsIconic(o) != 0 || GetWindowLongPtrW(o, -16) & 0xc0_0000 == 0 { return None; }
         let mut r = Rect::default();
         GetClientRect(o, &mut r);
-        let (w, h) = (r.r, r.b - 44 * dpi() / 96);
+        let (w, h) = (r.r - BAR_W * dpi() / 96, r.b);
         let n = if IsZoomed(o) == 0 { w.min(h) } else if lies { h.min(w * 9 / 16) } else { w.min(h * 9 / 16) };
         Some(enough(n)).filter(|x| x.0 > fit().0)
     }
@@ -102,18 +118,21 @@ pub fn open(w: i32, h: i32, net: bool) {
         let icon = LoadIconW(inst, 1);
         let c = WndClass { size: std::mem::size_of::<WndClass>() as u32, style: 0, f: message, cx: 0, wx: 0, inst, icon, cursor: LoadCursorW(0, 32512), back: 0, menu: 0, name: name.as_ptr(), small: icon };
         RegisterClassExW(&c);
+        let tip_name = wide(TIP_CLASS);
+        let tc = WndClass { size: std::mem::size_of::<WndClass>() as u32, style: 0, f: tip_proc, cx: 0, wx: 0, inst, icon: 0, cursor: LoadCursorW(0, 32512), back: 0, menu: 0, name: tip_name.as_ptr(), small: 0 };
+        RegisterClassExW(&tc);
         let t = s();
         t.dev = (w, h);
         t.net = net;
-        t.bar = 44 * dpi() / 96;
+        t.bar = BAR_W * dpi() / 96;
         t.tick = CreateWaitableTimerExW(0, 0, 2, 0x1f_0003);
         if t.tick == 0 { t.tick = CreateWaitableTimerExW(0, 0, 0, 0x1f_0003); }
-        let (fw, fh) = frame(w, h + t.bar);
         let mut a = Rect::default();
         SystemParametersInfoW(0x30, 0, &mut a, 0);
-        // a screen that was asked for and is too big starts scaled
-        let k = ((a.b - a.t) as f32 / fh as f32).min((a.r - a.l) as f32 / fw as f32).min(1.);
-        let (fw, fh) = if k < 1. { frame((w as f32 * k) as i32, ((h + t.bar) as f32 * k) as i32) } else { (fw, fh) };
+        // a screen that was asked for and is too big starts scaled, keeping the sidebar crisp
+        let edge = frame(0, 0);
+        let k = ((a.b - a.t - edge.1) as f32 / h as f32).min((a.r - a.l - edge.0 - t.bar) as f32 / w as f32).min(1.).max(0.1);
+        let (fw, fh) = frame((w as f32 * k).round() as i32 + t.bar, (h as f32 * k).round() as i32);
         t.zoom = k;
         t.wnd = CreateWindowExW(0x10, name.as_ptr(), name.as_ptr(), STYLE, (a.l + a.r - fw) / 2, (a.t + a.b - fh) / 2, fw, fh, 0, 0, inst, 0);
         ime(false);
@@ -121,8 +140,8 @@ pub fn open(w: i32, h: i32, net: bool) {
         if f != 0 { let f: unsafe extern "system" fn(H, u32, *const i32, u32) -> i32 = std::mem::transmute(f); f(t.wnd, 20, &1, 4); f(t.wnd, 3, &1, 4); }
     }
 }
-/// Where the bar begins. When the window fills the monitor there is none, unless the mouse asks for it at the lower edge.
-fn bar_top() -> i32 { let t = s(); t.client.1 - if t.big && !t.up { 0 } else { t.bar } }
+/// Where the right sidebar begins. In fullscreen there is none until the mouse approaches the right edge.
+fn bar_left() -> i32 { let t = s(); t.client.0 - if t.big && !t.up { 0 } else { t.bar } }
 /// The monitor that shows this window: all of it, or without the bar of tasks.
 unsafe fn monitor_of(w: H, all: bool) -> Rect { let mut i = [0i32; 10]; i[0] = 40; if GetMonitorInfoW(MonitorFromWindow(w, 2), i.as_mut_ptr()) == 0 { let mut a = Rect::default(); SystemParametersInfoW(0x30, 0, &mut a, 0); return a; } let k = if all { 1 } else { 5 }; Rect { l: i[k], t: i[k + 1], r: i[k + 2], b: i[k + 3] } }
 /// Give the window the shape of the device, around the middle of `r` and as far as there is room on the monitor.
@@ -131,8 +150,8 @@ unsafe fn shape(r: Rect) {
     let a = monitor_of(t.wnd, false);
     let (w, h) = (t.dev.0 as f32, t.dev.1 as f32);
     let edge = frame(0, 0);
-    let k = t.zoom.min((a.r - a.l - edge.0) as f32 / w).min((a.b - a.t - edge.1 - t.bar) as f32 / h).max(0.1);
-    let (fw, fh) = frame((w * k).round() as i32, (h * k).round() as i32 + t.bar);
+    let k = t.zoom.min((a.r - a.l - edge.0 - t.bar) as f32 / w).min((a.b - a.t - edge.1) as f32 / h).max(0.1);
+    let (fw, fh) = frame((w * k).round() as i32 + t.bar, (h * k).round() as i32);
     let x = ((r.l + r.r - fw) / 2).min(a.r - fw).max(a.l);
     let y = ((r.t + r.b - fh) / 2).min(a.b - fh).max(a.t);
     SetWindowPos(t.wnd, 0, x, y, fw, fh, 0x14);
@@ -159,6 +178,7 @@ unsafe fn follow() {
 unsafe fn fill(on: bool) {
     let t = s();
     if t.big == on { return; }
+    hide_tip();
     if on {
         GetWindowRect(t.wnd, &mut t.back);
         (t.big, t.up) = (true, false);
@@ -229,11 +249,11 @@ fn layout() {
     let mut r = Rect::default();
     unsafe { GetClientRect(t.wnd, &mut r); }
     t.client = (r.r, r.b);
-    t.at = inside((t.client.0, t.client.1 - if t.big { 0 } else { t.bar }), t.dev);
+    t.at = inside((t.client.0 - if t.big { 0 } else { t.bar }, t.client.1), t.dev);
 }
 /// Where a device of this size is seen in so much room
 fn inside((cw, ch): (i32, i32), (w, h): (i32, i32)) -> Rect {
-    let ch = ch.max(1);
+    let (cw, ch) = (cw.max(1), ch.max(1));
     // a few pixels more than needed are no reason to scale
     let k = (cw as f32 / w as f32).min(ch as f32 / h as f32);
     let (aw, ah) = if k >= 1. && k < 1.02 { (w, h) } else { ((w as f32 * k).round() as i32, (h as f32 * k).round() as i32) };
@@ -241,14 +261,14 @@ fn inside((cw, ch): (i32, i32), (w, h): (i32, i32)) -> Rect {
     Rect { l, t: y, r: l + aw, b: y + ah }
 }
 /// The same for the window of another process, which does not fill the monitor (check.rs presses there)
-pub fn seen(w: H, dev: (i32, i32)) -> Rect { let mut r = Rect::default(); unsafe { GetClientRect(w, &mut r); } inside((r.r, r.b - 44 * dpi() / 96), dev) }
+pub fn seen(w: H, dev: (i32, i32)) -> Rect { let mut r = Rect::default(); unsafe { GetClientRect(w, &mut r); } inside((r.r - BAR_W * dpi() / 96, r.b), dev) }
 /// Does the picture fit as it is? Otherwise it is scaled, and that needs all of it.
 fn fits() -> bool { let t = s(); (t.at.r - t.at.l, t.at.b - t.at.t) == t.dev }
 /// The way from the sheet into the window, for this part of the picture or all of it
 fn job(parts: Option<carry::Parts>) -> carry::Job {
     let t = s();
-    // the bar may lie over it. A game may have as much memory as it wants, and is seen all at once
-    let cut = if t.big && t.up { Rect { l: 0, t: bar_top(), r: t.client.0, b: t.client.1 } } else { Rect::default() };
+    // the sidebar may lie over it in fullscreen. A game may have as much memory as it wants, and is seen all at once
+    let cut = if t.big && t.up { Rect { l: bar_left(), t: 0, r: t.client.0, b: t.client.1 } } else { Rect::default() };
     carry::Job { wnd: t.wnd, parts: parts.unwrap_or(carry::Parts::of(IRect::new(0, 0, t.dev.0, t.dev.1))), at: t.at, cut, whole: t.game }
 }
 /// How the last `n` pictures came into the window, for the log; 0: from now on
@@ -318,37 +338,509 @@ pub fn show(all: &IRect, part: &IRect, px: &[u8], stride: usize, more: bool) {
     if parts.all().contains(&IRect::new(0, 0, w, h)) { t.whole = true; }
     if t.shown && (t.whole || fits()) { carry::go(job(Some(parts)), t.when); }
 }
-const BUTTONS: usize = 8;
-/// Where they begin, in hundredths of the width (Back=0 and Home=1 keep their indices for check.rs)
-const PARTS: [i32; BUTTONS + 1] = [0, 9, 18, 30, 44, 56, 72, 86, 100];
-/// The rates to choose from (including 144 Hz high-refresh desktop monitors)
+const BUTTONS: usize = 7;
+/// Button IDs (Back=0 and Home=1 keep their indices for check.rs):
+/// Top group: Full screen (6), Controls (4), Open APK (2)
+/// Middle group: Network (3), Settings (5)
+/// Bottom recessed Android nav dock: Back (0), Home (1)
 const RATES: [u32; 6] = [0, 30, 60, 90, 120, 144];
-/// The middle of a button, in hundredths of the width (check.rs presses them)
-pub fn middle(i: i32) -> i32 { (PARTS[i as usize] + PARTS[i as usize + 1]) / 2 }
+/// Compute vertical sidebar button rects (indexed by button ID 0..BUTTONS), top-to-middle divider Y, and bottom Android nav dock rect.
+fn sidebar_rects(left: i32, ch: i32, bar: i32) -> ([Rect; BUTTONS], i32, Rect) {
+    let right = left + bar;
+    let pad = (bar / 6).max(6);
+    let gap = (bar / 16).max(2);
+    let div_gap = (bar / 3).max(12);
+    let dock_pad = (bar / 12).max(4);
+    let fixed = 2 * pad + 3 * gap + 2 * div_gap + 2 * dock_pad;
+    let avail = (ch - fixed).max(BUTTONS as i32 * 24);
+    let step = (bar - 8).max(32).min(avail / BUTTONS as i32).max(24);
+    let set_step = if avail >= BUTTONS as i32 * step + 6 { step + (bar / 9).clamp(4, 8) } else { step };
+    let mut rects = [Rect::default(); BUTTONS];
+    let slot = |y: i32, h: i32| Rect { l: left, t: y, r: right, b: y + h };
+    // Top group: Full screen, Controls, Open APK
+    let mut y = pad;
+    rects[6] = slot(y, step);
+    y += step + gap;
+    rects[4] = slot(y, step);
+    y += step + gap;
+    rects[2] = slot(y, step);
+    y += step;
+    let div1 = y + div_gap / 2;
+    // Middle group: Network, Settings
+    y += div_gap;
+    rects[3] = slot(y, step);
+    y += step + gap;
+    rects[5] = slot(y, set_step);
+    let mid_end = y + set_step;
+    // Bottom recessed Android nav dock: Back, Home
+    let dock_inner_h = 2 * step + gap;
+    let bot_y = (ch - pad - dock_pad - dock_inner_h).max(mid_end + div_gap + dock_pad);
+    rects[0] = slot(bot_y, step);
+    rects[1] = slot(bot_y + step + gap, step);
+    let dock_x = (bar / 10).max(5);
+    let dock = Rect { l: left + dock_x + 1, t: bot_y - dock_pad, r: right - dock_x, b: bot_y + dock_inner_h + dock_pad };
+    (rects, div1, dock)
+}
+/// Center point `(x, y)` of sidebar button `i` inside a client area `(cw, ch)` (used by `check.rs`).
+pub fn button_point(cw: i32, ch: i32, i: i32) -> (i32, i32) {
+    let bar = BAR_W * dpi() / 96;
+    let (rects, _, _) = sidebar_rects(cw - bar, ch, bar);
+    let r = rects[i.clamp(0, BUTTONS as i32 - 1) as usize];
+    ((r.l + r.r) / 2, (r.t + r.b) / 2)
+}
 /// Queue an action from child UI overlays (such as the control-mapping editor).
 pub fn push_ask(a: Ask) { s().asks.push(a); wake(); }
-fn button(x: i32, y: i32) -> i32 { let t = s(); if y < bar_top() || y >= t.client.1 || x < 0 || x >= t.client.0 { -1 } else { let p = x * 100 / t.client.0.max(1); PARTS.iter().rposition(|q| *q <= p).unwrap_or(0).min(BUTTONS - 1) as i32 } }
+fn button(x: i32, y: i32) -> i32 {
+    let t = s();
+    let bl = bar_left();
+    if x < bl || x >= t.client.0 || y < 0 || y >= t.client.1 { return -1; }
+    let (rects, _, _) = sidebar_rects(bl, t.client.1, t.bar);
+    for (i, r) in rects.iter().enumerate() {
+        if y >= r.t && y < r.b { return i as i32; }
+    }
+    -1
+}
+
+// ---- Anti-aliased 32-bit premultiplied BGRA surface for sidebar chrome & layered tooltips ----
+struct UiBuf { dc: H, bmp: H, old: H, px: *mut u32, w: i32, h: i32 }
+impl UiBuf {
+    unsafe fn new(w: i32, h: i32) -> Option<Self> {
+        if w <= 0 || h <= 0 { return None; }
+        let dc = CreateCompatibleDC(0);
+        if dc == 0 { return None; }
+        let bmi = Bmi { size: 40, w, h: -h, planes: 1, bits: 32, comp: 0, image: 0, xp: 0, yp: 0, used: 0, imp: 0, mask: [0; 3] };
+        let mut p = 0usize;
+        let bmp = CreateDIBSection(dc, &bmi, 0, &mut p, 0, 0);
+        if bmp == 0 || p == 0 { DeleteDC(dc); return None; }
+        let old = SelectObject(dc, bmp);
+        Some(Self { dc, bmp, old, px: p as *mut u32, w, h })
+    }
+    #[inline]
+    fn clear(&mut self, rgb: (u8, u8, u8), a: u8) {
+        let af = a as u32;
+        let pm = (af << 24) | (((rgb.0 as u32 * af + 127) / 255) << 16) | (((rgb.1 as u32 * af + 127) / 255) << 8) | ((rgb.2 as u32 * af + 127) / 255);
+        unsafe { std::slice::from_raw_parts_mut(self.px, (self.w as usize) * (self.h as usize)).fill(pm); }
+    }
+    #[inline]
+    fn blend_px(&mut self, x: i32, y: i32, (sr, sg, sb): (u8, u8, u8), sa: u8) {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h || sa == 0 { return; }
+        let idx = (y as usize) * (self.w as usize) + (x as usize);
+        unsafe {
+            let p = self.px.add(idx);
+            if sa == 255 {
+                *p = 0xff00_0000 | ((sr as u32) << 16) | ((sg as u32) << 8) | (sb as u32);
+                return;
+            }
+            let dst = *p;
+            let sa32 = sa as u32;
+            let inv = 255 - sa32;
+            let da = (dst >> 24) & 0xff;
+            let dr = (dst >> 16) & 0xff;
+            let dg = (dst >> 8) & 0xff;
+            let db = dst & 0xff;
+            let oa = (sa32 + (da * inv + 127) / 255).min(255);
+            let or = ((sr as u32 * sa32 + dr * inv + 127) / 255).min(255);
+            let og = ((sg as u32 * sa32 + dg * inv + 127) / 255).min(255);
+            let ob = ((sb as u32 * sa32 + db * inv + 127) / 255).min(255);
+            *p = (oa << 24) | (or << 16) | (og << 8) | ob;
+        }
+    }
+    fn fill_rounded(&mut self, r: Rect, rad: f32, rgb: (u8, u8, u8), alpha: u8) {
+        let (x0, y0, x1, y1) = (r.l.max(0), r.t.max(0), r.r.min(self.w), r.b.min(self.h));
+        let rad = rad.min((r.r - r.l) as f32 * 0.5).min((r.b - r.t) as f32 * 0.5).max(0.0);
+        for y in y0..y1 {
+            let fy = y as f32 + 0.5;
+            let dy = if fy < r.t as f32 + rad { r.t as f32 + rad - fy } else if fy > r.b as f32 - rad { fy - (r.b as f32 - rad) } else { 0.0 };
+            for x in x0..x1 {
+                let fx = x as f32 + 0.5;
+                let dx = if fx < r.l as f32 + rad { r.l as f32 + rad - fx } else if fx > r.r as f32 - rad { fx - (r.r as f32 - rad) } else { 0.0 };
+                let cov = if dx == 0.0 && dy == 0.0 { 1.0 } else { (rad + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0) };
+                if cov > 0.0 { self.blend_px(x, y, rgb, ((alpha as f32) * cov).round() as u8); }
+            }
+        }
+    }
+    fn stroke_rounded(&mut self, r: Rect, rad: f32, thick: f32, rgb: (u8, u8, u8), alpha: u8) {
+        let (x0, y0, x1, y1) = ((r.l - 1).max(0), (r.t - 1).max(0), (r.r + 1).min(self.w), (r.b + 1).min(self.h));
+        let rad = rad.min((r.r - r.l) as f32 * 0.5).min((r.b - r.t) as f32 * 0.5).max(0.0);
+        let (hw, hh) = ((r.r - r.l) as f32 * 0.5, (r.b - r.t) as f32 * 0.5);
+        let (cx, cy) = (r.l as f32 + hw, r.t as f32 + hh);
+        for y in y0..y1 {
+            let py = (y as f32 + 0.5 - cy).abs() - (hh - rad);
+            for x in x0..x1 {
+                let px = (x as f32 + 0.5 - cx).abs() - (hw - rad);
+                let sd = px.max(0.0).hypot(py.max(0.0)) + px.max(py).min(0.0) - rad;
+                let cov = (thick * 0.5 + 0.5 - sd.abs()).clamp(0.0, 1.0);
+                if cov > 0.0 { self.blend_px(x, y, rgb, ((alpha as f32) * cov).round() as u8); }
+            }
+        }
+    }
+    fn fill_circle(&mut self, cx: f32, cy: f32, rad: f32, rgb: (u8, u8, u8), alpha: u8) {
+        let (x0, y0) = (((cx - rad - 1.0).floor() as i32).max(0), ((cy - rad - 1.0).floor() as i32).max(0));
+        let (x1, y1) = (((cx + rad + 2.0).ceil() as i32).min(self.w), ((cy + rad + 2.0).ceil() as i32).min(self.h));
+        for y in y0..y1 {
+            let dy = y as f32 + 0.5 - cy;
+            for x in x0..x1 {
+                let dx = x as f32 + 0.5 - cx;
+                let cov = (rad + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
+                if cov > 0.0 { self.blend_px(x, y, rgb, ((alpha as f32) * cov).round() as u8); }
+            }
+        }
+    }
+    fn stroke_circle(&mut self, cx: f32, cy: f32, rad: f32, thick: f32, rgb: (u8, u8, u8), alpha: u8) {
+        let outer = rad + thick * 0.5 + 1.0;
+        let (x0, y0) = (((cx - outer).floor() as i32).max(0), ((cy - outer).floor() as i32).max(0));
+        let (x1, y1) = (((cx + outer + 1.0).ceil() as i32).min(self.w), ((cy + outer + 1.0).ceil() as i32).min(self.h));
+        for y in y0..y1 {
+            let dy = y as f32 + 0.5 - cy;
+            for x in x0..x1 {
+                let dx = x as f32 + 0.5 - cx;
+                let d = (dx.hypot(dy) - rad).abs();
+                let cov = (thick * 0.5 + 0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 { self.blend_px(x, y, rgb, ((alpha as f32) * cov).round() as u8); }
+            }
+        }
+    }
+    fn draw_segment(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thick: f32, rgb: (u8, u8, u8), alpha: u8) {
+        let pad = thick + 2.0;
+        let (bx0, by0) = ((x0.min(x1) - pad).floor().max(0.0) as i32, (y0.min(y1) - pad).floor().max(0.0) as i32);
+        let (bx1, by1) = ((x0.max(x1) + pad).ceil().min(self.w as f32) as i32, (y0.max(y1) + pad).ceil().min(self.h as f32) as i32);
+        let (vx, vy) = (x1 - x0, y1 - y0);
+        let len2 = (vx * vx + vy * vy).max(0.0001);
+        for y in by0..by1 {
+            let py = y as f32 + 0.5 - y0;
+            for x in bx0..bx1 {
+                let px = x as f32 + 0.5 - x0;
+                let t = ((px * vx + py * vy) / len2).clamp(0.0, 1.0);
+                let d = (px - vx * t).hypot(py - vy * t);
+                let cov = (thick * 0.5 + 0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 { self.blend_px(x, y, rgb, ((alpha as f32) * cov).round() as u8); }
+            }
+        }
+    }
+    fn draw_arc(&mut self, cx: f32, cy: f32, rad: f32, a0: f32, a1: f32, thick: f32, rgb: (u8, u8, u8), alpha: u8) {
+        let outer = rad + thick * 0.5 + 1.5;
+        let (x0, y0) = (((cx - outer).floor() as i32).max(0), ((cy - outer).floor() as i32).max(0));
+        let (x1, y1) = (((cx + outer + 1.0).ceil() as i32).min(self.w), ((cy + outer + 1.0).ceil() as i32).min(self.h));
+        let (e0x, e0y) = (cx + rad * a0.cos(), cy + rad * a0.sin());
+        let (e1x, e1y) = (cx + rad * a1.cos(), cy + rad * a1.sin());
+        for y in y0..y1 {
+            let fy = y as f32 + 0.5;
+            let dy = fy - cy;
+            for x in x0..x1 {
+                let fx = x as f32 + 0.5;
+                let dx = fx - cx;
+                let ang = dy.atan2(dx);
+                let d = if ang >= a0 && ang <= a1 {
+                    (dx.hypot(dy) - rad).abs()
+                } else {
+                    (fx - e0x).hypot(fy - e0y).min((fx - e1x).hypot(fy - e1y))
+                };
+                let cov = (thick * 0.5 + 0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 { self.blend_px(x, y, rgb, ((alpha as f32) * cov).round() as u8); }
+            }
+        }
+    }
+    unsafe fn draw_text(&mut self, r: Rect, text: &str, font: H, rgb: (u8, u8, u8), alpha: u8, align: u32) {
+        let (rw, rh) = ((r.r - r.l).max(1), (r.b - r.t).max(1));
+        let Some(tmp) = UiBuf::new(rw, rh) else { return };
+        std::ptr::write_bytes(tmp.px, 0, (rw as usize) * (rh as usize));
+        let old = SelectObject(tmp.dc, font);
+        SetBkMode(tmp.dc, 1);
+        SetTextColor(tmp.dc, 0x00ff_ffff);
+        let mut trc = Rect { l: 0, t: 0, r: rw, b: rh };
+        DrawTextW(tmp.dc, wide(text).as_ptr(), -1, &mut trc, align | 0x8024); // DT_END_ELLIPSIS | DT_SINGLELINE | DT_VCENTER
+        GdiFlush();
+        SelectObject(tmp.dc, old);
+        for y in 0..rh {
+            let dy = r.t + y;
+            if dy < 0 || dy >= self.h { continue; }
+            for x in 0..rw {
+                let dx = r.l + x;
+                if dx < 0 || dx >= self.w { continue; }
+                let cov = ((*tmp.px.add((y as usize) * (rw as usize) + (x as usize)) >> 8) & 0xff) as u8;
+                if cov > 0 {
+                    self.blend_px(dx, dy, rgb, ((cov as u32 * alpha as u32 + 127) / 255) as u8);
+                }
+            }
+        }
+    }
+}
+impl Drop for UiBuf {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.bmp);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+/// Custom anti-aliased geometric vector icons drawn at consistent 1.65px stroke weight across all DPIs.
+fn draw_sidebar_icon(buf: &mut UiBuf, i: usize, cx: f32, cy: f32, u: f32, fg: (u8, u8, u8), bg: (u8, u8, u8), big: bool, net: bool, pill: Rect) {
+    let st = (1.65 * u).max(1.35);
+    match i {
+        // 0: Back (crisp left arrow)
+        0 => {
+            buf.draw_segment(cx - 5.2 * u, cy, cx + 5.6 * u, cy, st, fg, 255);
+            buf.draw_segment(cx - 0.8 * u, cy - 4.4 * u, cx - 5.3 * u, cy, st, fg, 255);
+            buf.draw_segment(cx - 5.3 * u, cy, cx - 0.8 * u, cy + 4.4 * u, st, fg, 255);
+        }
+        // 1: Home (minimal house outline)
+        1 => {
+            buf.draw_segment(cx - 6.2 * u, cy - 0.4 * u, cx, cy - 5.8 * u, st, fg, 255);
+            buf.draw_segment(cx, cy - 5.8 * u, cx + 6.2 * u, cy - 0.4 * u, st, fg, 255);
+            buf.draw_segment(cx - 4.5 * u, cy - 1.4 * u, cx - 4.5 * u, cy + 5.4 * u, st, fg, 255);
+            buf.draw_segment(cx - 4.5 * u, cy + 5.4 * u, cx + 4.5 * u, cy + 5.4 * u, st, fg, 255);
+            buf.draw_segment(cx + 4.5 * u, cy + 5.4 * u, cx + 4.5 * u, cy - 1.4 * u, st, fg, 255);
+        }
+        // 2: Open APK (install tray + downward arrow)
+        2 => {
+            buf.draw_segment(cx - 5.8 * u, cy + 1.8 * u, cx - 5.8 * u, cy + 5.6 * u, st, fg, 255);
+            buf.draw_segment(cx - 5.8 * u, cy + 5.6 * u, cx + 5.8 * u, cy + 5.6 * u, st, fg, 255);
+            buf.draw_segment(cx + 5.8 * u, cy + 5.6 * u, cx + 5.8 * u, cy + 1.8 * u, st, fg, 255);
+            buf.draw_segment(cx, cy - 6.0 * u, cx, cy + 2.0 * u, st, fg, 255);
+            buf.draw_segment(cx - 3.3 * u, cy - 1.1 * u, cx, cy + 2.2 * u, st, fg, 255);
+            buf.draw_segment(cx, cy + 2.2 * u, cx + 3.3 * u, cy - 1.1 * u, st, fg, 255);
+        }
+        // 3: Network (3 concentric Wi-Fi arcs + real-state online dot / cutout offline slash)
+        3 => {
+            let oy = cy + 4.5 * u;
+            buf.fill_circle(cx, oy, 1.25 * u, fg, 255);
+            buf.draw_arc(cx, oy, 4.3 * u, -2.30, -0.84, st * 0.95, fg, 255);
+            buf.draw_arc(cx, oy, 7.5 * u, -2.30, -0.84, st * 0.95, fg, 255);
+            buf.draw_arc(cx, oy, 10.6 * u, -2.30, -0.84, st * 0.95, fg, 255);
+            if net {
+                let dx = pill.r as f32 - 5.5 * u;
+                let dy = pill.b as f32 - 5.5 * u;
+                buf.fill_circle(dx, dy, 3.3 * u, bg, 255);
+                buf.fill_circle(dx, dy, 2.2 * u, C_NET_ON, 255);
+            } else {
+                buf.draw_segment(cx - 6.0 * u, cy - 5.5 * u, cx + 6.0 * u, cy + 5.5 * u, st * 2.3, bg, 255);
+                buf.draw_segment(cx - 6.0 * u, cy - 5.5 * u, cx + 6.0 * u, cy + 5.5 * u, st, C_NET_OFF, 255);
+            }
+        }
+        // 4: Controls (gamepad silhouette)
+        4 => {
+            let body = Rect {
+                l: (cx - 7.1 * u).round() as i32,
+                t: (cy - 4.7 * u).round() as i32,
+                r: (cx + 7.1 * u).round() as i32,
+                b: (cy + 4.7 * u).round() as i32,
+            };
+            buf.stroke_rounded(body, 3.6 * u, st * 0.95, fg, 255);
+            let dpx = cx - 3.2 * u;
+            buf.draw_segment(dpx - 1.8 * u, cy, dpx + 1.8 * u, cy, st * 0.85, fg, 255);
+            buf.draw_segment(dpx, cy - 1.8 * u, dpx, cy + 1.8 * u, st * 0.85, fg, 255);
+            buf.fill_circle(cx + 2.3 * u, cy + 1.0 * u, 1.05 * u, fg, 255);
+            buf.fill_circle(cx + 4.4 * u, cy - 1.0 * u, 1.05 * u, fg, 255);
+        }
+        // 5: Settings (8-tooth precision gear)
+        5 => {
+            let gu = u * 0.92;
+            buf.stroke_circle(cx, cy, 4.3 * gu, st * 0.95, fg, 255);
+            buf.stroke_circle(cx, cy, 1.7 * gu, st * 0.80, fg, 255);
+            for k in 0..8 {
+                let a = (k as f32) * std::f32::consts::FRAC_PI_4;
+                let (ca, sa) = (a.cos(), a.sin());
+                buf.draw_segment(cx + 4.7 * gu * ca, cy + 4.7 * gu * sa, cx + 6.7 * gu * ca, cy + 6.7 * gu * sa, st * 1.15, fg, 255);
+            }
+        }
+        // 6: Full screen / Exit full screen (4 corner brackets)
+        _ => {
+            let r = 6.0 * u;
+            if !big {
+                let a = 3.2 * u;
+                for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                    let (kx, ky) = (cx + sx * r, cy + sy * r);
+                    buf.draw_segment(kx, ky, kx - sx * a, ky, st, fg, 255);
+                    buf.draw_segment(kx, ky, kx, ky - sy * a, st, fg, 255);
+                }
+            } else {
+                let r2 = 2.4 * u;
+                for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                    let (kx, ky) = (cx + sx * r2, cy + sy * r2);
+                    buf.draw_segment(kx, ky, cx + sx * r, ky, st, fg, 255);
+                    buf.draw_segment(kx, ky, kx, cy + sy * r, st, fg, 255);
+                }
+            }
+        }
+    }
+}
+
+fn tip_parts(i: i32) -> (String, Option<String>, bool) {
+    let t = s();
+    match i {
+        0 => (tr!("Back").to_string(), Some("Esc".into()), true),
+        1 => (tr!("Home").to_string(), None, false),
+        2 => (tr!("Open APK").to_string(), None, false),
+        3 => (if t.net { tr!("Network on") } else { tr!("Network off") }.to_string(), None, false),
+        4 => (tr!("Controls").to_string(), Some("Ctrl+Shift+F9".into()), true),
+        5 => {
+            let rate = if t.fps == 0 { tr!("Dynamic FPS").to_string() } else { format!("{} FPS", t.fps) };
+            (tr!("Settings").to_string(), Some(format!("{}x{} · {}", t.dev.0, t.dev.1, rate)), false)
+        }
+        6 => (if t.big { tr!("Exit full screen") } else { tr!("Full screen") }.to_string(), Some("F11".into()), true),
+        _ => (String::new(), None, false),
+    }
+}
+unsafe extern "system" fn tip_proc(w: H, m: u32, a: usize, b: isize) -> isize {
+    match m {
+        0x84 => -1, // WM_NCHITTEST -> HTTRANSPARENT
+        0x21 => 3,  // WM_MOUSEACTIVATE -> MA_NOACTIVATE
+        0x14 => 1,  // WM_ERASEBKGND
+        _ => DefWindowProcW(w, m, a, b),
+    }
+}
+unsafe fn show_tip(i: i32) {
+    let t = s();
+    if i < 0 || i >= BUTTONS as i32 || t.wnd == 0 || !t.shown { hide_tip(); return; }
+    let (title, secondary, is_keycap) = tip_parts(i);
+    if title.is_empty() { hide_tip(); return; }
+    if t.tip_wnd == 0 {
+        let inst = GetModuleHandleW(std::ptr::null());
+        // WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, WS_POPUP
+        t.tip_wnd = CreateWindowExW(0x0808_0088, wide(TIP_CLASS).as_ptr(), std::ptr::null(), 0x8000_0000, 0, 0, 1, 1, t.wnd, 0, inst, 0);
+        if t.tip_wnd == 0 { return; }
+    }
+    if t.tip_font == 0 {
+        t.tip_font = CreateFontW(-(13 * t.bar / BAR_W).max(11), 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 4, 0, wide("Segoe UI").as_ptr());
+    }
+    if t.tip_key_font == 0 {
+        t.tip_key_font = CreateFontW(-(11 * t.bar / BAR_W).max(10), 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 4, 0, wide("Segoe UI").as_ptr());
+    }
+    let dc = GetDC(t.tip_wnd);
+    let measure = |text: &str, font: H| -> Point {
+        let old = SelectObject(dc, font);
+        let w = wide(text);
+        let mut sz = Point::default();
+        GetTextExtentPoint32W(dc, w.as_ptr(), w.len().saturating_sub(1) as i32, &mut sz);
+        SelectObject(dc, old);
+        sz
+    };
+    let tsz = measure(&title, t.tip_font);
+    let ssz = secondary.as_deref().map(|x| measure(x, t.tip_key_font));
+    ReleaseDC(t.tip_wnd, dc);
+
+    let pad_x = (11 * t.bar / BAR_W).max(9);
+    let pad_y = (7 * t.bar / BAR_W).max(6);
+    let gap = (8 * t.bar / BAR_W).max(6);
+    let kpad = (6 * t.bar / BAR_W).max(5);
+    let sec_w = match ssz {
+        Some(sz) if is_keycap => gap + sz.x + kpad * 2,
+        Some(sz) => gap + sz.x + 2,
+        None => 0,
+    };
+    let card_w = pad_x + tsz.x + sec_w + pad_x;
+    let card_h = (tsz.y + pad_y * 2).max(28);
+    let sh = 6;
+    let (tw, th) = (card_w + sh * 2, card_h + sh * 2);
+    let Some(mut buf) = UiBuf::new(tw, th) else { return };
+    buf.clear((0, 0, 0), 0);
+
+    // Subtle elevation shadow (popover floats above Direct GL / Vulkan surfaces)
+    let card = Rect { l: sh, t: sh, r: sh + card_w, b: sh + card_h };
+    buf.fill_rounded(Rect { l: card.l - 2, t: card.t + 1, r: card.r + 2, b: card.b + 4 }, 9.0, (0, 0, 0), 34);
+    buf.fill_rounded(Rect { l: card.l - 1, t: card.t + 1, r: card.r + 1, b: card.b + 2 }, 8.0, (0, 0, 0), 46);
+    buf.fill_rounded(card, 7.0, C_TIP_BG, 246);
+    buf.stroke_rounded(card, 7.0, 1.0, C_TIP_BD, 225);
+
+    let title_rc = Rect { l: card.l + pad_x, t: card.t, r: card.l + pad_x + tsz.x + 2, b: card.b };
+    buf.draw_text(title_rc, &title, t.tip_font, C_ICON, 255, 0);
+    if let (Some(sec), Some(sz)) = (secondary.as_deref(), ssz) {
+        let sx = card.l + pad_x + tsz.x + gap;
+        if is_keycap {
+            let kh = (sz.y + 6).min(card_h - 8);
+            let ky = card.t + (card_h - kh) / 2;
+            let krc = Rect { l: sx, t: ky, r: sx + sz.x + kpad * 2, b: ky + kh };
+            buf.fill_rounded(krc, 4.0, C_HOVER, 255);
+            buf.stroke_rounded(krc, 4.0, 1.0, C_HOVER_BD, 180);
+            buf.draw_text(krc, sec, t.tip_key_font, C_MUTED, 255, 1); // DT_CENTER
+        } else {
+            let src = Rect { l: sx, t: card.t, r: card.r - pad_x + 2, b: card.b };
+            buf.draw_text(src, sec, t.tip_key_font, C_MUTED, 255, 0);
+        }
+    }
+
+    let (rects, _, _) = sidebar_rects(bar_left(), t.client.1, t.bar);
+    let br = rects[i as usize];
+    let mut anchor = Point { x: br.l, y: (br.t + br.b) / 2 };
+    ClientToScreen(t.wnd, &mut anchor);
+    let mon = monitor_of(t.wnd, t.big);
+    let x = (anchor.x - card_w - 6 - sh).max(mon.l + 4 - sh);
+    let y = (anchor.y - card_h / 2 - sh).clamp(mon.t + 4 - sh, (mon.b - card_h - 4 - sh).max(mon.t + 4 - sh));
+    let dst_pt = Point { x, y };
+    let size = Point { x: tw, y: th };
+    let src_pt = Point { x: 0, y: 0 };
+    let blend = BlendFunction { op: 0, flags: 0, alpha: 255, fmt: 1 };
+    UpdateLayeredWindow(t.tip_wnd, 0, &dst_pt, &size, buf.dc, &src_pt, 0, &blend, 2);
+    ShowWindow(t.tip_wnd, 4); // SW_SHOWNOACTIVATE
+}
+unsafe fn hide_tip() {
+    let t = s();
+    if t.tip_wnd != 0 { ShowWindow(t.tip_wnd, 0); }
+}
 unsafe fn draw_bar(dc: H) {
     let t = s();
-    // smaller letters in a window that is not so wide
-    if t.font == 0 { t.font = CreateFontW(-(15 * t.bar / 44).min(t.client.0 / 50).max(9), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr()); }
-    let (dark, lit, accent) = (CreateSolidBrush(DARK), CreateSolidBrush(LIT), CreateSolidBrush(ACCENT));
-    let old = SelectObject(dc, t.font);
-    SetBkMode(dc, 1);
-    let rate = if t.fps == 0 { tr!("Dynamic FPS").to_string() } else { format!("{} FPS", t.fps) };
-    let res = format!("{}x{}", t.dev.0, t.dev.1);
-    let mapping = super::keymap::is_open();
-    for (i, n) in [tr!("Back"), tr!("Home"), tr!("Open APK"), if t.net { tr!("Network on") } else { tr!("Network off") }, tr!("Controls"), &res, &rate, if t.big { tr!("Window") } else { tr!("Full screen") }].iter().enumerate() {
-        let mut r = Rect { l: t.client.0 * PARTS[i] / 100, t: bar_top(), r: t.client.0 * PARTS[i + 1] / 100, b: t.client.1 };
-        let bg = if i == 4 && mapping { accent } else if t.hover == i as i32 { lit } else { dark };
-        FillRect(dc, &r, bg);
-        SetTextColor(dc, if i == 4 && mapping { WHITE } else if i == 3 && !t.net { DIM } else { LIGHT });
-        DrawTextW(dc, wide(n).as_ptr(), -1, &mut r, 0x8025);
+    let bl = bar_left();
+    let (bw, bh) = (t.client.0 - bl, t.client.1);
+    if bw <= 0 || bh <= 0 { return; }
+    let Some(mut buf) = UiBuf::new(bw, bh) else { return };
+    if t.font == 0 {
+        t.font = CreateFontW(-(10 * t.bar / BAR_W).max(9), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, wide("Segoe UI").as_ptr());
     }
-    SelectObject(dc, old);
-    DeleteObject(dark);
-    DeleteObject(lit);
-    DeleteObject(accent);
+
+    // Rail background + crisp 1px left edge separator
+    buf.clear(C_RAIL, 255);
+    for y in 0..bh { buf.blend_px(0, y, C_BORDER, 255); }
+
+    let (rects, div1, dock) = sidebar_rects(0, bh, bw);
+    // Horizontal divider between display/app actions and system controls
+    let div_pad = (bw / 4).max(11);
+    for x in div_pad..(bw - div_pad + 1) { buf.blend_px(x, div1, C_BORDER, 210); }
+
+    // Recessed Android hardware navigation dock at bottom of rail
+    buf.fill_rounded(dock, 10.0, C_DOCK, 255);
+    buf.stroke_rounded(dock, 10.0, 1.0, C_BORDER, 220);
+
+    let mapping = super::keymap::is_open();
+    let px = (bw / 8).max(6);
+    let u = (bw as f32 * 0.35 / 16.0).clamp(0.90, 1.45);
+    for (i, slot) in rects.iter().enumerate() {
+        let in_dock = i == 0 || i == 1;
+        let active = i == 4 && mapping;
+        let pressed = t.press == i as i32 && t.hover == i as i32;
+        let hovered = t.hover == i as i32;
+        let h_inset = if in_dock { (dock.l + 3).max(px + 2) } else { px + 1 };
+        let r_inset = if in_dock { (bw - dock.r + 3).max(px + 1) } else { px };
+        let pill = Rect { l: slot.l + h_inset, t: slot.t + 2, r: slot.r - r_inset, b: slot.b - 2 };
+        let base_bg = if in_dock { C_DOCK } else { C_RAIL };
+        let btn_bg = if active { C_ACCENT } else if pressed { C_PRESS } else if hovered { C_HOVER } else { base_bg };
+        let rad = if in_dock { 7.0 } else { 8.0 };
+        if active || pressed || hovered {
+            buf.fill_rounded(pill, rad, btn_bg, 255);
+            let bd = if active { C_FOCUS } else if pressed { C_FOCUS } else { C_HOVER_BD };
+            buf.stroke_rounded(pill, rad, 1.0, bd, if active { 230 } else { 190 });
+        }
+        // Subtle active state indicator bar on the right edge when Controls keymap is open
+        if active {
+            let ind_h = ((pill.b - pill.t) / 2).clamp(12, 18);
+            let ind_y = (pill.t + pill.b - ind_h) / 2;
+            buf.fill_rounded(Rect { l: bw - 3, t: ind_y, r: bw, b: ind_y + ind_h }, 1.5, C_FOCUS, 255);
+        }
+        let fg = if active || hovered || pressed { C_WHITE } else if i == 3 && !t.net { C_MUTED } else { C_ICON };
+        let cx = (pill.l + pill.r) as f32 * 0.5;
+        let show_fps_tag = i == 5 && (pill.b - pill.t) >= 40;
+        let cy = if show_fps_tag { pill.t as f32 + (pill.b - pill.t) as f32 * 0.38 } else { (pill.t + pill.b) as f32 * 0.5 };
+        draw_sidebar_icon(&mut buf, i, cx, cy, if show_fps_tag { u * 0.88 } else { u }, fg, btn_bg, t.big, t.net, pill);
+        if show_fps_tag {
+            let tag = if t.fps == 0 { "AUTO".to_string() } else { t.fps.to_string() };
+            let trc = Rect { l: pill.l, t: pill.b - 14, r: pill.r, b: pill.b - 1 };
+            buf.draw_text(trc, &tag, t.font, if hovered || pressed { C_ICON } else { C_MUTED }, 255, 1);
+        }
+    }
+
+    GdiFlush();
+    BitBlt(dc, bl, 0, bw, bh, buf.dc, 0, 0, 0x00CC_0020);
 }
 /// Fill a popup menu with Tinydroid's screen resolution presets + Custom resolution dialog entry.
 unsafe fn fill_screen_menu(sub: H) {
@@ -389,39 +881,43 @@ unsafe fn handle_screen_choice(i: i32) {
         _ => {}
     }
 }
-/// Direct popup menu over the resolution button on the bottom bar.
-unsafe fn choose_screen() {
-    let t = s();
-    let m = CreatePopupMenu();
-    if m == 0 { return; }
-    fill_screen_menu(m);
-    let mut p = Point { x: t.client.0 * PARTS[6] / 100, y: bar_top() - 8 };
-    ClientToScreen(t.wnd, &mut p);
-    let i = TrackPopupMenu(m, 0x128, p.x, p.y, 0, t.wnd, 0);
-    DestroyMenu(m);
-    handle_screen_choice(i);
-}
-/// Which rate, and what else there is to choose: a menu over the button
+/// Unified Settings menu anchored to the left of the Settings sidebar button.
 unsafe fn choose() {
     let t = s();
+    hide_tip();
     let m = CreatePopupMenu();
     if m == 0 { return; }
-    for (i, r) in RATES.iter().enumerate() { AppendMenuW(m, if *r == t.fps { 8 } else { 0 }, i + 1, wide(&if *r == 0 { tr!("Dynamic (follows the monitor, as needed)").to_string() } else { format!("{r} FPS") }).as_ptr()); }
+    let rate_text = if t.fps == 0 { tr!("Dynamic FPS").to_string() } else { format!("{} FPS", t.fps) };
+    let header = format!("{}x{}  ·  {}", t.dev.0, t.dev.1, rate_text);
+    AppendMenuW(m, 0x3, 0, wide(&header).as_ptr()); // MF_GRAYED | MF_DISABLED
     let more = |f: u32, id: usize, x: &str| { AppendMenuW(m, f, id, wide(x).as_ptr()); };
     more(0x800, 0, "");
-    for (i, x) in [tr!("Game mode: automatic"), tr!("Game mode: on"), tr!("Game mode: off")].iter().enumerate() { more(if t.how == i as u8 { 8 } else { 0 }, 20 + i, x); }
-    more(0x800, 0, "");
-    let sub = CreatePopupMenu();
-    if sub != 0 {
-        fill_screen_menu(sub);
-        AppendMenuW(m, 0x10, sub as usize, wide(tr!("Screen resolution")).as_ptr());
+    let sub_res = CreatePopupMenu();
+    if sub_res != 0 {
+        fill_screen_menu(sub_res);
+        AppendMenuW(m, 0x10, sub_res as usize, wide(&format!("{} ({}x{})", tr!("Screen resolution"), t.dev.0, t.dev.1)).as_ptr());
+    }
+    let sub_fps = CreatePopupMenu();
+    if sub_fps != 0 {
+        for (i, r) in RATES.iter().enumerate() {
+            AppendMenuW(sub_fps, if *r == t.fps { 8 } else { 0 }, i + 1, wide(&if *r == 0 { tr!("Dynamic (follows the monitor, as needed)").to_string() } else { format!("{r} FPS") }).as_ptr());
+        }
+        AppendMenuW(m, 0x10, sub_fps as usize, wide(&format!("{} ({})", tr!("Frame rate"), rate_text)).as_ptr());
+    }
+    let sub_game = CreatePopupMenu();
+    if sub_game != 0 {
+        for (i, x) in [tr!("Game mode: automatic"), tr!("Game mode: on"), tr!("Game mode: off")].iter().enumerate() {
+            AppendMenuW(sub_game, if t.how == i as u8 { 8 } else { 0 }, 20 + i, wide(x).as_ptr());
+        }
+        AppendMenuW(m, 0x10, sub_game as usize, wide(tr!("Game mode")).as_ptr());
     }
     more(0x800, 0, "");
     for (id, x, key) in [(13, tr!("Keys for games"), "Ctrl+Shift+F9"), (10, tr!("Rotate screen"), "Ctrl+R"), (11, tr!("Show FPS"), "F10"), (12, if t.big { tr!("Exit full screen") } else { tr!("Full screen") }, "F11")] { more(0, id, &format!("{x}\t{key}")); }
-    let mut p = Point { x: t.client.0 * PARTS[7] / 100, y: bar_top() - 8 };
+    let (rects, _, _) = sidebar_rects(bar_left(), t.client.1, t.bar);
+    let mut p = Point { x: rects[5].l - 4, y: rects[5].t };
     ClientToScreen(t.wnd, &mut p);
-    // it answers when something was chosen; meanwhile the device goes on with a timer
-    let i = TrackPopupMenu(m, 0x128, p.x, p.y, 0, t.wnd, 0);
+    // TPM_RIGHTALIGN (0x8) | TPM_TOPALIGN (0x0) | TPM_RETURNCMD (0x100)
+    let i = TrackPopupMenu(m, 0x108, p.x, p.y, 0, t.wnd, 0);
     DestroyMenu(m);
     match i {
         1..=6 => t.asks.push(Ask::Fps(RATES[i as usize - 1])),
@@ -573,7 +1069,7 @@ pub fn wake() { unsafe { PostMessageW(s().wnd, 0, 0, 0); } }
 /// together what the monitor shows once for each, so whoever begins with a picture just after that has all of the time.
 pub fn monitor() -> Option<(u64, u64)> {
     static F: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let f = *F.get_or_init(|| unsafe { far("dwmapi.dll", c"DwmGetCompositionTimingInfo") });
+    let f = *F.get_or_init(|| far("dwmapi.dll", c"DwmGetCompositionTimingInfo"));
     if f == 0 { return None; }
     let f: unsafe extern "system" fn(H, *mut u32) -> i32 = unsafe { std::mem::transmute(f) };
     // DWM_TIMING_INFO, 292 bytes without gaps: the period at 12, the last beat at 28, in units of the fine clock
@@ -599,14 +1095,61 @@ pub fn beat(now: u64, hz: u32, game: bool) -> Option<(u64, u64, u64)> {
 }
 /// The next picture has to wait so long (ns) until somebody may see it.
 pub fn hold(ns: u64) { s().when = if ns == 0 { 0 } else { carry::after(ns) }; }
-/// The buttons at the bottom say something else now.
-pub fn bar_changed() { let t = s(); let r = Rect { l: 0, t: bar_top(), r: t.client.0, b: t.client.1 }; unsafe { InvalidateRect(t.wnd, &r, 0); } }
+/// The buttons on the right sidebar say something else now.
+pub fn bar_changed() { let t = s(); let r = Rect { l: bar_left(), t: 0, r: t.client.0, b: t.client.1 }; unsafe { InvalidateRect(t.wnd, &r, 0); } }
 fn point(x: i32, y: i32) -> (f32, f32) { let t = s(); let a = t.at; ((x - a.l) as f32 * t.dev.0 as f32 / (a.r - a.l).max(1) as f32, (y - a.t) as f32 * t.dev.1 as f32 / (a.b - a.t).max(1) as f32) }
 /// Shift, Ctrl and the left Alt as Android counts them
 fn meta() -> i32 { let d = |k| unsafe { GetKeyState(k) < 0 }; (if d(0x10) { 0x41 } else { 0 }) | (if d(0x11) { 0x3000 } else { 0 }) | if unsafe { GetKeyState(0x14) } & 1 != 0 { 0x10_0000 } else { 0 } }
 fn key(c: i32) { let m = meta(); let i = &mut s().input; i.push(In::Key(true, c, m)); i.push(In::Key(false, c, m)); }
 /// Nothing is held down any more: somebody else gets the keys.
-fn release() { let t = s(); for (_, c) in std::mem::take(&mut t.held) { t.input.push(In::Key(false, c, 0)); } }
+fn release() {
+    let t = s();
+    for (_, c) in std::mem::take(&mut t.held) { t.input.push(In::Key(false, c, 0)); }
+    set_aim_lock(false);
+    super::keymap::clear_live_keys();
+}
+/// Release Shooting Mode cursor lock (called when opening editor, switching apps, or losing focus).
+pub fn unlock_aim() { set_aim_lock(false); }
+fn aim_center_client() -> (i32, i32) {
+    let a = s().at;
+    ((a.l + a.r) / 2, (a.t + a.b) / 2)
+}
+fn set_aim_lock(on: bool) {
+    let t = s();
+    if on && (t.wnd == 0 || t.at.r <= t.at.l || t.at.b <= t.at.t || t.aim_key.is_none() || super::keymap::is_open() || t.typing) {
+        return;
+    }
+    if t.aim_lock == on { return; }
+    t.aim_lock = on;
+    unsafe {
+        if on {
+            hide_tip();
+            let mut tl = Point { x: t.at.l, y: t.at.t };
+            let mut br = Point { x: t.at.r, y: t.at.b };
+            ClientToScreen(t.wnd, &mut tl);
+            ClientToScreen(t.wnd, &mut br);
+            let clip = Rect { l: tl.x, t: tl.y, r: br.x, b: br.y };
+            ClipCursor(&clip);
+            let (cx, cy) = aim_center_client();
+            let mut pt = Point { x: cx, y: cy };
+            ClientToScreen(t.wnd, &mut pt);
+            t.aim_recenter = true;
+            SetCursorPos(pt.x, pt.y);
+            SetCursor(0);
+        } else {
+            ClipCursor(std::ptr::null());
+            if std::mem::take(&mut t.aim_lmb) {
+                t.input.push(In::Key(false, tinydroid_core::keymap::LMB, 0));
+            }
+            if std::mem::take(&mut t.aim_rmb) {
+                t.input.push(In::Key(false, tinydroid_core::keymap::RMB, 0));
+            }
+            t.input.push(In::AimRelease);
+            SetCursor(LoadCursorW(0, 32512));
+        }
+    }
+    super::keymap::set_aim_locked(on);
+}
 /// Which key of the keyboard this is. What it stands for may be something else when it comes up: with Shift on the number pad, or when somebody writes text by then. (Programs that press keys do not always say which one)
 fn which(a: usize, b: isize) -> usize { let k = b as usize >> 16 & 0x1ff; if k & 0xff != 0 { k } else { 0x200 | a } }
 /// The number that a key has in Android. Those with characters on them are keys only when nobody writes text.
@@ -657,9 +1200,10 @@ unsafe extern "system" fn message(w: H, m: u32, a: usize, b: isize) -> isize {
             let dc = BeginPaint(w, &mut p);
             let (c, v) = (t.client, t.at);
             let black = CreateSolidBrush(if t.big { 0 } else { DARK });
-            // the bar first: the picture leaves it out
-            if bar_top() < c.1 { draw_bar(dc); }
-            for r in [Rect { l: 0, t: 0, r: c.0, b: v.t }, Rect { l: 0, t: v.b, r: c.0, b: bar_top() }, Rect { l: 0, t: v.t, r: v.l, b: v.b }, Rect { l: v.r, t: v.t, r: c.0, b: v.b.min(bar_top()) }] { if r.r > r.l && r.b > r.t { FillRect(dc, &r, black); } }
+            let bl = bar_left();
+            // the sidebar first: the picture leaves it out
+            if bl < c.0 { draw_bar(dc); }
+            for r in [Rect { l: 0, t: 0, r: bl, b: v.t }, Rect { l: 0, t: v.b, r: bl, b: c.1 }, Rect { l: 0, t: v.t, r: v.l, b: v.b }, Rect { l: v.r, t: v.t, r: bl, b: v.b }] { if r.r > r.l && r.b > r.t { FillRect(dc, &r, black); } }
             DeleteObject(black);
             // without the picture the device has to draw that part again
             let q = Rect { l: p.rc.l.max(v.l) - v.l, t: p.rc.t.max(v.t) - v.t, r: p.rc.r.min(v.r) - v.l, b: p.rc.b.min(v.b) - v.t };
@@ -669,34 +1213,74 @@ unsafe extern "system" fn message(w: H, m: u32, a: usize, b: isize) -> isize {
         }
         0x14 => return 1,
         0x03 => {
+            hide_tip();
             super::keymap::sync_bounds();
             return 0;
         }
         0x05 => {
+            hide_tip();
             // the size it had before it was maximized may be that of a device that stood
             if a == 0 && t.wide && !t.big { t.askew = true; }
             if a != 1 { t.wide = a == 2; }
-            if a != 1 && t.wnd != 0 { if t.font != 0 { DeleteObject(t.font); t.font = 0; } layout(); InvalidateRect(w, std::ptr::null(), 0); }
+            if a != 1 && t.wnd != 0 { layout(); InvalidateRect(w, std::ptr::null(), 0); }
             super::keymap::sync_bounds();
             return 0;
         }
         0x201 | 0x203 => {
+            if t.aim_lock {
+                if !t.aim_lmb {
+                    t.aim_lmb = true;
+                    t.input.push(In::Key(true, tinydroid_core::keymap::LMB, 0));
+                }
+                return 0;
+            }
             // who taps somewhere else is done with the word
             settle(true);
+            hide_tip();
             let i = button(at.0, at.1);
             SetCapture(w);
-            if i >= 0 { t.press = i; return 0; }
+            if i >= 0 { t.press = i; bar_changed(); return 0; }
             t.down = true;
             let p = point(at.0, at.1);
             t.input.push(In::Touch(0, p.0, p.1));
             return 0;
         }
         0x200 => {
+            if t.aim_lock {
+                let (cx, cy) = aim_center_client();
+                if t.aim_recenter && at == (cx, cy) {
+                    t.aim_recenter = false;
+                    return 0;
+                }
+                let dx = (at.0 - cx) as f32;
+                let dy = (at.1 - cy) as f32;
+                if dx != 0. || dy != 0. {
+                    let vw = (t.at.r - t.at.l).max(1) as f32;
+                    let vh = (t.at.b - t.at.t).max(1) as f32;
+                    let (nx, ny) = (dx / vw, dy / vh);
+                    if let Some(In::AimMove(ax, ay)) = t.input.last_mut() { *ax += nx; *ay += ny; } else { t.input.push(In::AimMove(nx, ny)); }
+                    let mut pt = Point { x: cx, y: cy };
+                    ClientToScreen(w, &mut pt);
+                    t.aim_recenter = true;
+                    SetCursorPos(pt.x, pt.y);
+                }
+                return 0;
+            }
             if at != t.mouse || t.moved.is_none() { t.mouse = at; t.moved = Some(Instant::now()); if t.gone { t.gone = false; SetCursor(LoadCursorW(0, 32512)); } }
+            if at.0 >= t.at.l && at.0 < t.at.r && at.1 >= t.at.t && at.1 < t.at.b {
+                let nx = (at.0 - t.at.l) as f32 / (t.at.r - t.at.l).max(1) as f32;
+                let ny = (at.1 - t.at.t) as f32 / (t.at.b - t.at.t).max(1) as f32;
+                if let Some(In::Cursor(cx, cy)) = t.input.last_mut() { *cx = nx; *cy = ny; } else { t.input.push(In::Cursor(nx, ny)); }
+            }
             if t.big && !t.down {
-                // the bar comes when the mouse is at the lower edge, and goes when it leaves
-                let up = at.1 >= t.client.1 - if t.up { t.bar * 3 / 2 } else { 3 };
-                if up != t.up { t.up = true; bar_changed(); t.up = up; }
+                // the sidebar comes when the mouse touches the right edge, and goes when it leaves
+                let up = at.0 >= t.client.0 - if t.up { t.bar * 3 / 2 } else { 4 };
+                if up != t.up {
+                    if !up { hide_tip(); }
+                    t.up = true;
+                    bar_changed();
+                    t.up = up;
+                }
             }
             if t.down {
                 let p = point(at.0, at.1);
@@ -704,27 +1288,64 @@ unsafe extern "system" fn message(w: H, m: u32, a: usize, b: isize) -> isize {
                 if let Some(In::Touch(2, x, y)) = t.input.last_mut() { (*x, *y) = p; } else { t.input.push(In::Touch(2, p.0, p.1)); }
             } else {
                 let i = button(at.0, at.1);
-                if i != t.hover { if t.hover < 0 { TrackMouseEvent(&mut Track { size: 24, flags: 2, wnd: w, time: 0 }); } t.hover = i; bar_changed(); }
+                if i != t.hover {
+                    if t.hover < 0 { TrackMouseEvent(&mut Track { size: 24, flags: 2, wnd: w, time: 0 }); }
+                    t.hover = i;
+                    bar_changed();
+                    if i >= 0 && t.press < 0 { show_tip(i); } else { hide_tip(); }
+                }
             }
             return 0;
         }
         0x202 => {
+            if t.aim_lock {
+                if std::mem::take(&mut t.aim_lmb) {
+                    t.input.push(In::Key(false, tinydroid_core::keymap::LMB, 0));
+                }
+                return 0;
+            }
             let i = button(at.0, at.1);
             let (d, p) = (std::mem::take(&mut t.down), std::mem::replace(&mut t.press, -1));
             ReleaseCapture();
             if d { let p = point(at.0, at.1); t.input.push(In::Touch(1, p.0, p.1)); }
-            if p >= 0 && p == i { match i { 0 => key(4), 1 => key(3), 2 => pick(None), 3 => t.asks.push(Ask::Net), 4 => t.asks.push(Ask::Controls), 5 => choose_screen(), 6 => choose(), _ => toggle() } }
+            if p >= 0 { bar_changed(); }
+            if p >= 0 && p == i { match i { 0 => key(4), 1 => key(3), 2 => pick(None), 3 => t.asks.push(Ask::Net), 4 => t.asks.push(Ask::Controls), 5 => choose(), _ => toggle() } }
             return 0;
         }
-        0x215 => { if t.down { t.down = false; t.input.push(In::Touch(3, 0., 0.)); } return 0; }
-        0x2a3 => { if t.hover >= 0 { t.hover = -1; bar_changed(); } if t.up { bar_changed(); t.up = false; } return 0; }
-        // a mouse that rests is in the way of a film or a game; bottom bar buttons show a pointer hand
+        0x204 => {
+            if t.aim_lock {
+                if !t.aim_rmb {
+                    t.aim_rmb = true;
+                    t.input.push(In::Key(true, tinydroid_core::keymap::RMB, 0));
+                }
+                return 0;
+            }
+        }
+        0x207 => {
+            // Middle click toggles Shooting Mode whenever the active profile has an Aim control
+            if t.aim_key.is_some() && !super::keymap::is_open() {
+                set_aim_lock(!t.aim_lock);
+                return 0;
+            }
+        }
+        0x215 => { if t.down { t.down = false; t.input.push(In::Touch(3, 0., 0.)); } if t.press >= 0 { t.press = -1; bar_changed(); } return 0; }
+        0x2a3 => { hide_tip(); if t.hover >= 0 { t.hover = -1; bar_changed(); } if t.up { bar_changed(); t.up = false; } return 0; }
+        // a mouse that rests is in the way of a film or a game; sidebar buttons show a pointer hand
         0x20 => {
-            if t.gone && b as u16 == 1 { SetCursor(0); return 1; }
+            if (t.gone || t.aim_lock) && b as u16 == 1 { SetCursor(0); return 1; }
             if b as u16 == 1 && t.hover >= 0 { SetCursor(LoadCursorW(0, 32649)); return 1; }
         }
-        0x08 => { release(); return 0; }
-        0x205 | 0x20c => { key(4); return if m == 0x20c { 1 } else { 0 }; }
+        0x08 => { hide_tip(); release(); return 0; }
+        0x205 | 0x20c => {
+            if m == 0x205 && t.aim_lock {
+                if std::mem::take(&mut t.aim_rmb) {
+                    t.input.push(In::Key(false, tinydroid_core::keymap::RMB, 0));
+                }
+                return 0;
+            }
+            key(4);
+            return if m == 0x20c { 1 } else { 0 };
+        }
         // the wheel is a finger that drags (Wm.wheel); a touchpad sends the same in small steps, and to the side as well
         0x20a | 0x20e => {
             let mut p = Point { x: at.0, y: at.1 };
@@ -738,20 +1359,55 @@ unsafe extern "system" fn message(w: H, m: u32, a: usize, b: isize) -> isize {
         }
         0x100 | 0x104 => {
             // AltGr is Ctrl and Alt for Windows, and types something on many keyboards
-            let (ctrl, alt, again) = (GetKeyState(0x11) < 0, GetKeyState(0x12) < 0, b >> 30 & 1 != 0);
+            let (ctrl, alt, shift, again) = (GetKeyState(0x11) < 0, GetKeyState(0x12) < 0, GetKeyState(0x10) < 0, b >> 30 & 1 != 0);
+            if a == 0x12 {
+                if !again && !ctrl && t.aim_key == Some(57) && !t.typing && !super::keymap::is_open() {
+                    t.aim_alt_alone = true;
+                }
+            } else {
+                t.aim_alt_alone = false;
+            }
+            // Esc unlocks Shooting Mode cleanly without sending Android Back
+            if a == 27 && t.aim_lock {
+                if !again { set_aim_lock(false); }
+                t.mute = true;
+                return 0;
+            }
             if a == 0x56 && ctrl && !alt { paste(); return 0; }
             // what is for the window and not for the device
             if a == 0x52 && ctrl && !alt { if !again { t.asks.push(Ask::Turn); } t.mute = true; return 0; }
             if a == 0x7a || a == 13 && alt { if !again { toggle(); } return 0; }
             if a == 0x79 { if !again { t.asks.push(Ask::Meter); } return 0; }
+            // Ctrl+Shift+1/2/3 switches multi-profile control slots live during gameplay
+            if matches!(a, 0x31..=0x33) && ctrl && shift && !alt {
+                if !again {
+                    if let Some(msg) = super::keymap::switch_profile_slot((a - 0x31) as usize) {
+                        t.asks.push(Ask::Say(msg));
+                    }
+                }
+                t.mute = true;
+                return 0;
+            }
             // Ctrl+Shift+F9 opens/closes Tinydroid's native control-mapping overlay (works above Direct GL/Vulkan)
-            if a == 0x78 && ctrl && GetKeyState(0x10) < 0 { if !again { t.asks.push(Ask::Controls); } t.mute = true; return 0; }
+            if a == 0x78 && ctrl && shift { if !again { set_aim_lock(false); t.asks.push(Ask::Controls); } t.mute = true; return 0; }
             let k = which(a, b);
-            let (c, down) = match t.held.iter().find(|h| h.0 == k) { Some(h) => (h.1, true), None => (code(a, b, t.typing && !(a == 0x78 && ctrl && GetKeyState(0x10) < 0)), false) };
+            let (c, down) = match t.held.iter().find(|h| h.0 == k) { Some(h) => (h.1, true), None => (code(a, b, t.typing && !(a == 0x78 && ctrl && shift)), false) };
+            // Configured Shooting Mode toggle key (e.g., Backtick ` = 68)
+            if c != 0 && t.aim_key == Some(c) && !ctrl && !alt && !t.typing && !super::keymap::is_open() {
+                if !again { set_aim_lock(!t.aim_lock); }
+                t.mute = true;
+                return 0;
+            }
             t.mute = c != 0 && !alt;
             if t.mute { let m = meta(); t.input.push(In::Key(true, c, m)); if !down { t.held.push((k, c)); } return 0; }
         }
         0x101 | 0x105 => {
+            if a == 0x12 && std::mem::take(&mut t.aim_alt_alone) {
+                if t.aim_key == Some(57) && !t.typing && !super::keymap::is_open() {
+                    set_aim_lock(!t.aim_lock);
+                    return 0;
+                }
+            }
             // (with both Shift keys down Windows says nothing of the one that comes up first, but it knows: VK_LSHIFT and VK_RSHIFT)
             let (k, m, n, input) = (which(a, b), meta(), t.held.len(), &mut t.input);
             t.held.retain(|h| { let up = h.0 == k || a == 0x10 && matches!(h.1, 59 | 60) && GetKeyState(h.1 - 59 + 0xa0) >= 0; if up { input.push(In::Key(false, h.1, m)); } !up });
@@ -793,7 +1449,7 @@ unsafe extern "system" fn message(w: H, m: u32, a: usize, b: isize) -> isize {
         }
         // while a window is moved, Windows runs a loop of its own: the device goes on with a timer
         // (and a menu keeps it for itself when a key comes up)
-        0x231 | 0x211 => { if m == 0x211 { release(); } t.modal = true; SetTimer(w, 1, 10, 0); }
+        0x231 | 0x211 => { hide_tip(); if m == 0x211 { release(); } t.modal = true; SetTimer(w, 1, 10, 0); }
         0x232 | 0x212 => {
             t.modal = false;
             KillTimer(w, 1);
@@ -801,7 +1457,7 @@ unsafe extern "system" fn message(w: H, m: u32, a: usize, b: isize) -> isize {
             if m == 0x232 && !t.big && IsZoomed(w) == 0 { t.zoom = (t.at.r - t.at.l) as f32 / t.dev.0 as f32; }
         }
         0x113 => { if t.modal { step(); } return 0; }
-        0x2e0 => { let r = &*(b as *const Rect); t.bar = 44 * (a & 0xffff) as i32 / 96; if t.font != 0 { DeleteObject(t.font); t.font = 0; } SetWindowPos(w, 0, r.l, r.t, r.r - r.l, r.b - r.t, 0x14); return 0; }
+        0x2e0 => { let r = &*(b as *const Rect); t.bar = BAR_W * (a & 0xffff) as i32 / 96; if t.font != 0 { DeleteObject(t.font); t.font = 0; } if t.tip_font != 0 { DeleteObject(t.tip_font); t.tip_font = 0; } if t.tip_key_font != 0 { DeleteObject(t.tip_key_font); t.tip_key_font = 0; } hide_tip(); SetWindowPos(w, 0, r.l, r.t, r.r - r.l, r.b - r.t, 0x14); return 0; }
         _ => {}
     }
     DefWindowProcW(w, m, a, b)
@@ -849,9 +1505,27 @@ pub fn pump(m: &mut Machine) {
     // (while somebody drags it Windows has its own idea of how big it is)
     if t.askew && !t.modal {
         t.askew = false;
-        unsafe { if !t.big && IsZoomed(t.wnd) == 0 && IsIconic(t.wnd) == 0 && (t.client.0 > t.client.1 - t.bar) != (t.dev.0 > t.dev.1) { let mut r = Rect::default(); GetWindowRect(t.wnd, &mut r); shape(r); } }
+        unsafe { if !t.big && IsZoomed(t.wnd) == 0 && IsIconic(t.wnd) == 0 && (t.client.0 - t.bar > t.client.1) != (t.dev.0 > t.dev.1) { let mut r = Rect::default(); GetWindowRect(t.wnd, &mut r); shape(r); } }
     }
-    for i in std::mem::take(&mut t.input) { match i { In::Touch(a, x, y) => m.touch(a, x, y), In::Wheel(x, y, dx, dy, n) => m.wheel(x, y, dx, dy, n), In::Key(d, c, k) => m.key(!d as i32, c, k), In::Text(x) => m.text(&x), In::Half(x) => m.compose(&x) } }
+    for i in std::mem::take(&mut t.input) {
+        match i {
+            In::Touch(a, x, y) => m.touch(a, x, y),
+            In::Wheel(x, y, dx, dy, n) => m.wheel(x, y, dx, dy, n),
+            In::Key(d, c, k) => {
+                m.key(!d as i32, c, k);
+                super::keymap::notify_key(c, d);
+            }
+            In::Text(x) => m.text(&x),
+            In::Half(x) => m.compose(&x),
+            In::Cursor(nx, ny) => m.keymap_cursor(nx, ny),
+            In::AimMove(dx, dy) => { m.keymap_aim_move(dx, dy); }
+            In::AimRelease => m.keymap_aim_release(),
+        }
+    }
+    t.aim_key = m.keymap_aim_toggle_key();
+    if t.aim_lock && (t.aim_key.is_none() || t.typing || super::keymap::is_open()) {
+        set_aim_lock(false);
+    }
     let r = std::mem::take(&mut t.again);
     if r.r > r.l { m.expose(IRect::new(r.l, r.t, r.r, r.b)); }
     if !t.shown {
@@ -890,7 +1564,7 @@ fn reveal() {
         if o == 0 || IsWindow(o) == 0 {
             let p = t.place;
             if p.r - p.l > 100 && p.b - p.t > 100 {
-                let k = ((p.r - p.l - frame(0, 0).0) as f32 / t.dev.0 as f32).min((p.b - p.t - frame(0, 0).1 - t.bar) as f32 / t.dev.1 as f32);
+                let k = ((p.r - p.l - frame(0, 0).0 - t.bar) as f32 / t.dev.0 as f32).min((p.b - p.t - frame(0, 0).1) as f32 / t.dev.1 as f32);
                 if k > 0.1 && (k < 0.98 || k > 1.02) { t.zoom = k; }
                 shape(p);
             } else if t.dev.0 > t.dev.1 { GetWindowRect(t.wnd, &mut r); shape(r); }
@@ -912,7 +1586,7 @@ fn reveal() {
                 shape(r);
             } else {
                 let (edge, lies) = (frame(0, 0), t.dev.0 > t.dev.1);
-                let (ow, oh) = ((r.r - r.l - edge.0) as f32, (r.b - r.t - edge.1 - t.bar) as f32);
+                let (ow, oh) = ((r.r - r.l - edge.0 - t.bar) as f32, (r.b - r.t - edge.1) as f32);
                 if !was && IsZoomed(o) == 0 {
                     // as big as it was, whichever way the device was held
                     let (w, h) = if (ow > oh) == lies { t.dev } else { (t.dev.1, t.dev.0) };
@@ -957,7 +1631,7 @@ pub fn say(q: &[&str]) { unsafe { ask(q, 0x30); } }
 /// The last message. Its window belongs to nobody, because the one of the device does not answer any more.
 pub fn farewell() { unsafe { ask(&[tr!("Tinydroid stopped because of an error."), crate::details()], 0x5_0030); } }
 /// The end. Libraries are not asked: some of them wait for threads that are gone already.
-pub fn quit() -> ! { super::keymap::close_all(); super::sound::stop(); end(0) }
+pub fn quit() -> ! { unsafe { hide_tip(); } super::keymap::close_all(); super::sound::stop(); end(0) }
 /// The same for a run without a window. At the end of a process Windows stops its threads first, and whoever waits for one of them afterwards fails.
 pub fn end(code: u32) -> ! { use std::io::Write; let _ = std::io::stdout().flush(); unsafe { TerminateProcess(GetCurrentProcess(), code); } std::process::exit(code as i32) }
 pub fn shown() -> bool { s().shown }
@@ -1055,6 +1729,7 @@ unsafe fn back(code: u32) -> H {
 /// Start the next process and hand the window over.
 pub fn next(args: &[String]) -> ! {
     let t = s();
+    unsafe { hide_tip(); }
     super::keymap::close_all();
     super::sound::stop();
     let from = if t.shown { t.wnd } else { t.old };
@@ -1192,4 +1867,38 @@ pub fn helper(d: &str, owner: H, files: &[String]) -> i32 {
     let r = match (app, kept.len()) { (Some(a), _) => a, (None, 0) => return 4, (None, 1) => format!("say {}", tr!("Copied to Downloads: {0}", kept[0])), (None, n) => format!("say {}", tr!("{0} {0|file|files} copied to Downloads", n)) };
     let _ = std::fs::write(picked(d), r);
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_layout_and_vector_icons_hold_across_heights() {
+        for &ch in &[280, 640, 1080] {
+            let (rects, div1, dock) = sidebar_rects(0, ch, BAR_W);
+            assert!(div1 > rects[2].b && div1 < rects[3].t);
+            assert!(dock.t <= rects[0].t && dock.b >= rects[1].b);
+            for i in 0..BUTTONS {
+                assert!(rects[i].r > rects[i].l && rects[i].b > rects[i].t);
+                for j in (i + 1)..BUTTONS {
+                    assert!(rects[i].b <= rects[j].t || rects[j].b <= rects[i].t, "buttons {i} and {j} overlap at height {ch}");
+                }
+            }
+        }
+        unsafe {
+            let mut buf = UiBuf::new(BAR_W, 640).expect("UiBuf DIB");
+            buf.clear(C_RAIL, 255);
+            let bg_px = *buf.px;
+            let (rects, _, _) = sidebar_rects(0, 640, BAR_W);
+            for (i, r) in rects.iter().enumerate() {
+                let cx = (r.l + r.r) as f32 * 0.5;
+                let cy = (r.t + r.b) as f32 * 0.5;
+                draw_sidebar_icon(&mut buf, i, cx, cy, 1.1, C_ICON, C_RAIL, false, true, *r);
+                draw_sidebar_icon(&mut buf, i, cx, cy, 1.1, C_WHITE, C_HOVER, true, false, *r);
+            }
+            let painted = std::slice::from_raw_parts(buf.px, (BAR_W * 640) as usize).iter().filter(|&&p| p != bg_px).count();
+            assert!(painted > 400, "expected rendered SDF icon pixels, got {painted}");
+        }
+    }
 }

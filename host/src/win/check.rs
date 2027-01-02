@@ -26,7 +26,6 @@ extern "system" {
 }
 #[link(name = "kernel32")]
 extern "system" {
-    fn GlobalMemoryStatusEx(m: *mut Ram) -> i32;
     fn GetVolumePathNameW(p: *const u16, o: *mut u16, n: u32) -> i32;
     fn GetVolumeInformationW(r: *const u16, name: *mut u16, n: u32, serial: *mut u32, most: *mut u32, flags: *mut u32, fs: *mut u16, k: u32) -> i32;
     fn GetDriveTypeW(r: *const u16) -> u32;
@@ -212,7 +211,8 @@ fn computer(r: &mut Report, data: &str) {
         r.note(&format!("{}, {} cores", registry("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "ProcessorNameString").unwrap_or("processor".into()).trim(), std::thread::available_parallelism().map_or(0, |n| n.get())));
         if let Some(e) = crate::real::guest() { r.note(&format!("This is a virtual machine: {e}")); }
         let mut m = Ram { size: 64, ..Default::default() };
-        GlobalMemoryStatusEx(&mut m);
+        let status: unsafe extern "system" fn(*mut Ram) -> i32 = std::mem::transmute(GlobalMemoryStatusEx as unsafe extern "system" fn(*mut u64) -> i32);
+        status(&mut m);
         r.note(&format!("RAM {} MB, free {} MB; {} MB more can be reserved", m.v[0] >> 20, m.v[1] >> 20, m.v[3] >> 20));
         let (mut root, mut kind, mut flags) = ([0u16; 300], [0u16; 64], 0);
         let p = std::path::absolute(data).unwrap_or_default().to_string_lossy().into_owned();
@@ -372,7 +372,7 @@ impl Tour {
         if !there { match Adb::new(self.port) { Some(a) => { self.a = a; r.note("adb can be connected again"); } None => { r.note("adb cannot be connected again"); return false; } } }
         true
     }
-    fn button(&self, i: i32) { let mut c = Rect::default(); unsafe { GetClientRect(self.w, &mut c); let at = ((c.b - 20) << 16 | (c.r * super::window::middle(i) / 100) & 0xffff) as isize; PostMessageW(self.w, 0x201, 1, at); PostMessageW(self.w, 0x202, 0, at); } }
+    fn button(&self, i: i32) { let mut c = Rect::default(); unsafe { GetClientRect(self.w, &mut c); let (x, y) = super::window::button_point(c.r, c.b, i); let at = (y << 16 | x & 0xffff) as isize; PostMessageW(self.w, 0x201, 1, at); PostMessageW(self.w, 0x202, 0, at); } }
     /// Nothing happens on the screen: how much does the processor have to do?
     fn calm(&self, r: &mut Report, what: &str) {
         let work = || { let mut t = [Time::default(); 4]; let ok = unsafe { let p = t.as_mut_ptr(); GetProcessTimes(self.old, p, p.add(1), p.add(2), p.add(3)) } != 0; let f = |t: Time| ((t.hi as u64) << 32 | t.lo as u64) as f64 / 1e4; ok.then(|| f(t[2]) + f(t[3])) };

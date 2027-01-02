@@ -178,6 +178,8 @@ extern "system" {
     pub fn GetWindowLongPtrW(w: H, i: i32) -> isize;
     pub fn ClientToScreen(w: H, p: *mut Point) -> i32;
     pub fn SetCursor(c: H) -> H;
+    pub fn SetCursorPos(x: i32, y: i32) -> i32;
+    pub fn ClipCursor(r: *const Rect) -> i32;
     pub fn UpdateLayeredWindow(w: H, dst_dc: H, dst_pt: *const Point, size: *const Point, src_dc: H, src_pt: *const Point, key: u32, blend: *const BlendFunction, flags: u32) -> i32;
     pub fn SetFocus(w: H) -> H;
     pub fn GetWindowTextW(w: H, b: *mut u16, n: i32) -> i32;
@@ -199,6 +201,7 @@ extern "system" {
     pub fn SetBkColor(dc: H, c: u32) -> u32;
     pub fn SetBkMode(dc: H, m: i32) -> i32;
     pub fn CreateFontW(h: i32, w: i32, e: i32, o: i32, weight: i32, it: u32, un: u32, so: u32, cs: u32, op: u32, cp: u32, q: u32, pf: u32, face: *const u16) -> H;
+    pub fn GetTextExtentPoint32W(dc: H, s: *const u16, c: i32, sz: *mut Point) -> i32;
     pub fn GetDeviceCaps(dc: H, i: i32) -> i32;
     pub fn ExcludeClipRect(dc: H, l: i32, t: i32, r: i32, b: i32) -> i32;
 }

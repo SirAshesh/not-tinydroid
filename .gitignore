@@ -10,3 +10,9 @@ __pycache__/
 /web/www/LICENSE.txt
 openjdk-classes-src.tar.gz
 Tahap.md
+
+# Graphify local index & Antigravity integration
+graphify-out/
+.agents/rules/graphify.md
+.agents/workflows/graphify.md
+

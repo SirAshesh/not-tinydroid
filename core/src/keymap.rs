@@ -14,9 +14,18 @@ use crate::vm::Vm;
 
 /// So long a swipe takes, and so long it is from one step of it to the next, in ns
 const WAY: u64 = 150_000_000;
+const ZOOM_WAY: u64 = 120_000_000;
 const PACE: u64 = 8_000_000;
+/// Dedicated virtual pointer IDs for camera aim and 2-finger pinch zoom (above normal entry indices).
+const AIM_FINGER: i32 = 90;
+const ZOOM_F1: i32 = 91;
+const ZOOM_F2: i32 = 92;
 /// Host-only sources: standard gamepad buttons, then left stick up, down, left and right. 820 cancels the pad.
 pub const PAD: std::ops::Range<i32> = 800..820;
+/// Host-only mouse button codes usable in Shooting Mode (LMB fire, RMB scope/ADS, MMB toggle).
+pub const LMB: i32 = 821;
+pub const RMB: i32 = 822;
+pub const MMB: i32 = 823;
 /// Home and Back are never anything else: there is always a way out.
 const OUT: [i32; 2] = [3, 4];
 /// Ctrl+Shift+F9 opens the layer in which the map is made, and closes it (tinydroid/KeyEditor.java).
@@ -25,23 +34,77 @@ const EDIT: (i32, i32) = (139, 0x1001);
 const WITH: [i32; 4] = [113, 114, 59, 60];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Does { Tap, Swipe, Stick, Key(i32) }
-struct Entry { does: Does, keys: [i32; 4], at: [f32; 4], /* which of its keys are down */ down: u8, /* when its swipe began; 0: none is under way */ since: u64 }
+enum Does { Tap, Swipe, Stick, Key(i32), Aim, Skill, Zoom }
+struct Entry { does: Does, keys: [i32; 4], at: [f32; 4], aux: f32, /* which of its keys are down */ down: u8, /* when its swipe began; 0: none is under way */ since: u64 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Act { /* down, up or move, which finger, where on the screen */ Touch(i32, i32, f32, f32), /* down or up, and which one */ Key(i32, i32), /* for the layer in which the map is made */ Pressed(i32), Edit }
 #[derive(Default)]
-pub struct Map { all: Vec<Entry>, /* keys that are down and that the app knows nothing of */ held: Vec<i32>, /* somebody writes text */ pub typing: bool, /* the map is being made */ edit: bool, /* Ctrl or Shift, if one of them went down last while it is */ alone: Option<i32>, /* when swipes went on last */ went: u64, out: Vec<Act> }
+struct AimState { down: bool, pos: (f32, f32) }
+#[derive(Default)]
+struct ZoomState { since: u64, center: (f32, f32), r0: f32, r1: f32 }
+pub struct Map {
+    all: Vec<Entry>,
+    /* keys that are down and that the app knows nothing of */
+    held: Vec<i32>,
+    /* somebody writes text */
+    pub typing: bool,
+    /* the map is being made */
+    edit: bool,
+    /* Ctrl or Shift, if one of them went down last while it is */
+    alone: Option<i32>,
+    /* when swipes/zooms went on last */
+    went: u64,
+    /* normalized host cursor position (0..1) for MOBA smart-cast skill aim */
+    cursor: (f32, f32),
+    /* active camera-look virtual finger for Shooting Mode */
+    aim: AimState,
+    /* active 2-finger pinch zoom gesture */
+    zoom: ZoomState,
+    out: Vec<Act>,
+}
+impl Default for Map {
+    fn default() -> Self {
+        Self {
+            all: Vec::new(), held: Vec::new(), typing: false, edit: false, alone: None,
+            went: 0, cursor: (0.5, 0.5), aim: AimState::default(), zoom: ZoomState::default(), out: Vec::new(),
+        }
+    }
+}
 
 /// A line of the file; None: nobody understands it
 fn entry(l: &str) -> Option<Entry> {
     let w: Vec<&str> = l.split_ascii_whitespace().collect();
     let key = |i: usize| w.get(i).and_then(|k| k.parse().ok()).filter(|k| (1..1000).contains(k));
     let part = |i: usize| w.get(i).and_then(|p| p.parse().ok()).filter(|p| (0. ..=1.).contains(p));
+    let num = |i: usize, lo: f32, hi: f32| w.get(i).and_then(|p| p.parse::<f32>().ok()).filter(|p| p.is_finite() && (*p >= lo && *p <= hi));
+    match *w.first()? {
+        "aim" => {
+            let k = key(1).filter(|k| !OUT.contains(k) && *k != PAD.end)?;
+            let (x, y) = (part(2)?, part(3)?);
+            let sens = num(4, 0.1, 4.0).unwrap_or(1.0);
+            return Some(Entry { does: Does::Aim, keys: [k, 0, 0, 0], at: [x, y, sens, 0.], aux: 0., down: 0, since: 0 });
+        }
+        "skill" => {
+            let k = key(1).filter(|k| !OUT.contains(k) && *k != PAD.end)?;
+            let (x, y) = (part(2)?, part(3)?);
+            let r = num(4, 0.04, 0.40)?;
+            let cx = part(5).unwrap_or(0.5);
+            let cy = part(6).unwrap_or(0.5);
+            return Some(Entry { does: Does::Skill, keys: [k, 0, 0, 0], at: [x, y, r, cx], aux: cy, down: 0, since: 0 });
+        }
+        "zoom" => {
+            let (x, y) = (part(1)?, part(2)?);
+            let r = num(3, 0.06, 0.40).unwrap_or(0.18);
+            let step = num(4, 0.02, 0.25).unwrap_or(0.09);
+            return Some(Entry { does: Does::Zoom, keys: [0; 4], at: [x, y, r, step], aux: 0., down: 0, since: 0 });
+        }
+        _ => {}
+    }
     let (does, n, m) = match *w.first()? { "tap" => (Does::Tap, 1, 2), "swipe" => (Does::Swipe, 1, 4), "stick" => (Does::Stick, 4, 3), "key" => (Does::Key(key(2).filter(|k| !(PAD.start..=PAD.end).contains(k))?), 1, 0), _ => return None };
     let (mut keys, mut at) = ([0; 4], [0.; 4]);
     for i in 0..n { keys[i] = key(1 + i).filter(|k| !OUT.contains(k) && *k != PAD.end)?; }
     for i in 0..m { at[i] = part(1 + n + i)?; }
-    Some(Entry { does, keys, at, down: 0, since: 0 })
+    Some(Entry { does, keys, at, aux: 0., down: 0, since: 0 })
 }
 fn read(s: &str) -> Vec<Entry> { if s.lines().any(|l| l.trim() == "off") { vec![] } else { s.lines().filter_map(entry).collect() } }
 /// A place on a screen of this size, and never beside it
@@ -55,10 +118,33 @@ impl Entry {
         let far = self.at[2] * s.0.min(s.1) / x.hypot(y).max(1.);
         on(s, self.at[0] * s.0 + x * far, self.at[1] * s.1 + y * far)
     }
+    /// Where a MOBA smart-cast skill finger aims based on normalized cursor position relative to character center.
+    fn skill_pos(&self, cursor: (f32, f32), s: (f32, f32)) -> (f32, f32) {
+        let dx = (cursor.0 - self.at[3]) * s.0;
+        let dy = (cursor.1 - self.aux) * s.1;
+        let dist = dx.hypot(dy);
+        let max_r = self.at[2] * s.0.min(s.1);
+        let (ox, oy) = if dist < 1.0 {
+            (0., 0.)
+        } else {
+            let scale = (dist / (s.0.min(s.1) * 0.35)).clamp(0.2, 1.0) * max_r / dist;
+            (dx * scale, dy * scale)
+        };
+        on(s, self.at[0] * s.0 + ox, self.at[1] * s.1 + oy)
+    }
     /// How far a swipe has come
     fn swipe(&self, now: u64, s: (f32, f32)) -> (f32, f32) {
         let t = (now.saturating_sub(self.since) as f32 / WAY as f32).min(1.);
         on(s, (self.at[0] + (self.at[2] - self.at[0]) * t) * s.0, (self.at[1] + (self.at[3] - self.at[1]) * t) * s.1)
+    }
+}
+impl ZoomState {
+    fn fingers(&self, now: u64, s: (f32, f32)) -> ((f32, f32), (f32, f32)) {
+        let t = (now.saturating_sub(self.since) as f32 / ZOOM_WAY as f32).clamp(0., 1.);
+        let rad = (self.r0 + (self.r1 - self.r0) * t) * s.0.min(s.1);
+        let d = rad * std::f32::consts::FRAC_1_SQRT_2;
+        let (cx, cy) = (self.center.0 * s.0, self.center.1 * s.1);
+        (on(s, cx - d, cy - d), on(s, cx + d, cy + d))
     }
 }
 impl Map {
@@ -93,9 +179,12 @@ impl Map {
             self.held.swap_remove(i);
             if self.alone == Some(code) { self.alone = None; self.out.push(Act::Pressed(code)); }
         } else { return PAD.contains(&code); }
-        let Some((i, k)) = self.all.iter().enumerate().find_map(|(i, e)| e.keys.iter().position(|x| *x == code && code > 0).map(|k| (i, k))) else { return action != 0 || PAD.contains(&code) };
+        let Some((i, k)) = self.all.iter().enumerate().find_map(|(i, e)| {
+            if matches!(e.does, Does::Aim | Does::Zoom) { return None; }
+            e.keys.iter().position(|x| *x == code && code > 0).map(|k| (i, k))
+        }) else { return action != 0 || PAD.contains(&code) };
         // each entry has one finger at most, and 0 is that of the mouse
-        let (e, who, out) = (&mut self.all[i], i as i32 + 1, &mut self.out);
+        let (cursor, e, who, out) = (self.cursor, &mut self.all[i], i as i32 + 1, &mut self.out);
         let was = e.down;
         if action == 0 { self.held.push(code); e.down |= 1 << k; } else { e.down &= !(1 << k); }
         // its finger is gone already
@@ -118,27 +207,126 @@ impl Map {
                 out.push(Act::Touch(2, who, q.0, q.1));
                 if up { e.down = 0; out.push(Act::Touch(1, who, q.0, q.1)); }
             }
+            Does::Skill => {
+                let q = e.skill_pos(cursor, s);
+                if action == 0 {
+                    out.push(Act::Touch(0, who, p.0, p.1));
+                    out.push(Act::Touch(2, who, q.0, q.1));
+                } else {
+                    out.push(Act::Touch(2, who, q.0, q.1));
+                    out.push(Act::Touch(1, who, q.0, q.1));
+                }
+            }
+            Does::Aim | Does::Zoom => {}
         }
+        true
+    }
+    /// Update normalized cursor `(0..1, 0..1)` and retarget any currently held MOBA smart-cast skill fingers.
+    fn set_cursor(&mut self, nx: f32, ny: f32, s: (f32, f32)) {
+        self.cursor = (nx.clamp(0., 1.), ny.clamp(0., 1.));
+        if self.edit || self.typing { return; }
+        for (i, e) in self.all.iter().enumerate() {
+            if e.does == Does::Skill && e.down != 0 {
+                let q = e.skill_pos(self.cursor, s);
+                self.out.push(Act::Touch(2, i as i32 + 1, q.0, q.1));
+            }
+        }
+    }
+    /// Apply relative mouse movement in Shooting Mode (Aim Lock) as an infinite-range virtual camera drag.
+    fn aim_move(&mut self, dx_norm: f32, dy_norm: f32, s: (f32, f32)) -> bool {
+        if self.edit || self.typing { return false; }
+        let Some(e) = self.all.iter().find(|e| e.does == Does::Aim) else { return false };
+        let (ax, ay, sens) = (e.at[0], e.at[1], e.at[2]);
+        if !self.aim.down {
+            self.aim.down = true;
+            self.aim.pos = (ax, ay);
+            let p = on(s, ax * s.0, ay * s.1);
+            self.out.push(Act::Touch(0, AIM_FINGER, p.0, p.1));
+        }
+        let mut nx = self.aim.pos.0 + dx_norm * sens;
+        let mut ny = self.aim.pos.1 + dy_norm * sens;
+        // Re-center virtual look finger when approaching screen edges for continuous 360-degree camera turn
+        if nx < 0.12 || nx > 0.88 || ny < 0.12 || ny > 0.88 {
+            let old = on(s, self.aim.pos.0 * s.0, self.aim.pos.1 * s.1);
+            self.out.push(Act::Touch(1, AIM_FINGER, old.0, old.1));
+            let base = on(s, ax * s.0, ay * s.1);
+            self.out.push(Act::Touch(0, AIM_FINGER, base.0, base.1));
+            nx = (ax + dx_norm * sens).clamp(0.12, 0.88);
+            ny = (ay + dy_norm * sens).clamp(0.12, 0.88);
+        }
+        self.aim.pos = (nx, ny);
+        let q = on(s, nx * s.0, ny * s.1);
+        self.out.push(Act::Touch(2, AIM_FINGER, q.0, q.1));
+        true
+    }
+    /// Lift the virtual camera-look finger when exiting Shooting Mode or losing window focus.
+    fn aim_release(&mut self, s: (f32, f32)) {
+        if self.aim.down {
+            self.aim.down = false;
+            let p = on(s, self.aim.pos.0 * s.0, self.aim.pos.1 * s.1);
+            self.out.push(Act::Touch(1, AIM_FINGER, p.0, p.1));
+        }
+    }
+    /// Trigger a 2-finger pinch zoom gesture from mouse wheel if a `zoom` entry is mapped.
+    fn wheel_zoom(&mut self, dy: f32, now: u64, s: (f32, f32)) -> bool {
+        if self.edit || self.typing || !dy.is_finite() || dy == 0. { return false; }
+        let Some(e) = self.all.iter().find(|e| e.does == Does::Zoom) else { return false };
+        if self.zoom.since != 0 {
+            let (p1, p2) = self.zoom.fingers(now, s);
+            self.out.push(Act::Touch(1, ZOOM_F2, p2.0, p2.1));
+            self.out.push(Act::Touch(1, ZOOM_F1, p1.0, p1.1));
+        }
+        let base = (e.at[2] * 0.5).clamp(0.05, 0.25);
+        let wide = (base + e.at[3]).clamp(base + 0.02, 0.45);
+        let (r0, r1) = if dy > 0. { (base, wide) } else { (wide, base) };
+        self.zoom = ZoomState { since: now.max(1), center: (e.at[0], e.at[1]), r0, r1 };
+        self.went = now;
+        let (p1, p2) = self.zoom.fingers(now, s);
+        self.out.push(Act::Touch(0, ZOOM_F1, p1.0, p1.1));
+        self.out.push(Act::Touch(0, ZOOM_F2, p2.0, p2.1));
         true
     }
     /// Everything that keys hold is let go: fingers, and other keys. A key that is still down does nothing until it is pressed again.
     fn lift(&mut self, now: u64, s: (f32, f32)) {
         for (i, e) in self.all.iter_mut().enumerate() {
-            let p = match e.does { Does::Swipe => e.swipe(now, s), Does::Stick => e.stick(s), _ => e.first(s) };
+            let p = match e.does {
+                Does::Swipe => e.swipe(now, s),
+                Does::Stick => e.stick(s),
+                Does::Skill => e.skill_pos(self.cursor, s),
+                _ => e.first(s),
+            };
             let there = if e.does == Does::Swipe { e.since != 0 } else { e.down != 0 };
             (e.down, e.since) = (0, 0);
             if there { self.out.push(if let Does::Key(c) = e.does { Act::Key(1, c) } else { Act::Touch(1, i as i32 + 1, p.0, p.1) }); }
         }
+        self.aim_release(s);
+        if self.zoom.since != 0 {
+            let (p1, p2) = self.zoom.fingers(now, s);
+            self.zoom.since = 0;
+            self.out.push(Act::Touch(1, ZOOM_F2, p2.0, p2.1));
+            self.out.push(Act::Touch(1, ZOOM_F1, p1.0, p1.1));
+        }
     }
-    /// Swipes that are under way go on. How long until the next step?
+    /// Swipes and pinch zooms that are under way go on. How long until the next step?
     fn go(&mut self, now: u64, s: (f32, f32)) -> u64 {
-        if self.all.iter().all(|e| e.since == 0) { return u64::MAX; }
+        let any_swipe = self.all.iter().any(|e| e.since != 0);
+        if !any_swipe && self.zoom.since == 0 { return u64::MAX; }
         if now < self.went + PACE { return self.went + PACE - now; }
         self.went = now;
         for (i, e) in self.all.iter_mut().enumerate().filter(|e| e.1.since != 0) {
             let (p, who) = (e.swipe(now, s), i as i32 + 1);
             self.out.push(Act::Touch(2, who, p.0, p.1));
             if now >= e.since + WAY { e.since = 0; self.out.push(Act::Touch(1, who, p.0, p.1)); }
+        }
+        if self.zoom.since != 0 {
+            let (p1, p2) = self.zoom.fingers(now, s);
+            self.out.push(Act::Touch(2, ZOOM_F1, p1.0, p1.1));
+            self.out.push(Act::Touch(2, ZOOM_F2, p2.0, p2.1));
+            if now >= self.zoom.since + ZOOM_WAY {
+                self.zoom.since = 0;
+                self.out.push(Act::Touch(1, ZOOM_F2, p2.0, p2.1));
+                self.out.push(Act::Touch(1, ZOOM_F1, p1.0, p1.1));
+            }
         }
         PACE
     }
@@ -189,6 +377,37 @@ pub fn begin(vm: &mut Vm, edit: bool) {
 }
 /// Somebody begins to write text, or has done so: until then every key is what it is.
 pub fn typing(vm: &mut Vm, on: bool) { if on { lift(vm); } vm.ext.fw.keymap.typing = on; }
+/// Update normalized cursor position `(0..1, 0..1)` for MOBA smart-cast skill aiming.
+pub fn cursor(vm: &mut Vm, nx: f32, ny: f32) {
+    let s = size(vm);
+    vm.ext.fw.keymap.set_cursor(nx, ny, s);
+    if !vm.ext.fw.keymap.out.is_empty() { say(vm, 0); }
+}
+/// Apply relative mouse movement in Shooting Mode (Aim Lock).
+pub fn aim_move(vm: &mut Vm, dx_norm: f32, dy_norm: f32) -> bool {
+    let s = size(vm);
+    let hit = vm.ext.fw.keymap.aim_move(dx_norm, dy_norm, s);
+    if hit { say(vm, 0); }
+    hit
+}
+/// Release the Shooting Mode virtual camera finger.
+pub fn aim_release(vm: &mut Vm) {
+    let s = size(vm);
+    vm.ext.fw.keymap.aim_release(s);
+    if !vm.ext.fw.keymap.out.is_empty() { say(vm, 0); }
+}
+/// Returns the Shooting Mode toggle Android keycode if an `aim` entry is active in the current map.
+pub fn aim_toggle_key(vm: &Vm) -> Option<i32> {
+    if vm.ext.fw.keymap.edit || vm.ext.fw.keymap.typing { return None; }
+    vm.ext.fw.keymap.all.iter().find(|e| e.does == Does::Aim).map(|e| e.keys[0])
+}
+/// Handle mouse wheel as a 2-finger pinch zoom when a `zoom` entry is active.
+pub fn wheel(vm: &mut Vm, dy: f32) -> bool {
+    let (now, s) = (vm.host.now(), size(vm));
+    let hit = vm.ext.fw.keymap.wheel_zoom(dy, now, s);
+    if hit { say(vm, 0); }
+    hit
+}
 
 #[cfg(test)]
 mod tests {
@@ -311,5 +530,56 @@ mod tests {
         assert_eq!(key(&mut m, 0, 800, 81), (true, vec![]));
         assert!(!key(&mut m, 0, 29, 82).0);
         assert_eq!(key(&mut map("off\ntap 800 0 0"), 0, 800, 83), (true, vec![]));
+    }
+    #[test]
+    fn shooting_aim_moba_skill_and_pinch_zoom() {
+        // 1. Shooting Mode camera aim + edge re-centering + LMB/RMB fire/scope
+        let mut m = map("aim 68 0.6 0.5 1.0\ntap 821 0.85 0.80\ntap 822 0.90 0.50");
+        assert!(m.aim_move(0.1, -0.05, S));
+        let acts = std::mem::take(&mut m.out);
+        assert_eq!(acts.len(), 2); // Touch down at anchor + move
+        assert!(matches!(acts[0], Touch(0, AIM_FINGER, x, y) if (x - 120.).abs() < 0.5 && (y - 200.).abs() < 0.5));
+        assert!(matches!(acts[1], Touch(2, AIM_FINGER, x, y) if (x - 140.).abs() < 0.5 && (y - 180.).abs() < 0.5));
+        // Push past right safe bound (0.88) -> must lift, re-touch anchor, and continue moving
+        assert!(m.aim_move(0.3, 0.0, S));
+        let recenter = std::mem::take(&mut m.out);
+        assert_eq!(recenter.len(), 3);
+        assert!(matches!(recenter[0], Touch(1, AIM_FINGER, _, _)));
+        assert!(matches!(recenter[1], Touch(0, AIM_FINGER, x, _) if (x - 120.).abs() < 0.5));
+        assert!(matches!(recenter[2], Touch(2, AIM_FINGER, _, _)));
+        // LMB (821) and RMB (822) trigger mapped Fire/Scope taps
+        assert_eq!(key(&mut m, 0, LMB, 10).1, vec![Touch(0, 2, 170., 320.)]);
+        assert_eq!(key(&mut m, 0, RMB, 12).1, vec![Touch(0, 3, 180., 200.)]);
+        m.aim_release(S);
+        assert!(matches!(std::mem::take(&mut m.out).as_slice(), [Touch(1, AIM_FINGER, _, _)]));
+
+        // 2. MOBA Skill Smart Cast tracks cursor live and casts on key release
+        let mut ms = map("skill 45 0.8 0.8 0.15 0.5 0.5");
+        ms.set_cursor(0.8, 0.5, S); // cursor directly to the right of character center
+        let down = key(&mut ms, 0, 45, 20).1;
+        assert_eq!(down.len(), 2); // down at skill button + drag right
+        assert!(matches!(down[0], Touch(0, 1, x, y) if (x - 160.).abs() < 0.5 && (y - 320.).abs() < 0.5));
+        assert!(matches!(down[1], Touch(2, 1, x, y) if x > 165. && (y - 320.).abs() < 0.5));
+        // Move cursor upward while holding skill -> skill finger updates live
+        ms.set_cursor(0.5, 0.2, S);
+        let aim_upd = std::mem::take(&mut ms.out);
+        assert!(matches!(aim_upd.as_slice(), [Touch(2, 1, x, y)] if (x - 160.).abs() < 0.5 && *y < 310.));
+        // Release skill key -> final move + lift
+        let up = key(&mut ms, 1, 45, 40).1;
+        assert!(matches!(up.as_slice(), [Touch(2, 1, _, _), Touch(1, 1, _, _)]));
+
+        // 3. Scroll wheel 2-finger pinch zoom
+        let mut mz = map("zoom 0.5 0.5 0.20 0.10");
+        assert!(mz.wheel_zoom(1.0, 100_000_000, S));
+        let z0 = std::mem::take(&mut mz.out);
+        assert!(matches!(z0.as_slice(), [Touch(0, ZOOM_F1, _, _), Touch(0, ZOOM_F2, _, _)]));
+        let next = mz.go(160_000_000, S);
+        assert_eq!(next, PACE);
+        let z1 = std::mem::take(&mut mz.out);
+        assert!(matches!(z1.as_slice(), [Touch(2, ZOOM_F1, _, _), Touch(2, ZOOM_F2, _, _)]));
+        let _ = mz.go(230_000_000, S);
+        let z2 = std::mem::take(&mut mz.out);
+        assert_eq!(z2.len(), 4); // 2 moves + 2 lifts
+        assert_eq!(mz.go(300_000_000, S), u64::MAX);
     }
 }

@@ -451,6 +451,7 @@ impl Machine {
     }
     /// The wheel of a mouse was turned over this point, or two fingers moved on a touchpad: go on by so much. `notch`: it comes in big steps.
     pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, notch: bool) {
+        if dy != 0. && crate::keymap::wheel(&mut self.vm, dy) { return; }
         let now = self.vm.host.now();
         wake(&mut self.vm, now);
         self.vm.ext.fw.pulse.hand = now;
@@ -488,6 +489,14 @@ impl Machine {
     pub fn package(&self) -> &str { &self.vm.ext.fw.pkg }
     /// Reload `/data/system/keys/<package>` immediately (`edit`: pause key triggers while mapping).
     pub fn reload_keymap(&mut self, edit: bool) { crate::keymap::begin(&mut self.vm, edit); }
+    /// Update normalized cursor position `(0..1, 0..1)` for MOBA smart-cast skill aiming.
+    pub fn keymap_cursor(&mut self, nx: f32, ny: f32) { crate::keymap::cursor(&mut self.vm, nx, ny); }
+    /// Apply relative mouse movement in Shooting Mode (Aim Lock).
+    pub fn keymap_aim_move(&mut self, dx_norm: f32, dy_norm: f32) -> bool { crate::keymap::aim_move(&mut self.vm, dx_norm, dy_norm) }
+    /// Release the Shooting Mode virtual camera finger.
+    pub fn keymap_aim_release(&mut self) { crate::keymap::aim_release(&mut self.vm); }
+    /// Toggle keycode for Shooting Mode if an `aim` control is mapped for the active app.
+    pub fn keymap_aim_toggle_key(&self) -> Option<i32> { crate::keymap::aim_toggle_key(&self.vm) }
     /// Width and height of the screen as the device is held now
     pub fn size(&self) -> (i32, i32) { let s = &self.vm.ext.fw.screen; (s.w, s.h) }
     /// Hold the device another way: 0 to 3 quarters of a turn; "" for the other one of upright and lying. It counts for apps that do not ask for
