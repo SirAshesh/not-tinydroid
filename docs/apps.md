@@ -17,6 +17,7 @@ Apps tested on this experimental fork.
 | Soul Knight | - | Playable | works |
 | Hill Climb Racing | 1.75.1 | Playable | works |
 | Citampi Story | - | blocked by google play security | not working |
+| Guardian Tales | - | Playable | works |
 | Roblox | - | blocked by security | not working |
 | Brown Dust II | - | Blank screen | not working |
 

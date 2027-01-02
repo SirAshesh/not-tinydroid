@@ -28,7 +28,18 @@ const LONG: u64 = 1_000_000_000;
 /// The same may happen any number of times: an app hooks a function with an instruction that does not exist (Threads does it with the
 /// one that all C++ exceptions come by), or shuts the same page again and again. Only where nothing at all is done in between there is no end to it.
 pub fn fault(vm: &mut Vm, c: &mut Ctx, s: &Stop) -> Option<bool> {
-    let (sig, code, addr) = match s { Stop::Fault(a) => (SEGV, 1, *a), Stop::Undef(_) => (ILL, 1, c.cpu.pc), Stop::Brk(_) => (TRAP, 1, c.cpu.pc), _ => return None };
+    let (sig, code, addr) = match s {
+        Stop::Fault(a) => {
+            let p = vm.proc();
+            let in_vma = (p.stack.1 > p.stack.0 && *a >= p.stack.0 && *a < p.stack.1)
+                || p.maps.iter().any(|m| *a >= m.0 && *a < (m.1.saturating_add(4095) & !4095));
+            // SEGV_ACCERR (2) when faulting inside a mapped VMA (e.g. mprotect trap-and-decrypt), else SEGV_MAPERR (1).
+            (SEGV, if in_vma { 2 } else { 1 }, *a)
+        }
+        Stop::Undef(_) => (ILL, 1, c.cpu.pc),
+        Stop::Brk(_) => (TRAP, 1, c.cpu.pc),
+        _ => return None,
+    };
     // one that comes while its own handler runs is the end
     if c.sigmask >> (sig - 1) & 1 != 0 { return None; }
     let h = handler(vm, sig)?;

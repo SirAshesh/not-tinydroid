@@ -752,6 +752,12 @@ impl Files {
         let r = e.borrow_mut().add(watch::canon(path), mask);
         r
     }
+    /// Add an inotify watch after the caller has already validated `path` via `stat_path` (supports virtual `/proc`, `/sys`, `/system/bin`).
+    pub fn hear_checked(&mut self, fd: i32, path: &str, mask: u32) -> Result<i32, i32> {
+        let e = self.ear_of(fd)?;
+        let r = e.borrow_mut().add(watch::canon(path), mask);
+        r
+    }
     pub fn unhear(&mut self, fd: i32, wd: i32) -> Result<(), i32> { self.ear_of(fd)?.borrow_mut().remove(wd)?; self.watch.rang.set(true); Ok(()) }
     // ---- local sockets: there is one process, so they are two queues and a name ----
     pub fn unix(&mut self, flags: i32) -> i32 { self.add(OpenFile { kind: FKind::Unix(Default::default()), pos: 0, flags, path: String::new() }) }

@@ -40,7 +40,7 @@ public abstract class Web implements WebViewFactoryProvider {
     /** What draws web pages, as a package: apps want to know its version before they make a page. */
     abstract static class Update extends IWebViewUpdateService.Stub {
         static final String NAME = "com.android.webview";
-        public android.content.pm.PackageInfo getCurrentWebViewPackage() {
+        static android.content.pm.PackageInfo info() {
             android.content.pm.PackageInfo p = new android.content.pm.PackageInfo();
             android.content.pm.ApplicationInfo a = p.applicationInfo = new android.content.pm.ApplicationInfo();
             a.packageName = p.packageName = NAME; a.processName = NAME; a.nonLocalizedLabel = "Android System WebView"; a.enabled = true; a.uid = android.os.Process.SYSTEM_UID;
@@ -52,6 +52,7 @@ public abstract class Web implements WebViewFactoryProvider {
             try { p.setLongVersionCode(Long.parseLong(v[2]) * 100000 + Long.parseLong(v[3]) * 100); } catch (RuntimeException e) { }
             return p;
         }
+        public android.content.pm.PackageInfo getCurrentWebViewPackage() { return info(); }
         public String getCurrentWebViewPackageName() { return NAME; }
         public WebViewProviderInfo[] getAllWebViewPackages() { return new WebViewProviderInfo[] { new WebViewProviderInfo(NAME, "Android System WebView", true, true, null) }; }
         public WebViewProviderInfo[] getValidWebViewPackages() { return getAllWebViewPackages(); }

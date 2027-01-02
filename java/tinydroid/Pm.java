@@ -322,10 +322,12 @@ public abstract class Pm extends IPackageManager.Stub {
     }
 
     public ApplicationInfo getApplicationInfo(String n, int flags, int user) {
+        if (Web.Update.NAME.equals(n)) return Web.Update.info().applicationInfo;
         PackageParser.Package p = pkg(n);
         return p == null ? null : PackageParser.generateApplicationInfo(p, flags | 0x2000 /* disabled until used */, st, 0);
     }
     public PackageInfo getPackageInfo(String n, int flags, int user) {
+        if (Web.Update.NAME.equals(n)) return Web.Update.info();
         PackageParser.Package p = pkg(n);
         if (p == null) return null;
         ArraySet<String> g = new ArraySet<>();
@@ -368,7 +370,7 @@ public abstract class Pm extends IPackageManager.Stub {
         if (app != null) for (PackageParser.Instrumentation i : app.instrumentation) if (target == null || target.equals(i.info.targetPackage)) l.add(PackageParser.generateInstrumentationInfo(i, flags));
         return new ParceledListSlice<>(l);
     }
-    public int getPackageUid(String n, int flags, int user) { return pkg(n) == null ? -1 : uidOf(n); }
+    public int getPackageUid(String n, int flags, int user) { return Web.Update.NAME.equals(n) ? android.os.Process.SYSTEM_UID : pkg(n) == null ? -1 : uidOf(n); }
     public String[] getPackagesForUid(int uid) {
         if (uid == 1000) return new String[] { "android" };
         if (uid == UID && app != null) return new String[] { app.packageName };
@@ -426,7 +428,7 @@ public abstract class Pm extends IPackageManager.Stub {
     }
     /** Code is interpreted from the file that it is in, there is nothing to prepare. */
     public void registerDexModule(String pkg, String path, boolean shared, android.content.pm.IDexModuleRegisterCallback cb) { if (cb != null) try { cb.onDexModuleRegistered(path, true, "Dex module registered successfully"); } catch (android.os.RemoteException e) { } }
-    public boolean isPackageAvailable(String n, int user) { return pkg(n) != null; }
+    public boolean isPackageAvailable(String n, int user) { return Web.Update.NAME.equals(n) || pkg(n) != null; }
     public int checkSignatures(String a, String b) {
         if (!there(a) || !there(b)) return PackageManager.SIGNATURE_UNKNOWN_PACKAGE;
         if (a.equals(b)) return PackageManager.SIGNATURE_MATCH;
@@ -446,7 +448,7 @@ public abstract class Pm extends IPackageManager.Stub {
     public boolean hasSigningCertificate(String n, byte[] cert, int type) { return signed(pkg(n), cert, type); }
     public boolean hasUidSigningCertificate(int uid, byte[] cert, int type) { String[] n = getPackagesForUid(uid); return n != null && signed(pkg(n[0]), cert, type); }
     /** Does the app that asks know this package? */
-    boolean there(String n) { return "android".equals(n) || app != null && app.packageName.equals(n) || n != null && seen(n) != null; }
+    boolean there(String n) { return "android".equals(n) || Web.Update.NAME.equals(n) || app != null && app.packageName.equals(n) || n != null && seen(n) != null; }
     public String getInstallerPackageName(String n) {
         // (stores ask about one app after the other, and to look for one takes a file for each that is installed: once is enough)
         Apps.App a = n == null ? null : seen(n);

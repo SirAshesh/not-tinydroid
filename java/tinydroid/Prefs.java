@@ -176,10 +176,8 @@ public final class Prefs {
         decide();
     }
     private static boolean unity;
-    /** How fast the screen is, for the ears of the app. Unity starts a picture after so many beats: the rate of the screen by the one that the game
-     *  wants, and nearly all want 60. At 120 that makes every second beat. Such a game hears 60 and gets 120 beats: then it draws 120 pictures, and
-     *  because it looks at the clock for everything that moves, nothing gets faster. */
-    static int hz() { int n = Sys.display()[3]; return n > 60 && unity ? 60 : n; }
+    /** How fast the screen is, matching Choreographer / AChoreographer / presentationDeadlineNanos so Android Game SDK (Swappy) does not desync its swap interval. */
+    static int hz() { return Sys.display()[3]; }
     /** A game gets an even beat, unless somebody has chosen another one. */
     static void start() { int n = fps() == 0 && playing ? 60 : fps(); Sys.pulse(n, meter(), playing); Sys.host("fps " + n); }
     private static void apply() {

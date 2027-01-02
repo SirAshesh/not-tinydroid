@@ -784,6 +784,7 @@ fn fell(vm: &mut Vm, c: &mut Ctx, s: &Stop) -> bool {
 }
 fn signal_of(s: &Stop) -> u64 { match s { Stop::Fault(_) => 11, Stop::Undef(_) => 4, Stop::Brk(_) => 5, _ => 6 } }
 fn die(vm: &mut Vm, c: &mut Ctx, why: &str, s: &Stop) -> Trap {
+    dump_trace(vm, c, if why.is_empty() { "fatal fault" } else { why });
     // it follows what the registers say, and they come from code that has gone wrong
     let mut r = super::trap::catch(|| report(vm, c, s)).unwrap_or_else(|| format!("{s:?}, pc 0x{:x}, lr 0x{:x}", c.cpu.pc, c.cpu.x[30]));
     if !why.is_empty() { r = format!("{why}\n    {r}"); }
@@ -1193,9 +1194,12 @@ fn made(p: &str) -> bool { ["/proc", "/sys", "/dev"].iter().any(|d| p.strip_pref
 const MADE: &[&str] = &["/dev/ashmem", "/dev/fd", "/dev/null", "/dev/ptmx", "/dev/random", "/dev/stderr", "/dev/stdin", "/dev/stdout", "/dev/tty", "/dev/urandom", "/dev/zero", "/proc/cpuinfo", "/proc/filesystems", "/proc/loadavg", "/proc/meminfo", "/proc/mounts", "/proc/net/arp",
     "/proc/net/route", "/proc/net/tcp", "/proc/net/tcp6", "/proc/net/unix", "/proc/stat", "/proc/sys/kernel/pid_max", "/proc/sys/kernel/random/boot_id", "/proc/sys/kernel/random/uuid", "/proc/sys/vm/overcommit_memory", "/proc/uptime", "/proc/version",
     "/proc/self/attr/current", "/proc/self/auxv", "/proc/self/cgroup", "/proc/self/cmdline", "/proc/self/comm", "/proc/self/cwd", "/proc/self/environ", "/proc/self/exe", "/proc/self/fd", "/proc/self/io", "/proc/self/limits", "/proc/self/map_files", "/proc/self/maps", "/proc/self/mem", "/proc/self/mountinfo", "/proc/self/mounts", "/proc/self/oom_score", "/proc/self/oom_score_adj", "/proc/self/root", "/proc/self/smaps", "/proc/self/stat", "/proc/self/statm", "/proc/self/status", "/proc/self/task", "/proc/self/wchan",
-    "/sys/devices/system/cpu/online", "/sys/devices/system/cpu/possible", "/sys/devices/system/cpu/present", "/sys/devices/system/cpu/cpu0/cpu_capacity", "/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", "/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_min_freq",
-    "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", "/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", "/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq",
-    "/sys/devices/system/cpu/cpu0/topology/core_id", "/sys/devices/system/cpu/cpu0/topology/physical_package_id", "/sys/devices/system/cpu/cpu0/topology/core_siblings_list", "/sys/devices/system/cpu/cpu0/topology/thread_siblings_list"];
+    "/sys/devices/system/cpu/online", "/sys/devices/system/cpu/possible", "/sys/devices/system/cpu/present", "/sys/devices/system/cpu/kernel_max", "/sys/devices/system/cpu/cpu0/cpu_capacity", "/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", "/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_min_freq",
+    "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", "/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", "/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq", "/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_frequencies", "/sys/devices/system/cpu/cpu0/cpufreq/affected_cpus", "/sys/devices/system/cpu/cpu0/cpufreq/related_cpus",
+    "/sys/devices/system/cpu/cpu0/topology/core_id", "/sys/devices/system/cpu/cpu0/topology/physical_package_id", "/sys/devices/system/cpu/cpu0/topology/core_siblings_list", "/sys/devices/system/cpu/cpu0/topology/thread_siblings_list",
+    "/sys/fs/selinux/enforce",
+    "/sys/class/power_supply/battery/status", "/sys/class/power_supply/battery/capacity", "/sys/class/power_supply/battery/temp", "/sys/class/power_supply/battery/voltage_now", "/sys/class/power_supply/battery/present",
+    "/sys/class/thermal/thermal_zone0/type", "/sys/class/thermal/thermal_zone0/temp"];
 const CPUS: &str = "/sys/devices/system/cpu";
 fn folder(vm: &mut Vm, p: &str) -> Option<Vec<String>> {
     let me = super::child::me(vm);
@@ -1238,10 +1242,15 @@ pub fn list(vm: &mut Vm, p: &str) -> Result<Vec<String>, i32> {
     if q == "/proc/self/map_files" || q == "/proc/parent/map_files" { return Err(EACCES); }
     if made(&q) { return match folder(vm, &q) { Some(v) => Ok(v), None => stat_path(vm, &q, true).and(Err(20)) }; }
     let mut v = match vm.ext.files.list(p) {
-        Err(ENOENT) if matches!(q.as_str(), "/system/lib64/hw" | "/vendor/lib64/hw") => vec![],
+        Err(ENOENT) if matches!(q.as_str(), "/system/bin" | "/system/lib64/hw" | "/vendor/lib64/hw") => vec![],
         r => r?,
     };
-    if q == "/system/bin" { for n in crate::adb::cmds::tools() { if !v.iter().any(|x| x == n) { v.push(n.into()); } } }
+    if q == "/system" && !v.iter().any(|x| x == "bin") { v.push("bin".into()); }
+    if q == "/system/bin" {
+        for n in crate::adb::cmds::tools().chain(["app_process64", "linker64"]) {
+            if !v.iter().any(|x| x == n) { v.push(n.into()); }
+        }
+    }
     Ok(v)
 }
 /// The programs of the system are words of the shell. There is a file for whoever looks at one before he starts it: on a phone, too, it is the same for nearly all of them.
@@ -1500,8 +1509,10 @@ pub fn stat_path(vm: &mut Vm, path: &str, follow: bool) -> Result<Stat, i32> {
     hosts(vm, path);
     if tool(vm, path) { return vm.ext.files.stat(TOOLS, follow).map(|s| Stat { mode: S_REG | 0o755, ..s }); }
     let r = vm.ext.files.stat(path, follow);
-    if matches!(r, Err(ENOENT)) && matches!(path, "/system/lib64/hw" | "/vendor/lib64/hw") {
-        return Ok(Stat { mode: S_DIR | 0o555, size: 4096, mtime: 0, ino: 1 << 48 | 0x4857, nlink: 2 });
+    let q = norm(path);
+    if matches!(r, Err(ENOENT)) && matches!(q.as_str(), "/system/bin" | "/system/lib64/hw" | "/vendor/lib64/hw") {
+        let ino = if q == "/system/bin" { 1 << 48 | 0x4249 } else { 1 << 48 | 0x4857 };
+        return Ok(Stat { mode: S_DIR | 0o555, size: 4096, mtime: 0, ino, nlink: 2 });
     }
     r
 }
@@ -1630,7 +1641,21 @@ fn proc_file(vm: &mut Vm, p: &str) -> Option<Vec<u8>> {
                     };
                     s.push_str(&format!("{a:x}-{b:x} {r}{w}{x}p {off:08x} {dev} {ino:<27} {n}\n"));
                 }
-                if p.ends_with("smaps") { s.push_str(&format!("Size:           {:8} kB\nKernelPageSize:        4 kB\nMMUPageSize:           4 kB\nRss:                   0 kB\nPss:                   0 kB\nShared_Clean:          0 kB\nShared_Dirty:          0 kB\nPrivate_Clean:         0 kB\nPrivate_Dirty:         0 kB\nReferenced:            0 kB\nAnonymous:             0 kB\nSwap:                  0 kB\nSwapPss:               0 kB\nLocked:                0 kB\nVmFlags:{}{}{} mr mw me\n", (b - a) >> 10, if q & 1 != 0 { " rd" } else { "" }, if q & 2 != 0 { " wr" } else { "" }, if q & 4 != 0 { " ex" } else { "" })); }
+                if p.ends_with("smaps") {
+                    let sz_kb = (b - a) >> 10;
+                    let readable = q & 1 != 0;
+                    let writable = q & 2 != 0;
+                    let rss_kb = if !readable { 0 } else { sz_kb.min(if file { 4096 } else { 1024 }) };
+                    let anon_kb = if !file && readable { rss_kb } else { 0 };
+                    let priv_dirty = if writable && readable { rss_kb } else { 0 };
+                    let priv_clean = if !writable && readable { rss_kb } else { 0 };
+                    s.push_str(&format!(
+                        "Size:           {sz_kb:8} kB\nKernelPageSize:        4 kB\nMMUPageSize:           4 kB\nRss:            {rss_kb:8} kB\nPss:            {rss_kb:8} kB\nShared_Clean:          0 kB\nShared_Dirty:          0 kB\nPrivate_Clean:  {priv_clean:8} kB\nPrivate_Dirty:  {priv_dirty:8} kB\nReferenced:     {rss_kb:8} kB\nAnonymous:      {anon_kb:8} kB\nSwap:                  0 kB\nSwapPss:               0 kB\nLocked:                0 kB\nVmFlags:{}{}{} mr mw me\n",
+                        if readable { " rd" } else { "" },
+                        if writable { " wr" } else { "" },
+                        if q & 4 != 0 { " ex" } else { "" }
+                    ));
+                }
             }
             s.into_bytes()
         }
@@ -1687,7 +1712,11 @@ fn proc_file(vm: &mut Vm, p: &str) -> Option<Vec<u8>> {
         "/proc/stat" => format_proc_stat(crate::fw::os::cores(vm)).into_bytes(),
         "/proc/loadavg" => format!("0.10 0.10 0.10 1/100 {me}\n").into_bytes(),
         "/proc/uptime" => format!("{} {}\n", vm.host.now() / 1_000_000_000, vm.host.now() / 1_000_000_000).into_bytes(),
-        "/proc/net/tcp" | "/proc/net/tcp6" | "/proc/net/unix" | "/proc/net/arp" | "/proc/net/route" => b"\n".to_vec(),
+        "/proc/net/tcp" => b"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode                                                     \n".to_vec(),
+        "/proc/net/tcp6" => b"  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n".to_vec(),
+        "/proc/net/unix" => b"Num       RefCount Protocol Flags    Type St Inode Path\n".to_vec(),
+        "/proc/net/arp" => b"IP address       HW type     Flags       HW address            Mask     Device\n".to_vec(),
+        "/proc/net/route" => b"Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT                                                       \n".to_vec(),
         // where storage is: file pickers look for more of it here
         "/proc/mounts" | "/proc/self/mounts" => MOUNTS.iter().map(|(d, p, t, o)| format!("{d} {p} {t} {o} 0 0\n")).collect::<String>().into_bytes(),
         "/proc/self/mountinfo" => MOUNTS.iter().enumerate().map(|(i, (d, p, t, o))| format!("{} {} 0:{} / {p} {} - {t} {d} {}\n", 20 + i, if i == 0 { 1 } else { 20 }, 10 + i, o, &o[..2])).collect::<String>().into_bytes(),
@@ -1698,22 +1727,30 @@ fn proc_file(vm: &mut Vm, p: &str) -> Option<Vec<u8>> {
         "/proc/sys/kernel/random/uuid" => { let mut b = [0u8; 16]; vm.host.random(&mut b); b[6] = b[6] & 15 | 0x40; b[8] = b[8] & 63 | 0x80; let h: String = b.iter().map(|x| format!("{x:02x}")).collect(); format!("{}-{}-{}-{}-{}\n", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]).into_bytes() }
         "/proc/sys/kernel/random/boot_id" => format!("{}\n", &ASHMEM["/dev/ashmem".len()..]).into_bytes(),
         "/proc/sys/kernel/pid_max" => b"4194304\n".to_vec(),
+        "/sys/fs/selinux/enforce" => b"1\n".to_vec(),
+        "/sys/class/power_supply/battery/status" => b"Discharging\n".to_vec(),
+        "/sys/class/power_supply/battery/capacity" => b"85\n".to_vec(),
+        "/sys/class/power_supply/battery/temp" => b"310\n".to_vec(),
+        "/sys/class/power_supply/battery/voltage_now" => b"4150000\n".to_vec(),
+        "/sys/class/power_supply/battery/present" => b"1\n".to_vec(),
+        "/sys/class/thermal/thermal_zone0/type" => b"cpu-0-0-usr\n".to_vec(),
+        "/sys/class/thermal/thermal_zone0/temp" => b"36500\n".to_vec(),
         "/sys/devices/system/cpu/possible" | "/sys/devices/system/cpu/present" | "/sys/devices/system/cpu/online" => format!("0-{}\n", crate::fw::os::cores(vm) - 1).into_bytes(),
+        "/sys/devices/system/cpu/kernel_max" => format!("{}\n", crate::fw::os::cores(vm).saturating_sub(1)).into_bytes(),
         p if p.starts_with(CPUS) && MADE.contains(&&*first(vm, p)) => {
             if p.ends_with("cpu_capacity") {
                 b"1024\n".to_vec()
             } else if p.ends_with("min_freq") {
                 b"300000\n".to_vec()
+            } else if p.ends_with("scaling_available_frequencies") {
+                b"300000 691200 1075200 1459200 1800000\n".to_vec()
             } else if p.ends_with("physical_package_id") {
                 b"0\n".to_vec()
-            } else if p.ends_with("core_id") {
+            } else if p.ends_with("core_id") || p.ends_with("thread_siblings_list") || p.ends_with("affected_cpus") || p.ends_with("related_cpus") {
                 let id = p.strip_prefix(CPUS).and_then(|r| r.strip_prefix("/cpu")).and_then(|r| r.split('/').next()).and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
                 format!("{id}\n").into_bytes()
             } else if p.ends_with("core_siblings_list") {
                 format!("0-{}\n", crate::fw::os::cores(vm).saturating_sub(1)).into_bytes()
-            } else if p.ends_with("thread_siblings_list") {
-                let id = p.strip_prefix(CPUS).and_then(|r| r.strip_prefix("/cpu")).and_then(|r| r.split('/').next()).and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
-                format!("{id}\n").into_bytes()
             } else {
                 b"1800000\n".to_vec()
             }
@@ -1793,8 +1830,9 @@ fn open_at(vm: &mut Vm, path: &str, flags: i32, mode: u32) -> Result<i32, i32> {
     hosts(vm, path);
     let path = if tool(vm, path) { if flags & 3 != 0 { return Err(30); } TOOLS } else { path };
     let r = vm.ext.files.open(path, flags, mode);
-    if r == Err(ENOENT) && flags & 3 == 0 && matches!(path, "/system/lib64/hw" | "/vendor/lib64/hw") {
-        return Ok(vm.ext.files.add(OpenFile { kind: FKind::Dir, pos: 0, flags, path: path.into() }));
+    let q = norm(path);
+    if r == Err(ENOENT) && flags & 3 == 0 && matches!(q.as_str(), "/system/bin" | "/system/lib64/hw" | "/vendor/lib64/hw") {
+        return Ok(vm.ext.files.add(OpenFile { kind: FKind::Dir, pos: 0, flags, path: q }));
     }
     r
 }
@@ -2073,7 +2111,44 @@ fn syscall(vm: &mut Vm, c: &mut Ctx, nr: u64, mut a: [u64; 6]) -> NRes {
             }
             o as i64
         }
-        43 | 44 => { let b = sl(a[1], 120); b.fill(0); let (fr, to) = vm.ext.files.fs.space(); w64(a[1], 0xef53); w64(a[1] + 8, 4096); w64(a[1] + 16, to / 4096); w64(a[1] + 24, fr / 4096); w64(a[1] + 32, fr / 4096); w64(a[1] + 40, 1 << 20); w64(a[1] + 48, 1 << 19); w64(a[1] + 64, 255); w64(a[1] + 72, 4096); 0 }
+        43 | 44 => {
+            let path = if nr == 43 {
+                let p = path_at(vm, -100, a[0]);
+                if let Err(x) = stat_path(vm, &p, true) { ok!(-x); }
+                p
+            } else {
+                match vm.ext.files.get(fd) {
+                    Ok(f) => f.borrow().path.clone(),
+                    Err(x) => ok!(-x),
+                }
+            };
+            let magic: u64 = if path == "/proc" || path.starts_with("/proc/") {
+                0x9fa0 // PROC_SUPER_MAGIC
+            } else if path == "/sys" || path.starts_with("/sys/") {
+                0x62656572 // SYSFS_MAGIC
+            } else if path == "/dev" || path.starts_with("/dev/") {
+                0x01021994 // TMPFS_MAGIC
+            } else if path == "/data" || path.starts_with("/data/") {
+                0xf2f52010 // F2FS_SUPER_MAGIC (matches MOUNTS)
+            } else if path == "/storage" || path.starts_with("/storage/") || path == "/sdcard" || path.starts_with("/sdcard/") {
+                0x65735546 // FUSE_SUPER_MAGIC
+            } else {
+                0xef53 // EXT4_SUPER_MAGIC
+            };
+            let b = sl(a[1], 120);
+            b.fill(0);
+            let (fr, to) = vm.ext.files.fs.space();
+            w64(a[1], magic);
+            w64(a[1] + 8, 4096);
+            w64(a[1] + 16, to / 4096);
+            w64(a[1] + 24, fr / 4096);
+            w64(a[1] + 32, fr / 4096);
+            w64(a[1] + 40, 1 << 20);
+            w64(a[1] + 48, 1 << 19);
+            w64(a[1] + 64, 255);
+            w64(a[1] + 72, 4096);
+            0
+        }
         23 => { let f = vm.ext.files.get(fd); rr!(f.map(|f| vm.ext.files.add_fd(f))) }
         19 | 20 | 24 | 26 | 59 | 85 | 198 | 199 | 242 | 278 if odd(nr, &a) => -22,
         24 => { let f = match vm.ext.files.get(fd) { Ok(f) => f, Err(x) => ok!(-x) }; let n = a[1] as u32 as usize; if n >= 32768 { ok!(-9) } if a[1] as i32 == fd { ok!(-22) } put(vm, f, n); n as i64 }
@@ -2311,6 +2386,7 @@ fn syscall(vm: &mut Vm, c: &mut Ctx, nr: u64, mut a: [u64; 6]) -> NRes {
         153 => { sl(a[0], 32).fill(0); (vm.host.now() / 10_000_000) as i64 }
         167 => {
             let rv = match a[0] {
+                2 => { if a[1] >= 4096 { w32(a[1], 0); } 0 }
                 15 => { let n = unsafe { cstr(a[1]) }; vm.t().name = n.clone(); c.name = n; 0 }
                 16 => { let n = c.name.clone(); let b = sl(a[1], 16); b.fill(0); let k = n.len().min(15); b[..k].copy_from_slice(&n.as_bytes()[..k]); 0 }
                 3 => if vm.proc().exe.is_empty() { 0 } else { 1 },
@@ -2431,7 +2507,15 @@ fn syscall(vm: &mut Vm, c: &mut Ctx, nr: u64, mut a: [u64; 6]) -> NRes {
         139 => return Ok(super::signal::finish(c)),
         // inotify
         26 => vm.ext.files.ear(a[0] as i32 & O_NONBLOCK) as i64,
-        27 => { let p = path_at(vm, -100, a[1]); e(vm.ext.files.hear(fd, &p, a[2] as u32).map(|w| w as u64)) }
+        27 => {
+            let p = path_at(vm, -100, a[1]);
+            let mask = a[2] as u32;
+            let res = stat_path(vm, &p, true).and_then(|s| {
+                if mask & crate::watch::ONLYDIR != 0 && s.mode & 0o170000 != S_DIR { return Err(ENOTDIR); }
+                vm.ext.files.hear_checked(fd, &p, mask)
+            });
+            e(res.map(|w| w as u64))
+        }
         28 => e(vm.ext.files.unhear(fd, a[1] as i32).map(|_| 0)),
         71 if !vm.ext.files.room(fd) => { if vm.ext.files.get(fd).is_ok_and(|f| f.borrow().patient()) { return block_fd(vm, c, u64::MAX, &[fd]); } -11 }
         71 if crate::fw::proxy::is(vm, a[1] as i32) => {
